@@ -102,38 +102,123 @@ const fn index_halves(bytes: &Aligned32) -> Halves {
 }
 
 /// The edge conjugation vectors of a symmetry (see
-/// `coord::edge_parts_sym_raw`): the piece classes of T and Tinv's eo by
-/// source position (edge halves of `SymEdge`), and the position permutation
-/// Tinv as lookup indices (0xFF: a byte outside the edges, 0 after the
-/// lookup).
+/// `coord::edge_parts_sym_raw`), one cache line. By piece of T: its slice,
+/// as a 2-bit code repeated in all four fields of the byte (0 M, 1 S, 2 E),
+/// and its flip (0xFF or 0). The position permutation Tinv as lookup indices
+/// (0xFF: a byte outside the edges, 0 after the lookup), and Tinv's flips by
+/// source position (0xFF or 0).
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 pub struct SymEdgeLine {
-    pub classes: Aligned16,
+    pub slices: Aligned16,
     pub positions: Aligned16,
+    pub flips: Aligned16,
     pub source_flips: Aligned16,
 }
 
+const EMPTY_SYM_EDGE_LINE: SymEdgeLine = SymEdgeLine {
+    slices: Aligned16([0; 16]),
+    positions: Aligned16([0xFF; 16]),
+    flips: Aligned16([0; 16]),
+    source_flips: Aligned16([0; 16]),
+};
+
 const fn sym_edge_line(sym: &SymEdge) -> SymEdgeLine {
-    let mut classes = [0u8; 16];
-    let mut positions = [0xFFu8; 16];
-    let mut source_flips = [0u8; 16];
+    let mut line = EMPTY_SYM_EDGE_LINE;
     let mut i = 0;
     while i < 16 {
-        classes[i] = sym.classes.0[16 + i];
-        source_flips[i] = sym.perm_eo.0[16 + i];
+        // (Bit 7: E-slice, bit 6: S-slice, bit 4: flip.)
+        let class = sym.classes.0[16 + i];
+        line.slices.0[i] = match class >> 6 {
+            2 => 0xAA,
+            1 => 0x55,
+            _ => 0,
+        };
+        if class & 0x10 != 0 {
+            line.flips.0[i] = 0xFF;
+        }
+        if sym.perm_eo.0[16 + i] & 0x10 != 0 {
+            line.source_flips.0[i] = 0xFF;
+        }
         let position = sym.perm.0[16 + i];
         // (0x80 marks a byte outside the edges in the x86 vector.)
         if position & 0x80 == 0 {
-            positions[i] = position & 0x0F;
+            line.positions.0[i] = position & 0x0F;
         }
         i += 1;
     }
-    SymEdgeLine {
-        classes: Aligned16(classes),
-        positions: Aligned16(positions),
-        source_flips: Aligned16(source_flips),
+    line
+}
+
+/// Bits of a `rank_halves` entry that hold the E-slice rank (below 495); the
+/// msplit part (below 70) is above them.
+pub(crate) const E_RANK_BITS: u32 = 9;
+
+/// The parts of `HotTables::rank_halves` of the six positions with slice
+/// codes `codes` (position i in bits 2i, 2i + 1), as positions 0..6 (`high`
+/// false) or 6..12: the terms that they add to the rank of the E-slice mask
+/// and to msplit, the rank of the S-slice positions among the others. Both
+/// are sums of `binomial(p, j)` over the j-th set bit p, and what the high
+/// half needs of the low one is how many of its positions are of each slice:
+/// 4 less its own count.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "ranks below 495 and 70 (no `try_from` in const fns)"
+)]
+const fn rank_half(codes: u32, high: bool) -> u16 {
+    let e_count = (codes & 0xAAA).count_ones();
+    let s_count = (codes & 0x555).count_ones();
+    // (Code 3 and more than 4 edges of a slice do not occur.)
+    if codes & codes >> 1 & 0x555 != 0 || e_count > 4 || s_count > 4 {
+        return 0;
     }
+    let (first, mut e_seen, mut s_seen) = if high {
+        (6, 4 - e_count, 4 - s_count)
+    } else {
+        (0, 0, 0)
+    };
+    let (mut e_rank, mut msplit) = (0, 0);
+    let mut i = 0;
+    while i < 6 {
+        let position = first + i;
+        match codes >> (2 * i) & 3 {
+            1 => {
+                s_seen += 1;
+                msplit += crate::coord::binomial(position - e_seen, s_seen);
+            }
+            2 => {
+                e_seen += 1;
+                e_rank += crate::coord::binomial(position, e_seen);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (e_rank | msplit << E_RANK_BITS) as u16
+}
+
+const fn rank_halves() -> [[u16; 2]; 4096] {
+    let mut result = [[0u16; 2]; 4096];
+    let mut codes = 0;
+    while codes < 4096 {
+        result[codes as usize] = [rank_half(codes, false), rank_half(codes, true)];
+        codes += 1;
+    }
+    result
+}
+
+/// `coord::ESLOT` by the rank (`coord::colex_rank`) of the mask.
+const fn slot_of_rank() -> [u16; 512] {
+    let mut result = [0u16; 512];
+    let mut mask = 0u32;
+    while mask < 4096 {
+        if mask.count_ones() == 4 {
+            let rank = crate::coord::colex_rank(mask);
+            result[rank as usize] = crate::coord::ESLOT_CONST[mask as usize];
+        }
+        mask += 1;
+    }
+    result
 }
 
 /// The small lookup tables of the move/index hot path in one static (one
@@ -149,19 +234,24 @@ pub struct HotTables {
     pub move_cubes: [Halves; 18],
     /// Edge conjugation lines (see `coord::edge_parts_sym_raw`).
     pub sym_edges: [SymEdgeLine; 48],
+    /// `co_low`, `co_high` (and `rank8` of tetrad masks, `tetrads_x3`) times
+    /// 3: the byte offset of a packed cocsep entry (`coord::cocsep_x3`).
+    pub co_low_x3: [u32; 256],
+    pub co_high_x3: [u32; 64],
+    /// eslot by the rank of the E-slice mask.
+    pub slot_of_rank: [u16; 512],
+    /// By the slice codes of edge positions 0..6 (`[_][0]`) and 6..12
+    /// (`[_][1]`): their parts of the E-slice rank and of msplit; the sum of
+    /// the two entries holds both (`rank_half`). (Within the reach of
+    /// `ldrh`'s immediate offset.)
+    pub rank_halves: [[u16; 2]; 4096],
     /// The symmetry cubes and their inverses (`transform`).
     pub sym_cubes: [Halves; 48],
     pub sym_cube_inverses: [Halves; 48],
     /// `coord::CO_LOW`, `coord::CO_HIGH`.
     pub co_low: [u32; 256],
     pub co_high: [u32; 64],
-    /// `co_low`, `co_high` and `rank8` (of tetrad masks) times 3: the byte
-    /// offset of a packed cocsep entry (`coord::cocsep_x3`).
-    pub co_low_x3: [u32; 256],
-    pub co_high_x3: [u32; 64],
     pub tetrads_x3: [u8; 256],
-    /// `coord::ESLOT` indexed by the complement (in 12 bits) of the mask.
-    pub eslot_complement: [u16; 4096],
     /// `coord::RANK8`.
     pub rank8: [u8; 256],
     /// `pext6[mask][x]`: the bits of `x` at the set bits of `mask`, packed
@@ -219,12 +309,7 @@ pub static HOT_TABLES: HotTables = HotTables {
     inverse_moves: map_halves(&INVERSE_MOVES, false),
     move_cubes: map_halves(&MOVES, false),
     sym_edges: {
-        let empty = SymEdgeLine {
-            classes: Aligned16([0; 16]),
-            positions: Aligned16([0; 16]),
-            source_flips: Aligned16([0; 16]),
-        };
-        let mut result = [empty; 48];
+        let mut result = [EMPTY_SYM_EDGE_LINE; 48];
         let mut sym = 0;
         while sym < 48 {
             result[sym] = sym_edge_line(&SYM_EDGES[sym]);
@@ -232,12 +317,14 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
+    co_low_x3: times3(crate::coord::CO_LOW),
+    co_high_x3: times3(crate::coord::CO_HIGH),
+    slot_of_rank: slot_of_rank(),
+    rank_halves: rank_halves(),
     sym_cubes: map_halves(&SYM_CUBES, false),
     sym_cube_inverses: map_halves(&SYM_CUBE_INVERSES, false),
     co_low: crate::coord::CO_LOW,
     co_high: crate::coord::CO_HIGH,
-    co_low_x3: times3(crate::coord::CO_LOW),
-    co_high_x3: times3(crate::coord::CO_HIGH),
     tetrads_x3: {
         // (Only masks of 4 corners occur; the others keep the 0xFF marker.)
         let mut result = [0xFFu8; 256];
@@ -247,15 +334,6 @@ pub static HOT_TABLES: HotTables = HotTables {
                 result[i] = 3 * crate::coord::RANK8_CONST[i];
             }
             i += 1;
-        }
-        result
-    },
-    eslot_complement: {
-        let mut result = [0u16; 4096];
-        let mut mask = 0;
-        while mask < 4096 {
-            result[mask] = crate::coord::ESLOT_CONST[mask ^ 0xFFF];
-            mask += 1;
         }
         result
     },
@@ -757,7 +835,10 @@ mod tests {
             assert_eq!(va.bit_mask::<2>(), sa.bit_mask::<2>());
             assert_eq!(va.bit_mask::<3>(), sa.bit_mask::<3>());
             assert_eq!(va.bit_mask::<4>(), sa.bit_mask::<4>());
-            assert_eq!(va.bit_masks_764(vb), sa.bit_masks_764(sb));
+            let (flags, scalar_flags) = (va.bytes_with_bit::<4>(), sa.bytes_with_bit::<4>());
+            assert_eq!(flags.to_array(), scalar_flags.to_array());
+            assert_eq!(vb.sum4_and_mask(flags), sb.sum4_and_mask(scalar_flags));
+            assert_eq!(vb.sum4_and_mask(flags).1, va.bit_mask::<4>());
             let sparse = a.map(|x| if x < 32 { x } else { 0 });
             assert_eq!(
                 V16::load(&sparse).is_zero(),

@@ -53,7 +53,7 @@ pub const N_EO: usize = 2048;
 pub const N_SLOTS: usize = 512;
 
 /// Binomial coefficient `n` choose `k` (for small `n`: no overflow checks).
-const fn binomial(n: u32, k: u32) -> u32 {
+pub(crate) const fn binomial(n: u32, k: u32) -> u32 {
     if k > n {
         return 0;
     }
@@ -69,7 +69,7 @@ const fn binomial(n: u32, k: u32) -> u32 {
 
 /// Colexicographic rank of a bit mask among the masks with as many set
 /// bits: the sum of `binomial(p, j)` over its `j`-th set bit `p`.
-const fn colex_rank(mask: u32) -> u32 {
+pub(crate) const fn colex_rank(mask: u32) -> u32 {
     let mut rank = 0;
     let mut ones = 0;
     let mut bit = 0;

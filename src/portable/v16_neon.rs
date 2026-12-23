@@ -3,8 +3,9 @@
 
 use std::arch::aarch64::{
     uint8x16_t, vaddq_u8, vaddv_u8, vandq_u8, vbicq_u8, vbslq_u8, vdupq_n_u8, veorq_u8,
-    vget_high_u8, vget_low_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminq_u8, vorrq_u8, vpaddq_u8,
-    vqtbl1q_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vsubq_u8, vtstq_u8,
+    vget_high_u8, vget_low_u8, vgetq_lane_u16, vgetq_lane_u32, vgetq_lane_u64, vld1q_u8, vmaxvq_u8,
+    vminq_u8, vorrq_u8, vpaddq_u8, vqtbl1q_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u8,
+    vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vsubq_u8, vtstq_u8,
 };
 
 /// 16 bytes in a NEON register.
@@ -161,29 +162,32 @@ impl V16 {
         }
     }
 
-    /// `(bit 7 of self, bit 6 of self, bit 4 of other)` of each byte, as
-    /// three 16-bit masks: three flag vectors weighted by bit, reduced
-    /// together by four pairwise adds (cheaper than three separate
-    /// reductions).
+    /// The bytes with bit `BIT` set as 0xFF, the others 0 (`cmtst`).
     #[inline(always)]
     #[must_use]
-    pub fn bit_masks_764(self, other: V16) -> (u32, u32, u32) {
+    pub fn bytes_with_bit<const BIT: u32>(self) -> V16 {
+        // SAFETY: NEON is enabled (this backend).
+        V16(unsafe { vtstq_u8(self.0, vdupq_n_u8(1 << BIT)) })
+    }
+
+    /// The sum (mod 256) of each group of four bytes of `self`, as the four
+    /// bytes of the first result, lowest group first; and the bytes of
+    /// `flags` (0xFF or 0) as a 16-bit mask. (One tree of three pairwise
+    /// adds for both.)
+    #[inline(always)]
+    #[must_use]
+    pub fn sum4_and_mask(self, flags: V16) -> (u32, u32) {
         unsafe {
-            let weights = Self::bit_weights();
-            let bit7 = vandq_u8(vtstq_u8(self.0, vdupq_n_u8(0x80)), weights);
-            let bit6 = vandq_u8(vtstq_u8(self.0, vdupq_n_u8(0x40)), weights);
-            let bit4 = vandq_u8(vtstq_u8(other.0, vdupq_n_u8(0x10)), weights);
-            let sums = vpaddq_u8(vpaddq_u8(bit7, bit6), vpaddq_u8(bit4, bit4));
-            let sums = vpaddq_u8(sums, sums);
-            // Bytes: bit 7's low/high half, bit 6's, bit 4's.
-            let packed = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(sums));
-            #[expect(clippy::cast_possible_truncation, reason = "16-bit fields")]
-            let masks = (
-                u32::from(packed as u16),
-                u32::from((packed >> 16) as u16),
-                u32::from((packed >> 32) as u16),
-            );
-            masks
+            let weighted = vandq_u8(flags.0, Self::bit_weights());
+            let pairs = vpaddq_u8(self.0, weighted);
+            // Bytes 0..4: the sums of `self`; 4..8: 4 bits of the mask each.
+            let groups = vpaddq_u8(pairs, pairs);
+            // Bytes 2 and 3: the mask.
+            let halves = vpaddq_u8(groups, groups);
+            (
+                vgetq_lane_u32::<0>(vreinterpretq_u32_u8(groups)),
+                u32::from(vgetq_lane_u16::<1>(vreinterpretq_u16_u8(halves))),
+            )
         }
     }
 }
