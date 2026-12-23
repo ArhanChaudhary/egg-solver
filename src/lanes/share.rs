@@ -396,6 +396,7 @@ const WARM_BUFFERS: usize = 3;
 // Instead of std's RwLock: part of l6-share-a (-38.8% -c 1 latency at 48T).
 struct SpinRw<T> {
     /// Readers, plus `SPIN_W` while a writer holds or waits for the lock.
+    /// (Among the readers, for a moment, those that found `SPIN_W` set.)
     state: AtomicU32,
     data: UnsafeCell<T>,
 }
@@ -418,18 +419,15 @@ impl<T> SpinRw<T> {
 
     fn read(&self) -> SpinRead<'_, T> {
         let mut i = 0;
-        loop {
-            let state = self.state.load(Relaxed);
-            if state & SPIN_W == 0
-                && self
-                    .state
-                    .compare_exchange_weak(state, state + 1, Acquire, Relaxed)
-                    .is_ok()
-            {
-                return SpinRead(self);
+        // (Entered by one addition, which other readers cannot make fail:
+        // the threads of a pool often come here all at once.)
+        while self.state.fetch_add(1, Acquire) & SPIN_W != 0 {
+            self.state.fetch_sub(1, Relaxed);
+            while self.state.load(Relaxed) & SPIN_W != 0 {
+                spin_wait(&mut i);
             }
-            spin_wait(&mut i);
         }
+        SpinRead(self)
     }
 
     /// (New readers wait while a writer waits for the others to leave.)
@@ -492,7 +490,8 @@ impl<T> std::ops::DerefMut for SpinWrite<'_, T> {
 
 impl<T> Drop for SpinWrite<'_, T> {
     fn drop(&mut self) {
-        self.0.state.store(0, Release);
+        // (Not a store: readers may be counted, about to leave and wait.)
+        self.0.state.fetch_sub(SPIN_W, Release);
     }
 }
 
