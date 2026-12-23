@@ -1414,13 +1414,26 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // (Back-jump: a bound above the moves left ends the node. Not
             // measured separately here; see `Solver::search`.)
             let done = lower_bound > remaining_depth || {
-                live = todo & !unsafe { self.stack.get_unchecked(depth) }.skip;
+                let skip = unsafe { self.stack.get_unchecked(depth) }.skip;
+                live = todo & !skip;
                 // One popcount for the skipped moves and the generated one,
                 // and one andn: fewer µops than a bzhi count, `nodes += 1`
                 // and a blsr (part of m7's µop stack: +1.5% at 1T averaged
                 // over code offsets, even at 48T).
                 let reached = live ^ live.wrapping_sub(1);
-                nodes += u64::from((todo & reached).count_ones());
+                if cfg!(target_arch = "aarch64") {
+                    // (AArch64 counts bits in vector registers only.) At most
+                    // one skipped move is left: an X' of the face in
+                    // progress, reached before the next face's X.
+                    let skipped = todo & skip & live.wrapping_sub(1);
+                    debug_assert_eq!(
+                        (todo & reached).count_ones(),
+                        u32::from(live != 0) + u32::from(skipped != 0)
+                    );
+                    nodes += u64::from(live != 0) + u64::from(skipped != 0);
+                } else {
+                    nodes += u64::from((todo & reached).count_ones());
+                }
                 todo &= !reached;
                 // (Done when no move is live: the branch waits on one andn;
                 // +1.0..1.3% at 1T when added in m6's skipcount, since reworked.)
