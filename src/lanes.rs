@@ -39,7 +39,7 @@
 //! The quarter-turn metric is the lanes' `QTM` parameter (`Lane<true>`):
 //! a half turn takes two moves of the target, targets step by 2, and the
 //! sibling pruning and node bounds use the moves between siblings
-//! (`qtm_siblings`), as in `solver`. QTM runs whole jobs in every iteration
+//! (`qtm_keep`), as in `solver`. QTM runs whole jobs in every iteration
 //! (no split iterations: their roots may be pruned or masked in QTM, which
 //! those runs do not allow for). The HTM code is the same as without the
 //! parameter (`QTM` is a constant: its branches fold away).
@@ -104,14 +104,50 @@ fn tight<const QTM: bool>(bound: u8, remaining: u8) -> bool {
 /// moves, X2 `remaining - 2`. So a value `v` of X prunes X2 if `v - 1 >
 /// remaining - 2` and X' if `v - 2 > remaining - 1`; one of X2 prunes X' if
 /// `v - 1 > remaining - 1`. (HTM drops the whole face when `v > remaining`.)
+///
+/// Returns the moves that stay: `todo` is to be masked with them.
+///
+/// # Safety
+/// `mv < 18`.
 #[inline(always)]
 #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=3")]
-fn qtm_siblings(mv: usize, value: u8, remaining: u8) -> u32 {
-    /// By kind of the move (X, X2, X'), then by `value - remaining + 1`
-    /// clamped to 0..=3: the siblings pruned, as bits above `mv`.
-    const PRUNED: [[u32; 4]; 3] = [[0, 2, 2, 6], [0, 0, 2, 2], [0; 4]];
+unsafe fn qtm_keep(mv: usize, value: u8, remaining: u8) -> u32 {
     let excess = (i32::from(value) - i32::from(remaining) + 1).clamp(0, 3) as usize;
-    PRUNED[mv % 3][excess] << mv
+    // SAFETY: `mv < 18` (the caller's contract) and `excess < 4`.
+    unsafe { *HOT_TABLES.qtm_keep.get_unchecked(mv).get_unchecked(excess) }
+}
+
+/// `qtm_keep`'s masks by move, then by `value - remaining + 1` clamped to
+/// 0..=3.
+pub(crate) const QTM_KEEP: [[u32; 4]; 18] = {
+    /// By kind of the move (X, X2, X'): the siblings pruned, as bits above
+    /// `mv`.
+    const PRUNED: [[u32; 4]; 3] = [[0, 2, 2, 6], [0, 0, 2, 2], [0; 4]];
+    let mut table = [[0; 4]; 18];
+    let mut mv = 0;
+    while mv < 18 {
+        let mut excess = 0;
+        while excess < 4 {
+            table[mv][excess] = !(PRUNED[mv % 3][excess] << mv);
+            excess += 1;
+        }
+        mv += 1;
+    }
+    table
+};
+
+/// `move_cost` of move `mv` by table (no division).
+///
+/// # Safety
+/// `mv < 18`.
+#[inline(always)]
+unsafe fn cost_of<const QTM: bool>(mv: usize) -> u8 {
+    if QTM {
+        // SAFETY: the caller's contract.
+        unsafe { *HOT_TABLES.qtm_cost.get_unchecked(mv) }
+    } else {
+        1
+    }
 }
 
 /// Job length at which jobs stop being extended (`Solver::job_len`).
@@ -1537,10 +1573,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 // (Above the moves that the node had left only if a child's
                 // value ended it; else it changes nothing below.)
                 let bound = learned.saturating_sub(1);
-                learned = learned_from::<QTM>(mv, bound);
+                // SAFETY: moves are below 18.
+                learned = unsafe { learned_from::<QTM>(mv, bound) };
                 let keep = if QTM {
                     // (See `note_value_qtm`.)
-                    !qtm_siblings(usize::from(mv), bound, parent.remaining_depth)
+                    // SAFETY: moves are below 18.
+                    unsafe { qtm_keep(usize::from(mv), bound, parent.remaining_depth) }
                 } else {
                     // Sibling-face pruning on the child's bound (see
                     // `note_value`), with the face's mask by move (no
@@ -1738,12 +1776,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     }
 
     /// `note_value` in QTM, for the child of move `mv`: the later same-face
-    /// siblings that `value` prunes are dropped (`qtm_siblings`).
+    /// siblings that `value` prunes are dropped (`qtm_keep`).
     #[inline(always)]
     fn note_value_qtm(&mut self, mv: usize, value: u8) {
         // SAFETY: the depth is below MAXD (see `advance`).
         let node = unsafe { self.stack.get_unchecked_mut(self.depth) };
-        node.todo &= !qtm_siblings(mv, value, node.remaining_depth);
+        // SAFETY: `mv` is a move, below 18.
+        node.todo &= unsafe { qtm_keep(mv, value, node.remaining_depth) };
     }
 
     /// `note_value`, or `note_value_qtm` in QTM, for the child of move `mv`
@@ -1756,7 +1795,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         } else {
             self.note_value(face, value);
         }
-        learned_from::<QTM>(mv as u8, value)
+        // SAFETY: `mv` is a move, below 18.
+        unsafe { learned_from::<QTM>(mv as u8, value) }
     }
 
     /// The X child `mv` was pruned by its other-side value, which its X'
@@ -1836,9 +1876,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             *self.child_stats.get_unchecked_mut(root_child) +=
                 *HOT_TABLES.stat_pairs.get_unchecked(pair);
         }
-        // SAFETY: the depth is below MAXD (see `advance`).
-        let child_remaining = unsafe { self.stack.get_unchecked(self.depth) }.remaining_depth
-            - move_cost(QTM, self.pending_move);
+        // SAFETY: the depth is below MAXD (see `advance`), the move below 18.
+        let child_remaining = unsafe {
+            self.stack.get_unchecked(self.depth).remaining_depth
+                - cost_of::<QTM>(usize::from(self.pending_move))
+        };
         // (Only a cube with bound 0 can be solved: part of m6-micro's resolve
         // patch.)
         if moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved()) {
@@ -1963,7 +2005,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     fn child_node(&self, moved: Cube, other: Cube, moved_bound: u8, other_bound: u8) -> Node {
         // SAFETY: the depth is below MAXD (see `advance`).
         let parent = unsafe { self.stack.get_unchecked(self.depth) };
-        let child_remaining = parent.remaining_depth - move_cost(QTM, self.pending_move);
+        // SAFETY: the pending move is below 18.
+        let cost = unsafe { cost_of::<QTM>(usize::from(self.pending_move)) };
+        let child_remaining = parent.remaining_depth - cost;
         let parent_normal = parent.normal;
         // Allowed moves on the moved side and on the other side.
         // SAFETY: the pending face is below 6.
@@ -2089,9 +2133,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
 
 /// What a child's `value` says about its parent, `mv` being the move between
 /// them: 1 more than the bound it gives (`value` less the move's cost).
+///
+/// # Safety
+/// `mv < 18`.
 #[inline(always)]
-fn learned_from<const QTM: bool>(mv: u8, value: u8) -> u8 {
-    value.saturating_sub(move_cost(QTM, mv) - 1)
+unsafe fn learned_from<const QTM: bool>(mv: u8, value: u8) -> u8 {
+    // SAFETY: the caller's contract.
+    value.saturating_sub(unsafe { cost_of::<QTM>(usize::from(mv)) } - 1)
 }
 
 /// A node of the given cubes, bounds and allowed moves on each side,
@@ -2335,6 +2383,33 @@ pub fn run_lanes_metric<const QTM: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `qtm_keep` drops the siblings that the distances between moves allow
+    /// to drop, and `cost_of` is `move_cost`.
+    #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
+    fn qtm_tables() {
+        for mv in 0..18usize {
+            // SAFETY: `mv < 18`.
+            let cost = unsafe { cost_of::<true>(mv) };
+            assert_eq!(cost, move_cost(true, mv as u8));
+            for (value, remaining) in (0..16u8).flat_map(|v| (1..=26u8).map(move |r| (v, r))) {
+                // A later sibling is pruned if the value, less the distance
+                // between the two, is above the moves it leaves.
+                let mut keep = ALL_MOVES;
+                for sibling in mv + 1..mv - mv % 3 + 3 {
+                    let distance = if sibling - mv == 2 { 2 } else { 1 };
+                    let left = i32::from(remaining) - i32::from(move_cost(true, sibling as u8));
+                    if i32::from(value) - distance > left {
+                        keep &= !(1 << sibling);
+                    }
+                }
+                // SAFETY: `mv < 18`.
+                let table = unsafe { qtm_keep(mv, value, remaining) };
+                assert_eq!(table & ALL_MOVES, keep, "{mv} {value} {remaining}");
+            }
+        }
+    }
 
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
