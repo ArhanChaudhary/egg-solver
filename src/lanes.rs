@@ -1761,30 +1761,36 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         );
         // (Only a cube with bound 0 can be solved: part of m6-micro's resolve
         // patch.)
-        if moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved()) {
-            return self.advance(solver);
+        let pruned =
+            moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved());
+        // (One inlined `advance` for a pruned child and for a pushed one whose
+        // first child issues no lookup.)
+        if !pruned && self.push_first(moved_bound, other_bound, solver) {
+            return Step::Pending;
         }
-        self.push_advance(moved_bound, other_bound, solver)
+        self.advance(solver)
     }
 
-    /// `advance` out of line, for rare paths (and a lane's first lookup; no
-    /// idle phase: part of p5-sched's +3.2% at 48T, +1.6% at 1T).
+    /// `advance` out of line, for a lane's first lookup (no idle phase: part
+    /// of p5-sched's +3.2% at 48T, +1.6% at 1T).
     #[inline(never)]
     fn advance_cold(&mut self, solver: &Solver) -> Step {
         self.advance(solver)
     }
 
-    /// Push the pending child and advance into it. Its first child is
-    /// generated from the node in registers (rather than reloaded by the
-    /// general loop of `advance`): a fresh node has no bound (`lower_bound`
-    /// = 0) and
-    /// no skipped moves, and its first move is an X move (move masks are
-    /// whole faces, less half turns), which looks up the other side first.
+    /// Push the pending child and generate its first child. Returns whether
+    /// that one's lookup is now pending (else the lane is to `advance`).
+    ///
+    /// The first child is generated from the node in registers (rather than
+    /// reloaded by the general loop of `advance`): a fresh node has no bound
+    /// (`lower_bound` = 0) and no skipped moves, and its first move is an X
+    /// move (move masks are whole faces, less half turns), which looks up the
+    /// other side first.
     /// (Within noise alone; against the p5-sched stack without it: +0.9% at
     /// 1T, +0.6% at 48T.)
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
-    fn push_advance(&mut self, moved_bound: u8, other_bound: u8, solver: &Solver) -> Step {
+    fn push_first(&mut self, moved_bound: u8, other_bound: u8, solver: &Solver) -> bool {
         // (The pending lookup was the moved side's, so `pending_cube` is the
         // moved cube; the other one is computed only now.)
         // SAFETY: the depth is below MAXD (see `advance`); the pending move
@@ -1810,7 +1816,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         if todo == 0 || child_remaining.wrapping_sub(1) >= max_value {
             // SAFETY: the child's depth is at most the target, below MAXD.
             unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
-            return self.advance_cold(solver);
+            return false;
         }
         // (Below 18: move masks are subsets of ALL_MOVES.)
         let mv = todo.trailing_zeros() as usize;
@@ -1835,14 +1841,14 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         if corner_bound > child_remaining {
             self.note(mv, face, corner_bound);
             self.skip_xprime(mv);
-            return self.advance_cold(solver);
+            return false;
         }
         self.pending_face = face as u8;
         self.pending_index = index;
         self.pending_corner_bound = corner_bound;
         solver.prefetch(index);
         self.phase = Phase::WaitOther;
-        Step::Pending
+        true
     }
 
     /// Push the pending child (`pending_move`, with cubes `moved_child` on
