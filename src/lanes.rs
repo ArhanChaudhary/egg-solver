@@ -960,9 +960,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             #[cfg(avx512)]
             unsafe {
                 use std::arch::x86_64::{
-                    __m128i, _mm512_add_epi32, _mm512_cvtepu8_epi32,
-                    _mm512_mask_compressstoreu_epi32, _mm512_or_si512, _mm512_set1_epi32,
-                    _mm512_setr_epi32, _mm512_slli_epi32, _mm_loadu_si128,
+                    __m128i, _mm512_add_epi32, _mm512_cvtepu8_epi32, _mm512_maskz_compress_epi32,
+                    _mm512_or_si512, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_slli_epi32,
+                    _mm512_storeu_si512, _mm_loadu_si128,
                 };
                 let dst = self.run_state.runs_tmp.as_mut_ptr().add(n_runs);
                 let codes = _mm_loadu_si128(order.codes.as_ptr().cast::<__m128i>());
@@ -974,7 +974,10 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     ),
                 );
                 let low_candidates = candidates as u16;
-                _mm512_mask_compressstoreu_epi32(dst.cast::<i32>(), low_candidates, entry);
+                // (All 16 lanes are stored, the candidates first: compressing
+                // straight to memory is microcoded on Zen 4.)
+                let first = _mm512_maskz_compress_epi32(low_candidates, entry);
+                _mm512_storeu_si512(dst.cast(), first);
                 let mut end = n_runs + low_candidates.count_ones() as usize;
                 for mv in 16..18 {
                     let entry = u32::from(order.codes[mv]) << 24 | (job as u32) << 5 | mv as u32;
