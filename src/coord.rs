@@ -352,13 +352,11 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     unsafe {
         let tabs = &crate::simd::HOT_TABLES;
         let entry = tabs.sym_edges.get_unchecked(sym);
-        let classify = crate::simd::load(&entry.classes);
-        let positions = crate::simd::load(&entry.perm);
+        let (classify, positions, position_eo) = entry.vectors();
         // Tinv's eo (by source position) is folded into the xor that adds
         // the cube's eo: one vpternlog, and no xor after the position
         // shuffle (part of m7's µop stack: +1.5% at 1T averaged over code
         // offsets, even at 48T).
-        let position_eo = crate::simd::load(&entry.perm_eo);
         let classes = _mm256_xor_si256(
             _mm256_xor_si256(_mm256_shuffle_epi8(classify, cube.0), cube.0),
             position_eo,

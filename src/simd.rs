@@ -15,9 +15,9 @@ use crate::cubie::{CubieCube, Move};
 use std::arch::x86_64::_mm256_mask_blend_epi8;
 use std::arch::x86_64::{
     __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
-    _mm256_castsi256_si128, _mm256_load_si256, _mm256_min_epu8, _mm256_or_si256, _mm256_set1_epi8,
-    _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_store_si256, _mm256_sub_epi8,
-    _mm256_testz_si256, _mm256_xor_si256, _mm_cvtsi128_si64,
+    _mm256_castsi256_si128, _mm256_load_si256, _mm256_loadu_si256, _mm256_min_epu8,
+    _mm256_or_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32,
+    _mm256_store_si256, _mm256_sub_epi8, _mm256_testz_si256, _mm256_xor_si256, _mm_cvtsi128_si64,
 };
 
 /// 32 bytes, aligned for AVX2 loads.
@@ -34,10 +34,10 @@ pub struct Aligned64(pub [u8; 64]);
 // `MOVES`, `MOVE_ORIENTS`, `INVERSE_MOVES`, `SYM_CUBES`, `SYM_CUBE_INVERSES`,
 // `SYM_EDGES`, `SYM_MIRROR`, `SYM_INVERSES`, `SYM_MOVE_MAP`.
 
-/// One symmetry's edge-conjugation vectors (see `coord::edge_parts_sym`):
-/// the piece classes of T, the position permutation Tinv, and Tinv's eo by
-/// source position; padded to 128 bytes, so that an entry's offset is a
-/// scaled index.
+/// One symmetry's edge-conjugation vectors as build.rs generates them (see
+/// `coord::edge_parts_sym`): the piece classes of T, the position
+/// permutation Tinv, and Tinv's eo by source position. The hot path reads
+/// them as a `SymEdgeLine`.
 #[repr(C, align(128))]
 #[derive(Clone, Copy)]
 pub struct SymEdge {
@@ -48,6 +48,53 @@ pub struct SymEdge {
 }
 
 include!(concat!(env!("OUT_DIR"), "/consts.rs"));
+
+/// The edge halves of a `SymEdge` on one cache line. Each is read as the
+/// upper lane of a 32-byte load, whose lower lane is the part before it:
+/// that of `positions` zeroes the lower lane of the shuffled result, so what
+/// the others have there does not matter.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct SymEdgeLine {
+    zeroing: [u8; 16],
+    positions: [u8; 16],
+    classes: [u8; 16],
+    source_flips: [u8; 16],
+}
+
+impl SymEdgeLine {
+    const fn new(sym: &SymEdge) -> SymEdgeLine {
+        let mut line = SymEdgeLine {
+            zeroing: [0x80; 16],
+            positions: [0; 16],
+            classes: [0; 16],
+            source_flips: [0; 16],
+        };
+        let mut i = 0;
+        while i < 16 {
+            line.positions[i] = sym.perm.0[16 + i];
+            line.classes[i] = sym.classes.0[16 + i];
+            line.source_flips[i] = sym.perm_eo.0[16 + i];
+            i += 1;
+        }
+        line
+    }
+
+    /// The vectors of `SymEdge` (`classes`, `perm`, `perm_eo`) in the upper
+    /// lanes; `perm`'s lower lane is 0x80, the others' are unspecified.
+    #[inline(always)]
+    pub(crate) fn vectors(&self) -> (__m256i, __m256i, __m256i) {
+        let line = std::ptr::from_ref(self).cast::<__m256i>();
+        // SAFETY: bytes 0..64 of the line are read, 32 at a time.
+        unsafe {
+            (
+                _mm256_loadu_si256(line.byte_add(16)),
+                _mm256_loadu_si256(line),
+                _mm256_loadu_si256(line.byte_add(32)),
+            )
+        }
+    }
+}
 
 /// The small lookup tables of the move/index hot path in one static, so that
 /// all their accesses share one base register (x86 has no RIP-relative
@@ -63,9 +110,10 @@ pub struct HotTables {
     pub move_orients: [Aligned32; 18],
     /// Each move's inverse (for `premove_inverse`).
     pub inverse_moves: [Aligned32; 18],
-    /// Edge-only conjugation tables (see `coord::edge_key_sym`; 128 bytes
-    /// per symmetry: the entry's offset is a scaled index).
-    pub sym_edges: [SymEdge; 48],
+    /// Edge-only conjugation tables (see `coord::edge_key_sym`; 64 bytes
+    /// per symmetry: a symmetry in bits 4..10 of a packed entry, masked, is
+    /// the entry's offset as an index scaled by 4).
+    pub sym_edges: [SymEdgeLine; 48],
     /// `coord::CO_LOW`, `coord::CO_HIGH`.
     pub co_low: [u32; 256],
     pub co_high: [u32; 64],
@@ -113,7 +161,15 @@ pub static HOT_TABLES: HotTables = HotTables {
     moves: MOVES,
     move_orients: MOVE_ORIENTS,
     inverse_moves: INVERSE_MOVES,
-    sym_edges: SYM_EDGES,
+    sym_edges: {
+        let mut result = [SymEdgeLine::new(&SYM_EDGES[0]); 48];
+        let mut sym = 1;
+        while sym < 48 {
+            result[sym] = SymEdgeLine::new(&SYM_EDGES[sym]);
+            sym += 1;
+        }
+        result
+    },
     co_low: crate::coord::CO_LOW,
     co_high: crate::coord::CO_HIGH,
     co_low_x3: times3(crate::coord::CO_LOW),
