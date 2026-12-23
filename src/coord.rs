@@ -268,6 +268,10 @@ pub fn cocsep(cube: Cube) -> usize {
     clippy::cast_possible_truncation,
     reason = "hot path: `usize` is 64 bits and the pext results are below 2^14"
 )]
+#[cfg_attr(
+    backend = "x86",
+    expect(clippy::useless_conversion, reason = "bytes on the other backends")
+)]
 pub fn cocsep_x3(cube: Cube) -> usize {
     let (co_fields, tetrads) = corner_fields(cube);
     unsafe {
@@ -388,7 +392,7 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         // (64-bit pext: no zero extension of the index.)
         let msplit = u64::from(
             *tabs
-                .rank8
+                .msplits
                 .get_unchecked(_pext_u64(s_mask, u64::from(non_e)) as usize),
         );
         let eslot = u64::from(*tabs.eslot_complement.get_unchecked((non_e >> 16) as usize));
@@ -404,9 +408,14 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
 /// multiply and pext: part of m6-micro's index patch.)
 #[must_use]
 #[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rows are below 70 * N_CLASSES < 2^18"
+)]
 pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, row_mul: u64, eo_mask: u32) -> u64 {
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
-    let row = class as u64 * N_MSPLIT as u64 + msplit;
+    // (32-bit: `HotTables::msplits` is the addition's memory operand.)
+    let row = u64::from(class as u32 * N_MSPLIT as u32 + msplit as u32);
     #[cfg(backend = "x86")]
     let eo = u64::from(unsafe { _pext_u32(eo_bits, eo_mask) });
     #[cfg(not(backend = "x86"))]
