@@ -415,10 +415,59 @@ fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
     }
 }
 
-/// `codes_above` without AVX-512.
-#[cfg(not(avx512))]
+/// `codes_above` with SSE (AVX2 builds: `max(c, t) == t` is `c <= t`).
+#[cfg(all(backend = "x86", not(avx512)))]
+#[inline(always)]
+#[expect(
+    clippy::cast_ptr_alignment,
+    clippy::cast_sign_loss,
+    reason = "unaligned load; a 16-bit mask"
+)]
+fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
+    // SAFETY: SSE2 is a target feature of every x86-64 target; the load is
+    // of `codes[0..16]`.
+    let low = unsafe {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8, _mm_movemask_epi8,
+            _mm_set1_epi8,
+        };
+        let low = _mm_loadu_si128(codes.as_ptr().cast::<__m128i>());
+        let threshold = _mm_set1_epi8(threshold.cast_signed());
+        let not_above = _mm_cmpeq_epi8(_mm_max_epu8(low, threshold), threshold);
+        _mm_movemask_epi8(not_above) as u32 ^ 0xFFFF
+    };
+    low | u32::from(codes[16] > threshold) << 16 | u32::from(codes[17] > threshold) << 17
+}
+
+/// `codes_above` with NEON.
+#[cfg(backend = "neon")]
 #[inline(always)]
 fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is a target feature of every aarch64 target; the loads
+    // are of `codes[0..16]` and of a constant.
+    let low = unsafe {
+        use std::arch::aarch64::{
+            vaddvq_u16, vandq_u8, vcgtq_u8, vdupq_n_u8, vextq_u8, vld1q_u8, vreinterpretq_u16_u8,
+            vzip1q_u8,
+        };
+        let above = vcgtq_u8(vld1q_u8(codes.as_ptr()), vdupq_n_u8(threshold));
+        let bits = vandq_u8(above, vld1q_u8(BITS.as_ptr()));
+        // (The bits of moves m and m + 8 as one 16-bit lane: the sum of the
+        // lanes is the mask.)
+        let pairs = vzip1q_u8(bits, vextq_u8::<8>(bits, bits));
+        vaddvq_u16(vreinterpretq_u16_u8(pairs))
+    };
+    u32::from(low) | u32::from(codes[16] > threshold) << 16 | u32::from(codes[17] > threshold) << 17
+}
+
+#[cfg(not(any(backend = "x86", backend = "neon")))]
+use codes_above_scalar as codes_above;
+
+/// `codes_above` without SIMD.
+#[cfg(any(test, not(any(backend = "x86", backend = "neon"))))]
+#[inline(always)]
+fn codes_above_scalar(codes: &[u8; 18], threshold: u8) -> u32 {
     (0..18).fold(0, |mask, mv| mask | u32::from(codes[mv] > threshold) << mv)
 }
 
@@ -2367,6 +2416,26 @@ mod tests {
                     }
                 }
                 lane.target += 1;
+            }
+        }
+    }
+
+    /// `codes_above` is the scalar mask, for every threshold.
+    #[test]
+    fn codes_above_matches_scalar() {
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200 {
+            let codes: [u8; 18] = std::array::from_fn(|_| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random.to_le_bytes()[4]
+            });
+            for threshold in 0..=u8::MAX {
+                assert_eq!(
+                    codes_above(&codes, threshold),
+                    codes_above_scalar(&codes, threshold)
+                );
             }
         }
     }
