@@ -128,6 +128,7 @@ fn main() -> Result<(), Error> {
         "cargo::rustc-check-cfg=cfg(backend, values(\"x86\", \"neon\", \"wasm\", \"scalar\"))"
     );
     println!("cargo::rustc-check-cfg=cfg(avx512)");
+    println!("cargo::rustc-check-cfg=cfg(avx512_vbmi)");
     // The wasm threads target (its `atomics` feature is not visible to
     // `cfg(target_feature)`): `tables::Memory` allocates there differently.
     println!("cargo::rustc-check-cfg=cfg(wasm_threads)");
@@ -139,6 +140,9 @@ fn main() -> Result<(), Error> {
     // AVX-512 helpers of the lanes kernel (`lanes.rs`) on the x86 backend.
     if backend == "x86" && has("avx512f") && has("avx512bw") && has("avx512vl") {
         println!("cargo::rustc-cfg=avx512");
+        if has("avx512vbmi") {
+            println!("cargo::rustc-cfg=avx512_vbmi");
+        }
     }
     // The library's cubie.rs takes its moves, symmetries and facelet tables
     // from `cubie_consts.rs` (this script's copy derives them).

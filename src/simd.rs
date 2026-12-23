@@ -20,6 +20,12 @@ use std::arch::x86_64::{
     _mm256_testz_si256, _mm256_xor_si256, _mm_cvtsi128_si64,
 };
 
+#[cfg(avx512_vbmi)]
+use std::arch::x86_64::{
+    _mm256_srli_epi64, _mm256_ternarylogic_epi64, _mm512_castsi256_si512, _mm512_castsi512_si256,
+    _mm512_load_si512, _mm512_permutexvar_epi8,
+};
+
 /// 32 bytes, aligned for AVX2 loads.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
@@ -96,6 +102,37 @@ pub struct HotTables {
     /// `Cube::child_lookup` masks by move: all ones for X moves (quarter
     /// turns `mv % 3 == 0`, looked up on the other side first), else 0.
     pub x_move_mask: [u32; 18],
+    /// `Cube::premove_inverse` by move (`premove_table`).
+    #[cfg(avx512_vbmi)]
+    pub premoves: [Aligned64; 18],
+}
+
+/// `Cube::premove_inverse` of a move as one lookup in 64 bytes, by the
+/// 6-bit keys of a cube's bytes (`PREMOVE_KEYS`): the cube bytes of the
+/// move's inverse with the key's orientation added. Edges have the keys
+/// `piece | flip << 4`, corners `piece | (3 - twist) << 3 | 32`.
+#[cfg(avx512_vbmi)]
+const fn premove_table(inverse_move: &Aligned32) -> Aligned64 {
+    let mut table = [0u8; 64];
+    let mut i = 0;
+    while i < 8 {
+        let corner = inverse_move.0[i];
+        let mut twist = 0;
+        while twist < 3 {
+            let sum = ((corner >> 5) + twist) % 3;
+            table[32 + 8 * (3 - twist as usize) + i] = (corner & 0x1F) | sum << 5;
+            twist += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 12 {
+        let edge = inverse_move.0[16 + i];
+        table[i] = edge;
+        table[16 + i] = edge ^ 0x10;
+        i += 1;
+    }
+    Aligned64(table)
 }
 
 /// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
@@ -189,6 +226,16 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
+    #[cfg(avx512_vbmi)]
+    premoves: {
+        let mut result = [Aligned64([0; 64]); 18];
+        let mut mv = 0;
+        while mv < 18 {
+            result[mv] = premove_table(&INVERSE_MOVES[mv]);
+            mv += 1;
+        }
+        result
+    },
 };
 
 /// A cube state in one AVX2 register (layout: see the module docs).
@@ -221,6 +268,11 @@ static ORIENT_BITS: Aligned32 =
 /// subtraction wrapped: twists 3..5 become 0..2, flip 2 becomes 0.
 static ORIENT_WRAP: Aligned32 =
     from_words([0x6060_6060_6060_6060, 0, 0x2020_2020_2020_2020, 0x2020_2020]);
+/// The bits of a `premove_table` key that are bits of the cube byte shifted
+/// right by 2, inverted (the others are its own): the twist and bit 5 of
+/// corners, none of edges.
+#[cfg(avx512_vbmi)]
+static PREMOVE_KEYS: Aligned32 = from_words([0x3838_3838_3838_3838, 0x3838_3838_3838_3838, 0, 0]);
 /// The bytes that hold pieces.
 static USED_BYTES: Aligned32 = from_words([-1, 0, -1, 0xFFFF_FFFF]);
 /// Corner twist bits.
@@ -343,13 +395,32 @@ impl Cube {
         unsafe { self.premove_inverse_unchecked(mv.index()) }
     }
 
-    /// `premove_inverse` without the bounds check of the move table.
+    /// `premove_inverse` without the bounds check of the move table. The
+    /// left operand of this composition is a constant, so with VBMI its sums
+    /// of orientations are in a table, and it is one shuffle.
     ///
     /// # Safety
     /// `mv < 18`.
     #[inline(always)]
     #[must_use]
     pub unsafe fn premove_inverse_unchecked(self, mv: usize) -> Cube {
+        #[cfg(avx512_vbmi)]
+        // SAFETY: `mv < 18` (the caller's contract), and a table is 64 bytes
+        // aligned to 64.
+        unsafe {
+            let table = std::ptr::from_ref(HOT_TABLES.premoves.get_unchecked(mv));
+            // (0x72: `if c { !b } else { a }`.)
+            let keys = _mm256_ternarylogic_epi64::<0x72>(
+                self.0,
+                _mm256_srli_epi64::<2>(self.0),
+                load(&PREMOVE_KEYS),
+            );
+            Cube(_mm512_castsi512_si256(_mm512_permutexvar_epi8(
+                _mm512_castsi256_si512(keys),
+                _mm512_load_si512(table.cast()),
+            )))
+        }
+        #[cfg(not(avx512_vbmi))]
         // SAFETY: `mv < 18` (the caller's contract).
         Cube(load(unsafe { HOT_TABLES.inverse_moves.get_unchecked(mv) })).compose(self)
     }
