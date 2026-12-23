@@ -301,6 +301,10 @@ struct Bufs {
     rest_children_ptr: TaskPtr<u32>,
     lead_counts_ptr: TaskPtr<u32>,
     runs_ptr: TaskPtr<u64>,
+    /// `Inner::stats`, zeroed by `ST_SCATTER` once `ST_KEYS` has read it, and
+    /// whether that is done.
+    stats_ptr: TaskPtr<AtomicU32>,
+    stats_zeroed: bool,
 }
 
 /// The start of a build buffer that the tasks of a stage write at once, each
@@ -1117,6 +1121,7 @@ impl<'a> Pool<'a> {
         let mut bufs = self.bufs.lock().pop().unwrap_or_else(Bufs::sized);
         bufs.pooled = true;
         bufs.stats_from_atomics = false;
+        bufs.stats_zeroed = false;
         bufs
     }
 
@@ -2023,6 +2028,8 @@ fn sort_setup(inner: &mut Inner) -> usize {
     bufs.key_buckets_ptr = TaskPtr(bufs.key_buckets.as_mut_ptr());
     bufs.bucket_counts_ptr = TaskPtr(bufs.bucket_counts.as_mut_ptr());
     bufs.out_ptr = TaskPtr(bufs.out.as_mut_ptr());
+    inner.stats.reserve(n.saturating_sub(inner.stats.len()));
+    bufs.stats_ptr = TaskPtr(inner.stats.as_mut_ptr());
     if inner.split {
         bufs.lead_counts.clear();
         bufs.lead_counts.resize(chunks * LEAD_BUCKETS, 0);
@@ -2195,6 +2202,7 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                 bufs.bucket_counts_ptr.0.add(task * NBUCKETS),
                 NBUCKETS,
             );
+            bufs.stats_ptr.0.add(lo).write_bytes(0, hi - lo);
             for i in lo..hi {
                 let pos = &mut positions[*key_buckets.add(i) as usize];
                 *keys_tmp.add(*pos as usize) = *keys.add(i);
@@ -2282,6 +2290,7 @@ fn sort_stage_done(inner: &mut Inner, stage: usize) -> Option<(usize, usize)> {
         ST_SCATTER => Some((ST_BUCKETS, NBUCKETS)),
         _ if inner.split => {
             let n = inner.jobs.len();
+            bufs.stats_zeroed = true;
             inner.first_runs = u32::try_from(bufs.first_runs).unwrap_or(u32::MAX);
             // SAFETY: the tasks wrote the first-part runs and a rest run per
             // job (and sorted `keys_tmp`).
@@ -2295,6 +2304,7 @@ fn sort_stage_done(inner: &mut Inner, stage: usize) -> Option<(usize, usize)> {
         }
         _ => {
             let n = inner.jobs.len();
+            bufs.stats_zeroed = true;
             // SAFETY: the tasks wrote all of `out` (and sorted `keys_tmp`).
             unsafe {
                 bufs.out.set_len(n);
@@ -2453,11 +2463,18 @@ fn search_claimed(claimed: u32, jobs: u32) {
 fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
     // SAFETY: as in `build`.
     let inner = unsafe { &mut *ctx.inner.get() };
+    let stats_zeroed = inner.b.stats_zeroed;
     pool.put_bufs(std::mem::take(&mut inner.b));
     let sorted = Instant::now();
     let n = inner.jobs.len();
-    inner.stats.clear();
-    inner.stats.resize_with(n, || AtomicU32::new(0));
+    if stats_zeroed {
+        // SAFETY: `ST_SCATTER` wrote a zero for each of the `n` jobs, for
+        // which `sort_setup` made room.
+        unsafe { inner.stats.set_len(n) };
+    } else {
+        inner.stats.clear();
+        inner.stats.resize_with(n, || AtomicU32::new(0));
+    }
     // (The infeasible jobs, at the end, keep the statistic 0.)
     // At least one job is claimed (an infeasible one is skipped): the
     // iteration ends when the claimed jobs end. (Only the feasible jobs are
@@ -5193,6 +5210,10 @@ mod tests {
         inner.read_tag = tag;
         inner.b = Bufs::sized();
         inner.b.stats_from_atomics = true;
+        // (The sort zeroes the statistics.)
+        let sort_keys: Vec<u64> = (0..n)
+            .map(|i| sort_key(&inner.jobs, &inner.stats, true, 16, i))
+            .collect();
         let mut tasks = sort_setup(&mut inner);
         let mut stage = ST_KEYS;
         loop {
@@ -5202,6 +5223,8 @@ mod tests {
                 None => break,
             }
         }
+        assert!(inner.b.stats_zeroed);
+        assert!(inner.stats.iter().all(|stat| stat.load(Relaxed) == 0));
         let threshold = inner.lead_threshold;
         assert!(threshold > 48 && threshold < 200, "{threshold}");
         let first = inner.runs.len() - n;
@@ -5236,7 +5259,7 @@ mod tests {
                     ALL_MOVES
                 };
                 let empty = moves_after(&inner.jobs[i]) & rest == 0;
-                (empty, sort_key(&inner.jobs, &inner.stats, true, 16, i), i)
+                (empty, sort_keys[i], i)
             })
             .collect();
         want.sort_unstable();
