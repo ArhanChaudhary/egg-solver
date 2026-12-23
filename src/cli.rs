@@ -9,7 +9,7 @@ pub mod preflight;
 
 use crate::tables::file::{LoadMode, LoadOptions, ShmPages, TuneMode};
 use crate::tables::shm::{self, Segment};
-use crate::tables::{h48_bytes, H48Table, LoadReport, TableError};
+use crate::tables::{h48_bytes, H48Table, LoadReport, Memory, TableError};
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -258,6 +258,10 @@ impl LoadArgs {
             return Ok(());
         }
         if mode == LoadMode::Copy {
+            // (The hugetlb pool is not part of `MemAvailable`.)
+            if usize::try_from(h48_bytes(meta.k)).is_ok_and(Memory::pool_has) {
+                return Ok(());
+            }
             return preflight::memory(
                 &format!("copying table {path} (h{}) into memory", meta.k),
                 h48_bytes(meta.k),
@@ -495,6 +499,7 @@ fn page_report(start: usize, len: usize) -> String {
     match page {
         0 => "page sizes unknown (not in /proc/self/smaps)".to_string(),
         1_048_576 => "1 GiB pages (hugetlbfs)".to_string(),
+        32_768 => "32 MiB pages (hugetlbfs)".to_string(),
         2048 => "2 MiB pages (hugetlbfs)".to_string(),
         _ => {
             #[expect(clippy::cast_precision_loss, reason = "a report")]

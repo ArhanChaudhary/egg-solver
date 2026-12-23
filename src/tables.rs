@@ -411,6 +411,11 @@ fn quarter_turn_depths() -> Result<Vec<u8>, TableError> {
 // Memory backing for huge tables
 // ---------------------------------------------------------------------------
 
+/// The hugetlb page sizes of `Memory::for_table`, largest first (32 MiB:
+/// aarch64 with 16 KiB base pages). The kernel refuses those it lacks.
+#[cfg(all(target_os = "linux", not(miri)))]
+const POOL_PAGES: [usize; 3] = [1 << 30, 32 << 20, 2 << 20];
+
 /// A memory mapping (anonymous or of a file), unmapped on drop.
 pub struct Memory {
     ptr: *mut u8,
@@ -473,6 +478,96 @@ impl Memory {
                 len,
             })
         }
+    }
+
+    /// Zeroed memory of at least `len` bytes for a table: pages of the
+    /// kernel's hugetlb pool if enough are free, else `anonymous`.
+    ///
+    /// # Errors
+    /// As `anonymous`.
+    pub(crate) fn for_table(len: usize) -> Result<Memory, TableError> {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        for page in POOL_PAGES {
+            // (Populated now: a page that the pool cannot give after all
+            // fails here instead of raising SIGBUS on first use.)
+            if let Some(memory) = Memory::map_pool(len, page).filter(|m| m.populate(page)) {
+                return Ok(memory);
+            }
+        }
+        Memory::anonymous(len)
+    }
+
+    /// Whether `for_table` can have `len` bytes from the hugetlb pool now.
+    pub(crate) fn pool_has(len: usize) -> bool {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            POOL_PAGES
+                .iter()
+                .any(|&page| Memory::map_pool(len, page).is_some())
+        }
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        {
+            let _ = len;
+            false
+        }
+    }
+
+    /// `len` bytes, rounded up to whole hugetlb pages of `page` bytes, which
+    /// the kernel reserves but does not allocate yet. `None` if the pool has
+    /// too few, or the table does not fill one.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn map_pool(len: usize, page: usize) -> Option<Memory> {
+        let len = (len >= page).then(|| len.checked_next_multiple_of(page))??;
+        isize::try_from(len).ok()?;
+        // (No `MAP_NORESERVE`: the mapping must fail if the pool is short.)
+        let flags = libc::MAP_PRIVATE
+            | libc::MAP_ANONYMOUS
+            | libc::MAP_HUGETLB
+            | (page.trailing_zeros().cast_signed() << libc::MAP_HUGE_SHIFT);
+        // SAFETY: a fresh anonymous mapping, unmapped by `drop`.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        (p != libc::MAP_FAILED && !p.is_null()).then(|| Memory {
+            ptr: p.cast::<u8>(),
+            len,
+        })
+    }
+
+    /// Allocate every page (of `page` bytes) of the mapping, with 16
+    /// threads. False if the kernel could not.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn populate(&self, page: usize) -> bool {
+        let per = self.len.div_ceil(16).next_multiple_of(page);
+        std::thread::scope(|s| {
+            let mut threads = Vec::with_capacity(16);
+            let mut populated = true;
+            for start in (0..self.len).step_by(per.max(1)) {
+                let len = per.min(self.len - start);
+                // (A raw pointer is not `Send`: pass the address.)
+                let address = self.ptr as usize + start;
+                let populate = move || {
+                    let range = address as *mut libc::c_void;
+                    // SAFETY: advice on a range of our own mapping.
+                    unsafe { libc::madvise(range, len, libc::MADV_POPULATE_WRITE) == 0 }
+                };
+                match std::thread::Builder::new().spawn_scoped(s, populate) {
+                    Ok(thread) => threads.push(thread),
+                    Err(_) => populated &= populate(),
+                }
+            }
+            for thread in threads {
+                populated &= thread.join().unwrap_or(false);
+            }
+            populated
+        })
     }
 
     /// Zeroed memory where there is no `mmap` (wasm, see `try_anonymous`).
@@ -1171,8 +1266,9 @@ impl H48Table {
 
     /// Open a table file. Files on hugetlbfs (1 GiB pages) and `/dev/shm`
     /// are mapped directly; other files are mapped or copied into anonymous
-    /// huge-page memory, or loaded through a shared memory segment, as
-    /// `options` say (see `open_reporting`).
+    /// huge-page memory (of the hugetlb pool if it has room), or loaded
+    /// through a shared memory segment, as `options` say (see
+    /// `open_reporting`).
     ///
     /// # Errors
     /// If the table's meta cannot be read (`read_meta`), the file size does
@@ -1239,7 +1335,7 @@ impl H48Table {
                 unsafe { Memory::map_read_only(path, len, options.prefault) }.map_err(io_error)?;
             return Ok((H48Table { memory, meta }, report));
         }
-        let memory = Memory::anonymous(len)?;
+        let memory = Memory::for_table(len)?;
         let table_file = std::fs::File::open(path).map_err(io_error)?;
         #[cfg(unix)]
         read_parallel(&table_file, &memory, len).map_err(file::io_error(path))?;
