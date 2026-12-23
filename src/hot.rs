@@ -78,17 +78,21 @@ const fn is_pad(pad: usize) -> bool {
 }
 
 /// Starts section `$name` on a 64-byte boundary, followed by `$pad` bytes
-/// (int3, never executed). The hot function marked
+/// (never executed). The hot function marked
 /// `#[unsafe(link_section = $name)]`, the section's only one, then starts
 /// at offset `$pad` of a 64-byte line. (Module-level asm is emitted before
-/// any function, and the function's own alignment, 16, divides the pad.)
-/// Only on x86-64 Linux (ELF section syntax, tuned on Zen 5): elsewhere the
-/// hot functions stay where the linker puts them (their `link_section` is
-/// set under the same condition).
+/// any function, and the function's own alignment, 16 on x86-64 and 4 on
+/// AArch64, divides the pad.) Only on Linux on these two (ELF section
+/// syntax; the pads are tuned on Zen 5): elsewhere the hot functions stay
+/// where the linker puts them (their `link_section` is set under the same
+/// condition).
 #[macro_export]
 macro_rules! hot_section {
     ($name:literal, $pad:expr) => {
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_os = "linux"
+        ))]
         ::core::arch::global_asm!(
             concat!(".pushsection ", $name, ",\"ax\",@progbits"),
             ".p2align 6",
