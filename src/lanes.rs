@@ -171,6 +171,27 @@ struct Node {
     twin_values: [u8; 6],
 }
 
+/// `node`, in a register that LLVM does not see through. AArch64: LLVM
+/// recomputes a field's address from the lane and the depth in every block
+/// that uses it (three instructions each), rather than keep the node's.
+#[inline(always)]
+fn node_in_register(node: *mut Node) -> *mut Node {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let result: *mut Node;
+        // SAFETY: no instructions: the register keeps its value.
+        unsafe {
+            std::arch::asm!("/* {node} */", node = inlateout(reg) node => result,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        result
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    {
+        node
+    }
+}
+
 /// A move prefix searched as a unit (see `solver::Job`); the cubes are
 /// recomputed from the lane's root when the job runs (`job_cubes`), which
 /// keeps a job at 12 bytes (not measured separately).
@@ -1710,11 +1731,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         }
         // (The twin value is stored only once X passed: part of m6-micro's
         // resolve patch, +4.6% at 48T, +0.9% at 1T.)
-        self.stack[self.depth].twin_values[face] = other_bound;
+        let node = node_in_register(&raw mut self.stack[self.depth]);
         // (The moved cube only now that X passed: see `advance`.)
-        // SAFETY: the pending move is a move (and hinted above).
+        // SAFETY: `node` is the top node, not otherwise borrowed; the face
+        // is below 6 and the pending move is a move (hinted above).
         let moved_child = unsafe {
-            self.stack[self.depth]
+            *(&raw mut (*node).twin_values).cast::<u8>().add(face) = other_bound;
+            (*node)
                 .moved
                 .apply_move_unchecked(usize::from(self.pending_move))
         };
