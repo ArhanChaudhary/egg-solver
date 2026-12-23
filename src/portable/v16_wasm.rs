@@ -5,9 +5,10 @@
 //! `bitmask` is `pmovmskb`.
 
 use std::arch::wasm32::{
-    i16x8_shl, u64x2_extract_lane, u8x16_add, u8x16_bitmask, u8x16_min, u8x16_shr, u8x16_splat,
-    u8x16_sub, u8x16_swizzle, v128, v128_and, v128_andnot, v128_any_true, v128_bitselect,
-    v128_load, v128_or, v128_store, v128_xor,
+    i16x8_extadd_pairwise_u8x16, i16x8_shl, i32x4_extadd_pairwise_u16x8, i8x16_eq, i8x16_shuffle,
+    u32x4_extract_lane, u64x2_extract_lane, u8x16_add, u8x16_bitmask, u8x16_min, u8x16_shr,
+    u8x16_splat, u8x16_sub, u8x16_swizzle, v128, v128_and, v128_andnot, v128_any_true,
+    v128_bitselect, v128_load, v128_or, v128_store, v128_xor,
 };
 
 /// 16 bytes in a `v128`.
@@ -162,15 +163,28 @@ impl V16 {
         u32::from(u8x16_bitmask(shifted))
     }
 
-    /// `(bit 7 of self, bit 6 of self, bit 4 of other)` of each byte, as
-    /// three 16-bit masks (see `bit_mask`).
+    /// The bytes with bit `BIT` set as 0xFF, the others 0.
     #[inline(always)]
     #[must_use]
-    pub fn bit_masks_764(self, other: V16) -> (u32, u32, u32) {
-        (
-            self.bit_mask::<7>(),
-            self.bit_mask::<6>(),
-            other.bit_mask::<4>(),
-        )
+    pub fn bytes_with_bit<const BIT: u32>(self) -> V16 {
+        let bit = u8x16_splat(1 << BIT);
+        V16(i8x16_eq(v128_and(self.0, bit), bit))
+    }
+
+    /// The bytes of a vector of 0xFF and 0, as a 16-bit mask.
+    #[inline(always)]
+    #[must_use]
+    pub fn flag_mask(self) -> u32 {
+        u32::from(u8x16_bitmask(self.0))
+    }
+
+    /// The sum (mod 256) of each group of four bytes, as the four bytes of
+    /// the result, lowest group first.
+    #[inline(always)]
+    #[must_use]
+    pub fn sum4(self) -> u32 {
+        let sums = i32x4_extadd_pairwise_u16x8(i16x8_extadd_pairwise_u8x16(self.0));
+        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(sums, sums);
+        u32x4_extract_lane::<0>(bytes)
     }
 }
