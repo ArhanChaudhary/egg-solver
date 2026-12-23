@@ -209,19 +209,21 @@ fn open_source(path: &str) -> anyhow::Result<H48Table> {
     unsafe { H48Table::open_with(path, &options) }.with_context(|| format!("cannot open {path}"))
 }
 
-/// Peak resident memory of this process, in GiB (0 where unknown: WASI).
+/// Peak resident memory of this process, in GiB (`None` where unknown).
 #[cfg(not(unix))]
-fn peak_rss_gib() -> f64 {
-    0.0
+fn peak_rss_gib() -> Option<f64> {
+    None
 }
 
 /// Peak resident memory of this process, in GiB.
 #[cfg(unix)]
-fn peak_rss_gib() -> f64 {
+fn peak_rss_gib() -> Option<f64> {
     // SAFETY: `usage` is a valid out-pointer.
     let max_rss = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &raw mut usage);
+        if libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) != 0 {
+            return None;
+        }
         usage.ru_maxrss
     };
     // (Linux reports KiB, macOS bytes.)
@@ -232,7 +234,7 @@ fn peak_rss_gib() -> f64 {
     };
     #[expect(clippy::cast_precision_loss, reason = "a report")]
     let gib = max_rss as f64 / unit as f64;
-    gib
+    Some(gib)
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -424,11 +426,8 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     if let Some(bar) = bar {
         bar.finish_and_clear();
     }
-    eprintln!(
-        "generated in {:.1}s, peak memory {:.2} GiB",
-        t.elapsed().as_secs_f64(),
-        peak_rss_gib()
-    );
+    let peak = peak_rss_gib().map_or_else(String::new, |p| format!(", peak memory {p:.2} GiB"));
+    eprintln!("generated in {:.1}s{peak}", t.elapsed().as_secs_f64());
     eprintln!(
         "h{k} base {base}{qtm} distribution {:?}",
         trailer.distribution.unwrap_or_default()
