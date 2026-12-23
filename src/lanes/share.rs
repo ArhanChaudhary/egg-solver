@@ -1912,6 +1912,18 @@ const ST_BUCKETS: usize = 4;
 const SORT_CHUNK: usize = 2048;
 const NBUCKETS: usize = 64;
 const SAMPLE: usize = 16;
+/// Neighbouring jobs per place sampled: they share cache lines, which other
+/// threads wrote last.
+const SAMPLE_RUN: usize = 4;
+
+/// The job of entry `x` (below `NBUCKETS * SAMPLE`) of the sample of `n`
+/// jobs (at least `SORT_MIN`): runs of `SAMPLE_RUN` jobs at even distances,
+/// each from the start of a line of 16 statistics. All are different.
+fn sampled_job(x: usize, n: usize) -> usize {
+    const RUNS: usize = NBUCKETS * SAMPLE / SAMPLE_RUN;
+    const _: () = assert!(SORT_MIN / RUNS >= 16 && SAMPLE_RUN <= 16);
+    (x / SAMPLE_RUN * n / RUNS & !15) + x % SAMPLE_RUN
+}
 
 /// Open build stage `stage` with `tasks` tasks (and list the cube: it may have
 /// been dropped from the open list while the last stage's tasks ran).
@@ -1971,17 +1983,18 @@ fn key_index(k: u64) -> usize {
 fn sort_setup(inner: &mut Inner) -> usize {
     let n = inner.jobs.len();
     let chunks = n.div_ceil(SORT_CHUNK);
-    let sampled = |x: usize| x * n / (NBUCKETS * SAMPLE);
+    let sampled = |x: usize| sampled_job(x, n);
     let from_atomics = inner.b.stats_from_atomics;
-    for x in 0..NBUCKETS * SAMPLE {
+    for x in (0..NBUCKETS * SAMPLE).step_by(SAMPLE_RUN) {
         // (The jobs, or statistics, were just written by other threads.)
         prefetch(&inner.jobs[sampled(x)], false);
+        prefetch(&inner.jobs[sampled(x + SAMPLE_RUN - 1)], false);
         if from_atomics {
             prefetch(&inner.stats[sampled(x)], false);
         }
     }
     if inner.split {
-        for x in 0..NBUCKETS * SAMPLE {
+        for x in (0..NBUCKETS * SAMPLE).step_by(SAMPLE_RUN) {
             prefetch(&inner.leads[sampled(x)], false);
         }
         inner.lead_threshold = lead_threshold(inner, n);
@@ -2050,8 +2063,7 @@ fn lead_threshold(inner: &Inner, n: usize) -> u8 {
     let mut histogram = [0u32; 256];
     let mut total = 0u32;
     for x in 0..NBUCKETS * SAMPLE {
-        let i = x * n / (NBUCKETS * SAMPLE);
-        if let Some((code, _)) = lead_fields(inner.leads[i].load(Relaxed), tag) {
+        if let Some((code, _)) = lead_fields(inner.leads[sampled_job(x, n)].load(Relaxed), tag) {
             histogram[usize::from(code)] += 1;
             total += 1;
         }
