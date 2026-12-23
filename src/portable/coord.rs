@@ -1,10 +1,11 @@
 //! The parts of `coord.rs` that the x86 backend computes with BMI2 (`pext`,
 //! `pdep`) and `pmovmskb`, for the portable backend: same results bit for
 //! bit (tables are shared between backends). Constant-mask `pext`s are
-//! multiply tricks, the variable one is two 6-bit table lookups, and
-//! movemasks are `V16::bit_mask`s.
+//! multiply tricks, the variable one is two 6-bit table lookups (or, on the
+//! hot path, part of `HotTables::rank_halves`), and movemasks are
+//! `V16::bit_mask`s.
 
-use super::{pieces, Cube, HOT_TABLES, V16};
+use super::{pieces, Aligned16, Cube, E_RANK_BITS, HOT_TABLES, V16};
 
 /// `pext(x, mask)` (gather the bits of `x` under `mask`) for 12-bit values:
 /// two 6-bit lookups.
@@ -91,33 +92,50 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
     )
 }
 
+/// The 2-bit field of each byte's position in its group of four
+/// (`V16::sum4_and_mask` packs the fields).
+static CODE_FIELDS: Aligned16 = Aligned16([
+    0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0, 0x03, 0x0C, 0x30, 0xC0,
+]);
+
 /// x86 `coord::edge_parts_sym_raw`: (msplit, eo of edges 0..12 in bits
-/// 16..28, eslot) of `cube` conjugated by symmetry `sym`. One lookup
-/// classifies each piece (E/S flags, eo of T), xor adds the cube's eo and
-/// Tinv's (by source position), a second lookup applies the position
-/// permutation Tinv.
+/// 16..28, eslot) of `cube` conjugated by symmetry `sym`. One lookup gives
+/// each piece's slice code, a second one applies the position permutation
+/// Tinv, and the codes of positions 0..12 are packed into 24 bits. The two
+/// combination ranks (msplit and the E-slice mask's) are sums over the two
+/// halves of these positions: two table entries, added. The eo goes the same
+/// way: that of T by piece, xor the cube's and Tinv's by source position,
+/// permuted.
 #[inline(always)]
 #[must_use]
 pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     let tabs = &HOT_TABLES;
     // SAFETY: symmetries are below 48.
     let line = unsafe { tabs.sym_edges.get_unchecked(sym) };
-    let classes = V16::load(&line.classes.0)
-        .lookup(pieces(cube.edges))
-        .xor(cube.edges.xor(V16::load(&line.source_flips.0)));
-    let conj = classes.lookup(V16::load(&line.positions.0));
-    // (Bytes 12..16 of `conj` are 0: their position index is out of range.)
-    let (e_slice, s_slice, flipped) = conj.bit_masks_764(conj);
-    let non_e = !e_slice & 0xFFF;
-    // SAFETY: a 12-bit pext with 8 mask bits is below 256, and `non_e` is
-    // below 4096.
-    let (msplit, eslot) = unsafe {
-        (
-            u64::from(*tabs.rank8.get_unchecked(pext12(s_slice, non_e) as usize)),
-            u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize)),
-        )
+    let edges = pieces(cube.edges);
+    let positions = V16::load(&line.positions.0);
+    let codes = V16::load(&line.slices.0)
+        .lookup(edges)
+        .lookup(positions)
+        .and(V16::load(&CODE_FIELDS.0));
+    let flips = cube
+        .edges
+        .bytes_with_bit::<4>()
+        .xor(V16::load(&line.source_flips.0))
+        .xor(V16::load(&line.flips.0).lookup(edges))
+        .lookup(positions);
+    let (codes, eo) = codes.sum4_and_mask(flips);
+    // SAFETY: the codes are 24 bits (bytes 12..16 are 0: their position index
+    // is out of range), and an E-slice rank has `E_RANK_BITS` = 9 bits.
+    let (ranks, eslot) = unsafe {
+        let low = tabs.rank_halves.get_unchecked((codes & 0xFFF) as usize)[0];
+        let high = tabs.rank_halves.get_unchecked((codes >> 12) as usize)[1];
+        let ranks = u32::from(low) + u32::from(high);
+        let e_rank = ranks & ((1 << E_RANK_BITS) - 1);
+        (ranks, *tabs.slot_of_rank.get_unchecked(e_rank as usize))
     };
-    (msplit, flipped << 16, eslot)
+    let msplit = u64::from(ranks >> E_RANK_BITS);
+    (msplit, eo << 16, u64::from(eslot))
 }
 
 #[cfg(test)]

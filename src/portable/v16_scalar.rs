@@ -141,15 +141,21 @@ impl V16 {
         m
     }
 
-    /// `(bit 7 of self, bit 6 of self, bit 4 of other)` of each byte, as three
-    /// 16-bit masks (see `bit_mask`).
+    /// The bytes with bit `BIT` set as 0xFF, the others 0.
     #[inline(always)]
     #[must_use]
-    pub fn bit_masks_764(self, other: V16) -> (u32, u32, u32) {
-        (
-            self.bit_mask::<7>(),
-            self.bit_mask::<6>(),
-            other.bit_mask::<4>(),
-        )
+    pub fn bytes_with_bit<const BIT: u32>(self) -> V16 {
+        V16(self.0.map(|x| 0u8.wrapping_sub(x >> BIT & 1)))
+    }
+
+    /// The sum (mod 256) of each group of four bytes of `self`, as the four
+    /// bytes of the first result, lowest group first; and the bytes of
+    /// `flags` (0xFF or 0) as a 16-bit mask.
+    #[inline(always)]
+    #[must_use]
+    pub fn sum4_and_mask(self, flags: V16) -> (u32, u32) {
+        let sums =
+            std::array::from_fn(|i| (0..4).fold(0u8, |sum, j| sum.wrapping_add(self.0[4 * i + j])));
+        (u32::from_le_bytes(sums), flags.bit_mask::<7>())
     }
 }
