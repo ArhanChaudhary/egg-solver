@@ -47,8 +47,8 @@
 //! and everything here runs at job boundaries or once per round.
 //!
 //! In QTM (`Worker<true>`, chosen by the solver's metric) the iterations
-//! and a first pass's phases step by 2, and no iteration is split or records
-//! leads (as stream mode's split iterations, see `lanes`).
+//! and a first pass's phases step by 2, and so does the step from an
+//! iteration that records leads to the split one that reads them.
 //!
 //! All solutions of each cube up to a length (`all_solutions`,
 //! `crate::solutions`) are a mode of the same pool: workers `Worker<_,
@@ -232,6 +232,9 @@ struct Inner {
     runs: Vec<u64>,
     /// Split iterations: leads with codes above it run first.
     lead_threshold: u8,
+    /// A job's bound is tight (`super::tight`) if it is at least the
+    /// remaining depth less this: 0 in HTM, 1 in QTM.
+    tight_slack: u8,
     /// The tags (`lead_tag`) of the leads that this iteration's build reads
     /// and that its jobs write; the cube's part of them (set per cube).
     read_tag: u32,
@@ -659,6 +662,7 @@ impl Inner {
             split: false,
             runs: Vec::new(),
             lead_threshold: u8::MAX,
+            tight_slack: 0,
             read_tag: 0,
             write_tag: 0,
             tag_base: 0,
@@ -1435,12 +1439,12 @@ fn build<const QTM: bool, const ALL: bool>(
     // latency at 48T, not measured alone.)
     let from_atomics =
         !first && len >= job_len && job_len > 0 && parallel && inner.jobs.len() >= SORT_MIN;
-    // (No leads and no split iterations in QTM: see the module docs.)
     plan_leads(
         inner,
         first,
-        !QTM && !ALL && job_len == MAX_JOB_LEN && parallel,
-        !QTM && !ALL && from_atomics,
+        !ALL && job_len == MAX_JOB_LEN && parallel,
+        !ALL && from_atomics,
+        target_step(QTM),
     );
     if !first && !from_atomics {
         copy_stats(inner);
@@ -2080,9 +2084,12 @@ fn lead_run<const QTM: bool, const ALL: bool>(
 ) {
     if children != ALL_MOVES {
         // (The children are normal-side moves: a lead is recorded on the
-        // normal side, and the next iteration has the root there too, its
-        // bounds being below the remaining depth. A job's runs cover all
-        // its children in any case.)
+        // normal side, and the next iteration has the root there too unless
+        // a bound of the job is tight then (QTM: within one of the remaining
+        // depth): the root may branch on the inverse side, and records no
+        // lead there. A job's runs cover all its children in any case: their
+        // sets partition the moves and keep X and X' together, on either
+        // side.)
         sl.lane.stack[0].todo &= children;
         // (A job's runs may end at once: its statistic is added.)
         sl.split = true;
@@ -2110,23 +2117,34 @@ fn run_children(run: u64) -> u32 {
 /// Whether the new iteration of `inner` (the cube's first if `first`)
 /// records its jobs' leads (`record`: its jobs have their full length, and
 /// it is built in stages), and whether it is split (`sorted_in_stages`: its
-/// jobs are those of the last iteration, which recorded them). With h11: T = 17 records, T = 18 (the
+/// jobs are those of the last iteration, which recorded them, `step`
+/// targets below). With h11: T = 17 records, T = 18 (the
 /// last iteration for 95% of the random states that reach it) is split and
 /// records, T = 19 is split, and so on.
 // Split iterations (c11): -2.9% -c 1 at 48T (7 paired holds, nodes -6.8%;
 // -c 0, bench share and the short sets neutral; 1T neutral).
-fn plan_leads(inner: &mut Inner, first: bool, record: bool, sorted_in_stages: bool) {
+fn plan_leads(inner: &mut Inner, first: bool, record: bool, sorted_in_stages: bool, step: u8) {
     if first {
         inner.leads_target = 0;
     }
     let has_leads = !inner.leads.is_empty();
-    inner.split = sorted_in_stages && has_leads && inner.leads_target + 1 == inner.target;
+    inner.split = sorted_in_stages && has_leads && inner.leads_target + step == inner.target;
+    inner.tight_slack = step - 1;
     inner.read_tag = lead_tag(inner.tag_base, inner.leads_target);
     inner.record_leads = !first && record && has_leads && inner.phases == 1;
     if inner.record_leads {
         inner.leads_target = inner.target;
         inner.write_tag = lead_tag(inner.tag_base, inner.target);
     }
+}
+
+/// Whether a bound of `job` is tight (`super::tight`) in iteration
+/// `target`, a bound being tight at `slack` below the remaining depth
+/// (`Inner::tight_slack`).
+#[inline(always)]
+fn tight_job(job: &Job, target: u8, slack: u8) -> bool {
+    u32::from(job.normal_bound.max(job.inverse_bound)) + u32::from(slack) + u32::from(job.cost)
+        >= u32::from(target)
 }
 
 /// The first-part bucket of a lead code (decreasing codes first).
@@ -2164,7 +2182,15 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                         if code > inner.lead_threshold && key >> 63 == 0 {
                             let bucket = lead_bucket(code);
                             lead_counts[bucket] += 1;
-                            if moves_after(&jobs[i]) & !group == 0 {
+                            // (No rest run only if the root branches on the
+                            // normal side, whose moves the group covers: it
+                            // does if no bound is tight, `make_node`. A
+                            // lead read here was recorded by a normal root
+                            // one iteration earlier, which leaves no bound
+                            // tight, unless its tag is another's: 1 in 64.)
+                            if moves_after(&jobs[i]) & !group == 0
+                                && !tight_job(&jobs[i], inner.target, inner.tight_slack)
+                            {
                                 key |= 1 << 63;
                             }
                             // (With the bucket, for `ST_SCATTER`.)
@@ -5149,7 +5175,8 @@ mod tests {
     /// in its first-part run (a lead of the cube above the threshold: its
     /// group) or its rest run; the first-part runs by decreasing lead
     /// bucket, ties in job order; the rest runs in the order of `sort_key`
-    /// (a job without children left has none).
+    /// (a job without children left has none, unless a bound of it is tight:
+    /// its root may branch on the inverse side).
     #[test]
     #[expect(clippy::cast_possible_truncation, reason = "jobs from random bits")]
     fn split_runs_cover_each_child_once() {
@@ -5235,7 +5262,9 @@ mod tests {
                 } else {
                     ALL_MOVES
                 };
-                let empty = moves_after(&inner.jobs[i]) & rest == 0;
+                // (Bounds of 12 at 12 moves left: tight.)
+                let empty = moves_after(&inner.jobs[i]) & rest == 0
+                    && !tight_job(&inner.jobs[i], 16, inner.tight_slack);
                 (empty, sort_key(&inner.jobs, &inner.stats, true, 16, i), i)
             })
             .collect();
