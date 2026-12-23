@@ -411,6 +411,18 @@ fn quarter_turn_depths() -> Result<Vec<u8>, TableError> {
 // Memory backing for huge tables
 // ---------------------------------------------------------------------------
 
+/// The size of the kernel's transparent huge pages (2 MiB, or 32 MiB on
+/// aarch64 with 16 KiB base pages), if it has them.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn transparent_huge_page() -> Option<usize> {
+    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|page: &usize| page.is_power_of_two())
+}
+
 /// A memory mapping (anonymous or of a file), unmapped on drop.
 pub struct Memory {
     ptr: *mut u8,
@@ -472,6 +484,52 @@ impl Memory {
                 ptr: p.cast::<u8>(),
                 len,
             })
+        }
+    }
+
+    /// Move what is not yet on transparent huge pages of `page` bytes onto
+    /// them (`MADV_COLLAPSE`, Linux 6.1), as far as the kernel finds free
+    /// ones. The contents stay the same.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn collapse(&self, page: usize) {
+        /// (musl's libc bindings lack it.)
+        const MADV_COLLAPSE: libc::c_int = 25;
+        /// Pages the kernel may fail to find before the rest is left as is:
+        /// each failure can cost it a search through all of memory.
+        const MAX_FAILURES: usize = 8;
+        const RANGE_PAGES: usize = 512;
+        let skipped = self.ptr.addr().next_multiple_of(page) - self.ptr.addr();
+        let pages = self.len.saturating_sub(skipped) / page;
+        // (Page ranges, the next one last.) The kernel gives up on a range
+        // at the first page it cannot find, so a failed range is halved.
+        let mut ranges: Vec<(usize, usize)> = (0..pages)
+            .step_by(RANGE_PAGES)
+            .map(|first| (first, RANGE_PAGES.min(pages - first)))
+            .rev()
+            .collect();
+        let mut failures = 0;
+        while let Some((first, count)) = ranges.pop() {
+            // SAFETY: advice on whole huge pages of our own mapping.
+            let result = unsafe {
+                let start = self.ptr.add(skipped + first * page);
+                libc::madvise(start.cast(), count * page, MADV_COLLAPSE)
+            };
+            if result == 0 {
+                continue;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                return;
+            }
+            if count > 1 {
+                let half = count / 2;
+                ranges.push((first + half, count - half));
+                ranges.push((first, half));
+            } else {
+                failures += 1;
+                if failures == MAX_FAILURES {
+                    return;
+                }
+            }
         }
     }
 
@@ -1239,10 +1297,23 @@ impl H48Table {
                 unsafe { Memory::map_read_only(path, len, options.prefault) }.map_err(io_error)?;
             return Ok((H48Table { memory, meta }, report));
         }
-        let memory = Memory::anonymous(len)?;
+        // (Whole huge pages: the kernel aligns such a mapping to them.)
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let huge_page = transparent_huge_page();
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let mapped_len = huge_page
+            .and_then(|page| len.checked_next_multiple_of(page))
+            .unwrap_or(len);
+        #[cfg(not(all(target_os = "linux", not(miri))))]
+        let mapped_len = len;
+        let memory = Memory::anonymous(mapped_len)?;
         let table_file = std::fs::File::open(path).map_err(io_error)?;
         #[cfg(unix)]
         read_parallel(&table_file, &memory, len).map_err(file::io_error(path))?;
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if let Some(page) = huge_page {
+            memory.collapse(page);
+        }
         #[cfg(not(unix))]
         {
             // SAFETY: `len` bytes of our own memory.
