@@ -2804,7 +2804,7 @@ where
                 // else accesses it during the visit.
                 let lane = unsafe { &mut (*next).lane };
                 let value = lane.pending_value(solver);
-                let outcome = match lane.phase {
+                let outcome = match lane.phase() {
                     Phase::WaitOther => {
                         if lane.resolve_other(value, solver) {
                             // SAFETY: at most one past the active lanes.
