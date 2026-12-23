@@ -1030,6 +1030,30 @@ impl H48Table {
     }
 }
 
+/// Distribution of the 2-bit codes over the real entries of a row.
+#[inline(always)]
+fn row_distribution(row: &[AtomicU64; WORDS_PER_ROW]) -> [u64; 4] {
+    const LOW: u64 = 0x5555_5555_5555_5555;
+    // Codes with the low bit set, with the high bit set, and with both.
+    let (mut low, mut high, mut both) = (0, 0, 0);
+    for (group, [first, second]) in row.as_chunks::<2>().0.iter().enumerate() {
+        // (Slots 0 and 1 hold the group minimum, slot 511 is unused.)
+        let first = first.load(Ordering::Relaxed) & !0xF;
+        let mut second = second.load(Ordering::Relaxed);
+        if group == WORDS_PER_ROW / 2 - 1 {
+            second &= !(3 << 62);
+        }
+        // The low bits of the codes of both words, and the high ones.
+        let lows = (first & LOW) | ((second & LOW) << 1);
+        let highs = ((first >> 1) & LOW) | (second & !LOW);
+        low += u64::from(lows.count_ones());
+        high += u64::from(highs.count_ones());
+        both += u64::from((lows & highs).count_ones());
+    }
+    let entries = 32 * WORDS_PER_ROW as u64 - 17;
+    [entries + both - low - high, low - both, high - both, both]
+}
+
 /// Distribution of the 2-bit codes over the real entries of whole rows of a
 /// table (`words` from the start of a row).
 ///
@@ -1039,20 +1063,20 @@ pub fn distribution(
     words: &[AtomicU64],
     threads: usize,
 ) -> Result<[u64; 4], crate::parallel::WorkerPanicked> {
-    let per_thread = words.len().div_ceil(threads.max(1)).max(1);
+    let per_thread = words
+        .len()
+        .div_ceil(threads.max(1))
+        .next_multiple_of(WORDS_PER_ROW)
+        .max(WORDS_PER_ROW);
     let mut total = [0u64; 4];
     let chunks: Vec<&[AtomicU64]> = words.chunks(per_thread).collect();
     let counts = crate::parallel::on_threads(chunks.len(), |t| {
         let mut counts = [0u64; 4];
-        for (w, word) in ((t * per_thread) as u64..).zip(chunks.get(t).copied().unwrap_or(&[])) {
-            let bits = word.load(Ordering::Relaxed);
-            let mask = entry_low_bits(w);
-            let lo = bits & mask;
-            let hi = (bits >> 1) & mask;
-            counts[3] += u64::from((lo & hi).count_ones());
-            counts[2] += u64::from((!lo & hi).count_ones());
-            counts[1] += u64::from((lo & !hi).count_ones());
-            counts[0] += u64::from((mask & !lo & !hi).count_ones());
+        let words = chunks.get(t).copied().unwrap_or(&[]);
+        for row in words.as_chunks::<WORDS_PER_ROW>().0 {
+            for (sum, count) in counts.iter_mut().zip(row_distribution(row)) {
+                *sum += count;
+            }
         }
         counts
     })?;
@@ -1485,6 +1509,27 @@ pub(crate) fn scratch_path(name: &str) -> std::path::PathBuf {
 mod tests {
     use super::*;
     use crate::cubie::*;
+
+    #[test]
+    fn row_distribution_counts_entries() {
+        let mut rng = Rng(29);
+        for sparse in [false, true] {
+            let row: [AtomicU64; WORDS_PER_ROW] = std::array::from_fn(|_| {
+                let bits = rng.next_u64();
+                AtomicU64::new(if sparse { bits & rng.next_u64() } else { bits })
+            });
+            let mut want = [0u64; 4];
+            for (w, word) in (0u64..).zip(&row) {
+                let bits = word.load(Ordering::Relaxed);
+                for slot in 0..32 {
+                    if (entry_low_bits(w) >> (2 * slot)) & 1 == 1 {
+                        want[((bits >> (2 * slot)) & 3) as usize] += 1;
+                    }
+                }
+            }
+            assert_eq!(row_distribution(&row), want);
+        }
+    }
 
     /// Atomic generator writes finish before any immutable byte view is made.
     #[test]
