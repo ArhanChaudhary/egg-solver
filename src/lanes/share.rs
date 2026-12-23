@@ -1071,7 +1071,7 @@ impl<'a> Pool<'a> {
             ctx.rarely_written.listed.store(true, Relaxed);
             open.push(ctx.clone());
         }
-        self.open_count.store(open.len(), Relaxed);
+        self.open_count.store(open.len(), Release);
         drop(open);
         self.epoch.fetch_add(1, Release);
     }
@@ -1107,7 +1107,7 @@ impl<'a> Pool<'a> {
             // latency at 48T.)
             let mut open = self.open.write();
             open.retain(keep_open);
-            self.open_count.store(open.len(), Relaxed);
+            self.open_count.store(open.len(), Release);
         }
         found
     }
@@ -3880,8 +3880,28 @@ where
         false
     }
 
+    /// Whether every cube on the open list is one of this thread's: then
+    /// the list, whose lock all threads share, has nothing to offer that
+    /// `locals` have not. (A cube published meanwhile raises the epoch, at
+    /// which the callers look again.)
+    fn only_own_cubes_open(&self) -> bool {
+        // (Acquire: a cube counted out of the list is seen as not `listed`.)
+        let open = self.pool.open_count.load(Acquire);
+        let own = self
+            .locals
+            .iter()
+            .flatten()
+            .filter(|local| local.ctx.rarely_written.listed.load(Relaxed))
+            .count();
+        open <= own
+    }
+
     /// Start a job of the oldest cube with unclaimed jobs in lane `li`.
     fn open_cube(&mut self, li: usize) -> bool {
+        // (With few cubes, `refill` has tried this thread's own.)
+        if self.pool.few() && self.only_own_cubes_open() {
+            return false;
+        }
         for _ in 0..4 {
             self.counts[C_SCANS] += 1;
             let Some(ctx) = self.pool.find_open(false) else {
@@ -4274,8 +4294,10 @@ where
                     while build_task(&mut self.scratch, self.solver, pool, &loc.ctx, self.id) {}
                 }
             }
-            while let Some(ctx) = pool.find_open(true) {
-                while build_task(&mut self.scratch, self.solver, pool, &ctx, self.id) {}
+            if !self.only_own_cubes_open() {
+                while let Some(ctx) = pool.find_open(true) {
+                    while build_task(&mut self.scratch, self.solver, pool, &ctx, self.id) {}
+                }
             }
             self.fill_idle(0);
             if self.active_lanes > 0 {
