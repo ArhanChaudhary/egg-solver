@@ -1808,8 +1808,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             solver.base + 3
         };
         if todo == 0 || child_remaining.wrapping_sub(1) >= max_value {
-            // SAFETY: the child's depth is at most the target, below MAXD.
-            unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+            self.store_top(node);
             return self.advance_cold(solver);
         }
         // (Below 18: move masks are subsets of ALL_MOVES.)
@@ -1830,8 +1829,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_cube = other_child;
         self.pending_move = mv as u8;
         let (index, corner_bound) = solver.index(other_child);
-        // SAFETY: as above.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+        self.store_top(node);
         if corner_bound > child_remaining {
             self.note(mv, face, corner_bound);
             self.skip_xprime(mv);
@@ -1858,8 +1856,20 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     ) {
         let child = self.child_node(moved_child, other_child, moved_bound, other_bound);
         self.depth += 1;
+        self.store_top(child);
+    }
+
+    /// Store a pushed node as the top one, but for its twin values: each is
+    /// read only after the X child of its face wrote it, so what an earlier
+    /// node left there stays (debug builds reset them, to check that).
+    #[inline(always)]
+    fn store_top(&mut self, mut node: Node) {
         // SAFETY: the child's depth is at most the target, below MAXD.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = child };
+        let top = unsafe { self.stack.get_unchecked_mut(self.depth) };
+        if !cfg!(debug_assertions) {
+            node.twin_values = top.twin_values;
+        }
+        *top = node;
     }
 
     /// The pending child as a node (see `push_child`): `make_node` of the
