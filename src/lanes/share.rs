@@ -1912,6 +1912,8 @@ const ST_BUCKETS: usize = 4;
 const SORT_CHUNK: usize = 2048;
 const NBUCKETS: usize = 64;
 const SAMPLE: usize = 16;
+/// How many jobs ahead the gather of the sorted jobs prefetches.
+const GATHER_AHEAD: usize = 16;
 
 /// Open build stage `stage` with `tasks` tasks (and list the cube: it may have
 /// been dropped from the open list while the last stage's tasks ran).
@@ -2141,6 +2143,7 @@ fn lead_bucket(code: u8) -> usize {
 /// Tasks of a stage run concurrently only with each other, after
 /// `sort_setup` and the previous stages.
 #[expect(clippy::cast_possible_truncation, reason = "bucket indices < NBUCKETS")]
+#[expect(clippy::too_many_lines, reason = "the stages of one sort, in place")]
 unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
     let jobs = &inner.jobs;
     let bufs = &inner.b;
@@ -2158,8 +2161,10 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                     // A first-part run for a lead above the threshold; the
                     // job's rest run (none if no child is left).
                     let mut rest = ALL_MOVES;
+                    // (`leads` has an entry per possible job.)
+                    debug_assert!(i < inner.leads.len());
                     if let Some((code, group)) =
-                        lead_fields(inner.leads[i].load(Relaxed), inner.read_tag)
+                        lead_fields(inner.leads.get_unchecked(i).load(Relaxed), inner.read_tag)
                     {
                         if code > inner.lead_threshold && key >> 63 == 0 {
                             let bucket = lead_bucket(code);
@@ -2196,9 +2201,14 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                 NBUCKETS,
             );
             for i in lo..hi {
-                let pos = &mut positions[*key_buckets.add(i) as usize];
-                *keys_tmp.add(*pos as usize) = *keys.add(i);
+                // (`ST_KEYS`'s buckets are below `NBUCKETS`. The position is
+                // stored before the key: LLVM would load it again after a
+                // write that might alias it.)
+                debug_assert!((*key_buckets.add(i) as usize) < NBUCKETS);
+                let pos = positions.get_unchecked_mut(*key_buckets.add(i) as usize);
+                let at = *pos as usize;
                 *pos += 1;
+                *keys_tmp.add(at) = *keys.add(i);
             }
             if inner.split {
                 // The first-part runs, at their positions (`sort_stage_done`).
@@ -2212,9 +2222,12 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                         continue;
                     }
                     let group = ALL_MOVES & !rest;
-                    let pos = &mut lead_positions[(rest >> 24) as usize];
-                    *bufs.runs_ptr.0.add(*pos as usize) = i as u64 | u64::from(group) << 32;
+                    // (`lead_bucket`s are below `LEAD_BUCKETS`.)
+                    debug_assert!(((rest >> 24) as usize) < LEAD_BUCKETS);
+                    let pos = lead_positions.get_unchecked_mut((rest >> 24) as usize);
+                    let at = *pos as usize;
                     *pos += 1;
+                    *bufs.runs_ptr.0.add(at) = i as u64 | u64::from(group) << 32;
                 }
             }
         }
@@ -2236,11 +2249,19 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                 return;
             }
             let out = bufs.out_ptr.0.add(lo);
-            for (p, &key) in run.iter().enumerate() {
-                if let Some(&ahead) = run.get(p + 16) {
-                    prefetch(&jobs[key_index(ahead)], false);
-                }
-                *out.add(p) = jobs[key_index(key)];
+            // (The low bits of a key are the index of its job.)
+            debug_assert!(run.iter().all(|&key| key_index(key) < jobs.len()));
+            let job = |key: u64| jobs.as_ptr().add(key_index(key));
+            for &key in run.iter().take(GATHER_AHEAD) {
+                crate::prefetch::read(job(key));
+            }
+            let ahead = run.get(GATHER_AHEAD..).unwrap_or(&[]);
+            for (p, (&key, &later)) in run.iter().zip(ahead).enumerate() {
+                crate::prefetch::read(job(later));
+                *out.add(p) = *job(key);
+            }
+            for (p, &key) in run.iter().enumerate().skip(ahead.len()) {
+                *out.add(p) = *job(key);
             }
         }
     }
