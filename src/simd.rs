@@ -70,14 +70,17 @@ pub struct HotTables {
     pub co_low: [u32; 256],
     pub co_high: [u32; 64],
     /// `co_low`, `co_high` and `rank8` (of tetrad masks) times 3: the byte
-    /// offset of a packed cocsep entry (`coord::cocsep_x3`).
+    /// offset of a packed cocsep entry (`coord::cocsep_x3`). (All 32 bits
+    /// wide: an `add` takes them as memory operands.)
     pub co_low_x3: [u32; 256],
     pub co_high_x3: [u32; 64],
-    pub tetrads_x3: [u8; 256],
+    pub tetrads_x3: [u32; 256],
     /// `coord::ESLOT` indexed by the complement (in 12 bits) of the mask.
     pub eslot_complement: [u16; 4096],
-    /// `coord::RANK8`.
+    /// `coord::RANK8`, and the same as 32-bit values, the memory operand of
+    /// `coord::index_sym`'s addition (0 for other masks).
     pub rank8: [u8; 256],
+    pub msplits: [u32; 256],
     /// `pext` masks of `coord::cocsep` (read from memory: no 64-bit
     /// immediates per call): orientations of corners 0..6, tetrads.
     pub co_pext_mask: u64,
@@ -98,7 +101,22 @@ pub struct HotTables {
     pub x_move_mask: [u32; 18],
 }
 
-/// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
+/// `coord::RANK8` as 32-bit values. (Only masks of 4 bits occur; the others
+/// are 0.)
+const fn ranks() -> [u32; 256] {
+    let mut result = [0u32; 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let rank = crate::coord::RANK8_CONST[mask];
+        if rank != 0xFF {
+            result[mask] = rank as u32;
+        }
+        mask += 1;
+    }
+    result
+}
+
+/// Times 3, for `HotTables::co_low_x3`, `co_high_x3` and `tetrads_x3`.
 const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
     let mut result = [0u32; N];
     let mut i = 0;
@@ -118,18 +136,7 @@ pub static HOT_TABLES: HotTables = HotTables {
     co_high: crate::coord::CO_HIGH,
     co_low_x3: times3(crate::coord::CO_LOW),
     co_high_x3: times3(crate::coord::CO_HIGH),
-    tetrads_x3: {
-        // (Only masks of 4 corners occur; the others keep the 0xFF marker.)
-        let mut result = [0xFFu8; 256];
-        let mut i = 0;
-        while i < 256 {
-            if crate::coord::RANK8_CONST[i] != 0xFF {
-                result[i] = 3 * crate::coord::RANK8_CONST[i];
-            }
-            i += 1;
-        }
-        result
-    },
+    tetrads_x3: times3(ranks()),
     eslot_complement: {
         let mut result = [0u16; 4096];
         let mut mask = 0;
@@ -140,6 +147,7 @@ pub static HOT_TABLES: HotTables = HotTables {
         result
     },
     rank8: crate::coord::RANK8_CONST,
+    msplits: ranks(),
     co_pext_mask: 0x0060_6060_6060_6060,
     tetrad_pext_mask: 0x0404_0404_0404_0404,
     stat_pairs: crate::lanes::STAT_PAIRS,
