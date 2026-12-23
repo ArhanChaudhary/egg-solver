@@ -1337,6 +1337,89 @@ impl<const QTM: bool, const ALL: bool> SharedLane<QTM, ALL> {
     }
 }
 
+impl<const QTM: bool, const ALL: bool> SharedLane<QTM, ALL> {
+    /// Take over the job in progress of `from`, a lane waiting for a lookup;
+    /// this lane has none.
+    fn take_job_of(&mut self, from: &mut Self) {
+        // (All fields are named, so that none is forgotten.)
+        let Self {
+            lane,
+            slot,
+            job,
+            entry,
+            lead_children,
+            split,
+            phase,
+            nodes_at_start,
+            lookups_at_start,
+            started,
+        } = from;
+        self.lane.take_run_of(lane);
+        self.slot = std::mem::replace(slot, NO_SLOT);
+        self.job = *job;
+        self.entry = *entry;
+        self.lead_children = *lead_children;
+        self.split = *split;
+        self.phase = *phase;
+        self.nodes_at_start = *nodes_at_start;
+        self.lookups_at_start = *lookups_at_start;
+        self.started = *started;
+    }
+}
+
+impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
+    /// (Shared lanes.) Go on with the search of `from`, which waits for a
+    /// lookup. Only the used part of the stack is copied: a lane is 3.7 KB.
+    /// The node and lookup counters run on from job to job: they are swapped.
+    fn take_run_of(&mut self, from: &mut Self) {
+        // (All fields are named, so that none is forgotten.)
+        let Self {
+            root,
+            root_inverse,
+            jobs,
+            target,
+            stack,
+            depth,
+            phase,
+            pending_cube,
+            pending_move,
+            pending_face,
+            pending_index,
+            pending_corner_bound,
+            pending_other_bound,
+            child_stats,
+            stats,
+            // Not of a shared job's search.
+            cube_index: _,
+            started: _,
+            jobs_tmp: _,
+            job_pos: _,
+            run_state: _,
+            job_stat: _,
+            solution: _,
+            shared: _,
+        } = from;
+        // (Up to the pending child's move, at `depth + 1`.)
+        debug_assert!(*depth + 1 < MAXD);
+        let used = (*depth + 2).min(MAXD);
+        self.stack[..used].copy_from_slice(&stack[..used]);
+        self.depth = *depth;
+        self.target = *target;
+        self.root = *root;
+        self.root_inverse = *root_inverse;
+        self.phase = *phase;
+        self.pending_cube = *pending_cube;
+        self.pending_move = *pending_move;
+        self.pending_face = *pending_face;
+        self.pending_index = *pending_index;
+        self.pending_corner_bound = *pending_corner_bound;
+        self.pending_other_bound = *pending_other_bound;
+        self.child_stats = *child_stats;
+        std::mem::swap(&mut self.jobs, jobs);
+        std::mem::swap(&mut self.stats, stats);
+    }
+}
+
 /// (All solutions.) How a lane that found a solution goes on
 /// (`Worker::found_all`).
 enum AllStep {
@@ -3258,14 +3341,14 @@ where
         slot
     }
 
+    /// Lane `i`'s job ended and there is no other: the last active lane's
+    /// job moves to it.
     fn deactivate(&mut self, i: usize) {
         self.active_lanes -= 1;
-        debug_assert!(i <= self.active_lanes);
-        // SAFETY: `i` and the last active lane are below `lanes.len()`
-        // (`ptr::swap` allows them to be the same lane).
-        unsafe {
-            let base = self.lanes.as_mut_ptr();
-            std::ptr::swap(base.add(i), base.add(self.active_lanes));
+        let last = self.active_lanes;
+        debug_assert!(i <= last);
+        if let Ok([to, from]) = self.lanes.get_disjoint_mut([i, last]) {
+            to.take_job_of(from);
         }
     }
 
