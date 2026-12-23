@@ -1472,8 +1472,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
                 parent.lower_bound = lower_bound;
                 remaining_depth = parent.remaining_depth;
+                // (In the register only: the next generated move stores it,
+                // and a node without one is done.)
                 todo = parent.todo & keep;
-                parent.todo = todo;
                 continue;
             }
             // (The move just counted, now removed from `todo`.) Below 18:
