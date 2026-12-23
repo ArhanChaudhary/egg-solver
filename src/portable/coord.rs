@@ -62,21 +62,16 @@ pub fn pdep12(x: u32, mask: u32) -> u32 {
 /// (8 bits).
 #[inline(always)]
 #[must_use]
-#[expect(clippy::cast_possible_truncation, reason = "fields of the low bytes")]
 pub fn corner_fields(cube: Cube) -> (u64, u64) {
     let corners = cube.corners_u64();
-    // Twists at bits 0, 8, 16, 24 (corners 0..4): the multiply puts field j
-    // at bit 8j + 6i for each i, and i = 3 - j lands at 18 + 2j; no two
-    // terms overlap (so no carries).
-    let low4 = (corners >> 5) as u32 & 0x0303_0303;
-    let co_low = (low4.wrapping_mul(0x0004_1041) >> 18) & 0xFF;
-    // Corners 4..7: the same with three fields (i = 2 - j, at 12 + 2j).
-    let high3 = (corners >> 37) as u32 & 0x0003_0303;
-    let co_high = (high3.wrapping_mul(0x1041) >> 12) & 0x3F;
-    // Tetrad bit (bit 2) of each byte: byte i's bit lands at 56 + i.
-    let tetrads =
-        ((corners >> 2) & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56;
-    (u64::from(co_low | co_high << 8), tetrads)
+    // Corner j's twist is at bit 8j + 5; the multiply copies it to bits
+    // 8j + 5 + 6i for i < 4, all of them apart (so no carries). i = 3 - j % 4
+    // packs corners 0..4 at bits 23..31 and corners 4..7 at bits 55..61.
+    let twists = (corners & 0x6060_6060_6060_6060).wrapping_mul(0x0004_1041);
+    let co_fields = (twists >> 23 & 0xFF) | (twists >> 55 & 0x3F) << 8;
+    // Tetrad bit (bit 8i + 2) of corner i: the multiply puts it at 56 + i.
+    let tetrads = (corners & 0x0404_0404_0404_0404).wrapping_mul(0x0040_8102_0408_1020) >> 56;
+    (co_fields, tetrads)
 }
 
 /// Edge masks: (E-slice positions, S-slice positions, flipped edges), 12
