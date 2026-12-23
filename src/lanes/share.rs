@@ -548,11 +548,11 @@ struct CubeCtx {
     /// A first pass's shortest solution so far.
     pass: Mutex<PassState>,
     inner: UnsafeCell<Inner>,
-    /// (trace) Per build task (stage - 1) * 256 + task: thread + 1, start and
-    /// end (ms, f32 bits).
+    /// (trace, else empty) Per build task (stage - 1) * 256 + task: the thread
+    /// (its number + 1), start and end (ms, f32 bits).
     task_log: Box<[[AtomicU32; 3]]>,
-    /// (trace) Per thread: ns from `started` when it last finished its
-    /// claimed jobs (`settle`).
+    /// (trace, else empty) Per thread: ns from `started` when it last finished
+    /// its claimed jobs (`settle`).
     thread_done_ns: Box<[AtomicU64]>,
 }
 
@@ -3816,6 +3816,7 @@ where
                 bound.max(bound_inverse).max(1)
             };
             inner.tag_base = u32::try_from(index % 64).unwrap_or(0) * 4;
+            let traced = pool.trace || pool.trace_bits & TRACE_TASKS != 0;
             let ctx = Arc::new(CubeCtx {
                 index,
                 started,
@@ -3840,8 +3841,12 @@ where
                 }),
                 result: Mutex::new((None, 0.0)),
                 pass: Mutex::new(PassState::default()),
-                task_log: (0..1024).map(|_| Default::default()).collect(),
-                thread_done_ns: (0..pool.nthreads).map(|_| AtomicU64::new(0)).collect(),
+                task_log: (0..if traced { 1024 } else { 0 })
+                    .map(|_| Default::default())
+                    .collect(),
+                thread_done_ns: (0..if traced { pool.nthreads } else { 0 })
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
                 inner: UnsafeCell::new(inner),
             });
             {
