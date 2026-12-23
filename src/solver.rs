@@ -28,7 +28,7 @@
 //! and the bounds learned from a child or sibling are lowered by the moves
 //! between them (see `Learned`).
 
-use crate::coord::{cocsep_x3, index_sym};
+use crate::coord::{cocsep_x3, index_sym_shifted};
 use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::{move_cost, Metric};
 use crate::simd::Cube;
@@ -88,7 +88,7 @@ pub struct Solver<'a> {
     table_ptr: *const u8,
     /// `corners.packed_ptr()`, cached (saves a dependent load per index).
     packed_ptr: *const u8,
-    /// `coord::index_sym` constants of the table's `k` (with `packed_ptr`,
+    /// `coord::index_sym_shifted` constants of the table's `k` (with `packed_ptr`,
     /// part of m6-micro's index patch: +0.7% at 1T, -0.4% at 48T).
     row_mul: u64,
     eo_mask: u32,
@@ -167,7 +167,7 @@ struct Child {
     /// The moved cube (of the node's chosen side) and the other side's cube.
     moved: Cube,
     other: Cube,
-    /// Pending table index.
+    /// `Solver::index` of the pending lookup.
     index: u64,
     mv: u8,
     /// Moves left to the target after this child's move (in QTM 2 fewer
@@ -353,7 +353,7 @@ impl<'a> Solver<'a> {
             table,
             table_ptr: table.ptr(),
             packed_ptr: corners.packed_ptr(),
-            row_mul: 1 << (k + 9),
+            row_mul: 1 << (k + 10),
             eo_mask: u32::MAX.unbounded_shr(32 - k) << (28 - k),
             base,
             max_value: match metric {
@@ -416,7 +416,9 @@ impl<'a> Solver<'a> {
         self.metric.max_target()
     }
 
-    /// (table index, corner lower bound) of a cube.
+    /// (bit offset of the table entry, corner lower bound) of a cube. The
+    /// offset is twice the table index: a word's number and the shift within
+    /// it (`value`) are its bits from 6 up and its low 6 bits.
     #[inline(always)]
     pub(crate) fn index(&self, cube: Cube) -> (u64, u8) {
         // `self.corners.packed(cocsep(cube))`
@@ -428,30 +430,31 @@ impl<'a> Solver<'a> {
                 .cast::<u32>()
                 .read_unaligned()
         };
-        let index = index_sym(
+        let bit = index_sym_shifted::<1>(
             cube,
             packed_sym_to_rep(packed),
             packed_class(packed),
             self.row_mul,
             self.eo_mask,
         );
-        (index, packed_depth(packed))
+        (bit, packed_depth(packed))
     }
 
-    /// The lower bound of table entry `index`: `base + code`, or for code 0
-    /// (at most `base`) the larger of the group minimum and the corner bound.
+    /// The lower bound of the table entry at bit `bit` (of `index`):
+    /// `base + code`, or for code 0 (at most `base`) the larger of the group
+    /// minimum and the corner bound.
     #[inline(always)]
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
-    pub(crate) fn value(&self, index: u64, corner_bound: u8) -> u8 {
+    pub(crate) fn value(&self, bit: u64, corner_bound: u8) -> u8 {
         // `H48Table::get` through the cached pointer.
-        // SAFETY: indexes are of the table (`index`), whose words are all
+        // SAFETY: entries are of the table (`index`), whose words are all
         // in its memory.
         let (code, group_min) = unsafe {
             let words = self.table_ptr.cast::<u64>();
-            let w = (index >> 5) as usize;
+            let w = (bit >> 6) as usize;
             let word = *words.add(w);
             let group_min = *words.add(w & !1) & 15;
-            (((word >> ((index & 31) * 2)) & 3) as u8, group_min as u8)
+            (((word >> (bit & 63)) & 3) as u8, group_min as u8)
         };
         if code == 0 {
             group_min.max(corner_bound)
@@ -460,13 +463,13 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// Prefetch table entry `index` (`H48Table::prefetch`).
+    /// Prefetch the table entry at bit `bit` (`H48Table::prefetch`).
     #[inline(always)]
-    pub(crate) fn prefetch(&self, index: u64) {
+    pub(crate) fn prefetch(&self, bit: u64) {
         // NTA: each line is read once; less L2 pollution (cocsep data).
         // (+2.6% at 48T when added, prefetch-nta.)
         // SAFETY: an entry of the table (indices are below its size).
-        unsafe { crate::prefetch::read_once(self.table_ptr.wrapping_add((index >> 2) as usize)) };
+        unsafe { crate::prefetch::read_once(self.table_ptr.wrapping_add((bit >> 3) as usize)) };
     }
 
     /// Lower bound for a single cube (no pipelining).
@@ -1285,8 +1288,8 @@ mod tests {
             let solver = Solver::new(&corners, &table);
             for c in &variants {
                 let cube = Cube::from_cubie(c);
-                let (index, corner_bound) = solver.index(cube);
-                assert_eq!(index, corners.index(cube, k), "k {k}: {c:?}");
+                let (bit, corner_bound) = solver.index(cube);
+                assert_eq!(bit, 2 * corners.index(cube, k), "k {k}: {c:?}");
                 assert_eq!(corner_bound, entry_depth(corners.entries[cocsep(cube)]));
             }
         }
