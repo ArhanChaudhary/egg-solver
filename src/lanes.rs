@@ -1407,27 +1407,20 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // X' moves known to be pruned (`skip`) are reached, and counted,
             // up to the next move to generate (all of them if there is
             // none), and so is that move: the moves of `todo` up to the
-            // lowest live one, `blsmsk(live)` (all ones if `live` is 0).
+            // lowest live one, `blsmsk(live)`.
             // The bounds do not change in between (their value was already
             // noted).
-            let mut live = 0;
             // (Back-jump: a bound above the moves left ends the node. Not
-            // measured separately here; see `Solver::search`.)
-            let done = lower_bound > remaining_depth || {
-                live = todo & !unsafe { self.stack.get_unchecked(depth) }.skip;
-                // One popcount for the skipped moves and the generated one,
-                // and one andn: fewer µops than a bzhi count, `nodes += 1`
-                // and a blsr (part of m7's µop stack: +1.5% at 1T averaged
-                // over code offsets, even at 48T).
-                let reached = live ^ live.wrapping_sub(1);
-                nodes += u64::from((todo & reached).count_ones());
-                todo &= !reached;
-                // (Done when no move is live: the branch waits on one andn;
-                // +1.0..1.3% at 1T when added in m6's skipcount, since reworked.)
-                live == 0
-            };
-            if done {
+            // measured separately here; see `Solver::search`.) Such a node
+            // has no live move, and its moves are not reached: one branch
+            // for both ways to be done, which lead to the same place.
+            let ended = lower_bound > remaining_depth;
+            let live = todo & !unsafe { self.stack.get_unchecked(depth) }.skip;
+            let live = std::hint::select_unpredictable(ended, 0, live);
+            if live == 0 {
                 // (The node is done: its `todo` is not needed any more.)
+                let reached = std::hint::select_unpredictable(ended, 0, todo);
+                nodes += u64::from(reached.count_ones());
                 let mv = unsafe { self.stack.get_unchecked(depth) }.mv;
                 if depth == 0 {
                     // job finished
@@ -1476,6 +1469,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 parent.todo = todo;
                 continue;
             }
+            // One popcount for the skipped moves and the generated one, and
+            // one andn: fewer µops than a bzhi count, `nodes += 1` and a blsr
+            // (part of m7's µop stack: +1.5% at 1T averaged over code
+            // offsets, even at 48T).
+            let reached = live ^ live.wrapping_sub(1);
+            nodes += u64::from((todo & reached).count_ones());
+            todo &= !reached;
             // (The move just counted, now removed from `todo`.) Below 18:
             // move masks are subsets of ALL_MOVES (relied on by every
             // unchecked use of `mv` below).
