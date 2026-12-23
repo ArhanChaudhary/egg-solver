@@ -257,7 +257,8 @@ pub struct Part<'a> {
 
 /// Leaf marks of one thread, in a ring: each index is prefetched when it is
 /// pushed and applied `RING` pushes later, so that ~`RING` table misses are
-/// in flight (batched prefetched writes; not measured separately).
+/// in flight. (Prefetched for reading: most marks find their entry set and
+/// write nothing, and `prefetchw` can make a line dirty by itself.)
 struct Marker<'p, 'a> {
     part: &'p Part<'a>,
     ring: [u64; RING],
@@ -280,7 +281,8 @@ impl Marker<'_, '_> {
             return;
         }
         let local = idx - self.part.first_slot;
-        prefetch_write(self.part.words, entry_position(local).0);
+        let (word, _) = entry_position(local);
+        crate::prefetch::read(self.part.words.as_ptr().wrapping_add(word));
         // SAFETY: `head` is below RING.
         let old = std::mem::replace(unsafe { self.ring.get_unchecked_mut(self.head) }, local);
         self.head = (self.head + 1) % RING;
@@ -323,11 +325,6 @@ fn set_group_min(words: &[AtomicU64], w: usize, depth: u64) {
     if g.load(Relaxed) & 15 == 15 {
         g.fetch_and(!(15 ^ depth), Relaxed);
     }
-}
-
-#[inline(always)]
-fn prefetch_write(words: &[AtomicU64], w: usize) {
-    crate::prefetch::write(words.as_ptr().wrapping_add(w));
 }
 
 /// Index constants of `coord::index_sym` for `k`.
