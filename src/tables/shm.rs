@@ -72,10 +72,19 @@ pub fn metric_key(k: u32, base: u8, metric: Metric) -> u32 {
     key(k, base) | if metric.is_qtm() { 0x8000 } else { 0 }
 }
 
+/// The segment key of table hk with `base` of `metric`, with ceiling groups
+/// if `ceiling`: `metric_key`, with bit 6 of the k byte set for ceiling
+/// groups (0x636f4b0a for h11 of base 10), so that both kinds of a table can
+/// be loaded at once.
+#[must_use]
+pub fn table_key(k: u32, base: u8, metric: Metric, ceiling: bool) -> u32 {
+    metric_key(k, base, metric) | if ceiling { 0x4000 } else { 0 }
+}
+
 /// The segment key of the table of `trailer`.
 #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
 fn trailer_key(trailer: &file::Trailer) -> u32 {
-    metric_key(trailer.k, trailer.base, trailer.metric)
+    table_key(trailer.k, trailer.base, trailer.metric, trailer.ceiling)
 }
 
 /// A key as `ipcs` shows it (`0x636f0709`) or in decimal; not 0
@@ -946,7 +955,7 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::{key, metric_key, parse_key, segment_bytes, ShmPages, NORMAL_PAGE};
+    use super::{key, metric_key, parse_key, segment_bytes, table_key, ShmPages, NORMAL_PAGE};
     use crate::metric::Metric;
 
     /// Keys are "co", k and base (the k byte's top bit for QTM); `ShmPages`
@@ -957,6 +966,8 @@ mod tests {
         assert_eq!(key(7, 9), 0x636f_0709);
         assert_eq!(metric_key(7, 9, Metric::Htm), 0x636f_0709);
         assert_eq!(metric_key(7, 9, Metric::Qtm), 0x636f_8709);
+        assert_eq!(table_key(11, 10, Metric::Htm, true), 0x636f_4b0a);
+        assert_eq!(table_key(7, 9, Metric::Qtm, false), 0x636f_8709);
         assert_eq!(parse_key("0x636f0709"), Some(0x636f_0709));
         assert_eq!(parse_key("1668220681"), Some(0x636f_0709));
         for bad in ["0", "0x0", "x", "0x100000000", "-1", ""] {
@@ -1052,6 +1063,7 @@ mod segment_tests {
                 distribution: None,
                 checksum: Some(file::checksum(&data, 4).unwrap()),
                 metric: crate::metric::Metric::Htm,
+                ceiling: false,
             };
             let path = scratch_path(name).to_string_lossy().into_owned();
             std::fs::write(&path, [&data[..], &trailer.to_bytes()].concat()).unwrap();
@@ -1313,6 +1325,7 @@ mod segment_tests {
             distribution: Some([1, 2, 3, 4]),
             checksum: Some(0xa8f0_d265_7a36_a775),
             metric: crate::metric::Metric::Htm,
+            ceiling: false,
         };
         let bytes = header_bytes(&trailer, 1 << 21, "/mnt/huge/h7\nx");
         assert_eq!(bytes.len(), 4096);

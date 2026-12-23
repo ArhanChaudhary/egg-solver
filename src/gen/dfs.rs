@@ -31,6 +31,13 @@
 //! base 10, 1/13 of that for base 9: it depends on the base, not on k.
 //! Memory: the table plus ~200 MB (prefix levels and the hash set).
 //!
+//! Ceiling groups (`Settings::ceiling`, see `H48Table`): one more pass, at
+//! depth `base + 3`, marks with code 0 the unvisited entries of the groups
+//! without an entry of depth `<= base` (the group minima set so far tell
+//! them), and a final pass swaps codes 0 and 3 in those groups and sets
+//! their minimum field to `base + 4`. The extra pass costs about 13 times
+//! the one before it.
+//!
 //! QTM tables (`Settings::metric`): the prefix BFS takes the 12 quarter
 //! turns, and the passes walk canonical sequences of the 18 moves whose QTM
 //! length (a half turn is two) is `L - prefix_depth`. A shortest QTM path
@@ -50,8 +57,8 @@ use crate::parallel::WorkerPanicked;
 use crate::simd::Cube;
 use crate::solver::{ALLOWED_AFTER, ALL_MOVES};
 use crate::tables::{
-    entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
-    packed_sym_to_rep, Cocsep, TableError,
+    ceiling_value, entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows,
+    packed_class, packed_sym_to_rep, Cocsep, TableError, CEILING_MAX_BASE,
 };
 use hashbrown::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -76,6 +83,9 @@ pub struct Settings {
     pub verbose: bool,
     /// The metric of the distances.
     pub metric: Metric,
+    /// Whether the table gets ceiling groups (see the module docs; a base
+    /// of at most `CEILING_MAX_BASE`).
+    pub ceiling: bool,
 }
 
 impl Settings {
@@ -266,6 +276,9 @@ struct Marker<'p, 'a> {
     clear: u64,
     /// The pass depth, if it also sets group minima (depth <= base).
     group_min: Option<u64>,
+    /// The ceiling pass: only entries of groups without an entry of depth
+    /// `<= base` (minimum field still 15) are marked.
+    ceiling: bool,
 }
 
 const RING: usize = 32;
@@ -296,6 +309,13 @@ impl Marker<'_, '_> {
         let a = unsafe { self.part.words.get_unchecked(w) };
         if (a.load(Relaxed) >> sh) & 3 != 3 {
             return;
+        }
+        if self.ceiling {
+            // SAFETY: `w & !1` is a word of the same group, within the part.
+            let g = unsafe { self.part.words.get_unchecked(w & !1) };
+            if g.load(Relaxed) & 15 != 15 {
+                return;
+            }
         }
         a.fetch_and(!(self.clear << sh), Relaxed);
         if let Some(depth) = self.group_min {
@@ -410,10 +430,16 @@ impl Run<'_, '_> {
         }
     }
 
-    /// One pass: mark the cosets at the end of paths of length `depth`.
+    /// One pass: mark the cosets at the end of paths of length `depth`. (At
+    /// `base + 3`, the ceiling pass: code 0, see the module docs.)
     fn pass(&self, depth: u8) -> Result<(), WorkerPanicked> {
         let base = self.settings.base;
-        let code = u64::from(depth.saturating_sub(base).min(3));
+        let ceiling = depth > base + 2;
+        let code = if ceiling {
+            0
+        } else {
+            u64::from(depth.saturating_sub(base).min(3))
+        };
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
         let next = AtomicUsize::new(0);
@@ -457,6 +483,7 @@ impl Run<'_, '_> {
                     head: 0,
                     clear: 3 ^ code,
                     group_min: (depth <= base).then_some(u64::from(depth)),
+                    ceiling,
                 };
                 loop {
                     let i = next.fetch_add(chunk, Relaxed);
@@ -504,8 +531,9 @@ impl<'c> Generator<'c> {
     /// Build the BFS prefix.
     ///
     /// # Errors
-    /// If `settings` are out of range: `k` above 11, `base` above 12, or a
-    /// prefix depth not in `1..=base + 2`; or a thread panicked.
+    /// If `settings` are out of range: `k` above 11, `base` above 12 (above
+    /// `CEILING_MAX_BASE` with ceiling groups), or a prefix depth not in
+    /// `1..=base + 2`; or a thread panicked.
     pub fn new(corners: &'c Cocsep, settings: Settings) -> Result<Generator<'c>, TableError> {
         let Settings {
             k,
@@ -514,11 +542,17 @@ impl<'c> Generator<'c> {
             threads,
             verbose,
             metric,
+            ceiling,
         } = settings;
         if !(k <= 11 && base <= 12 && (1..=base + 2).contains(&prefix_depth)) {
             return Err(TableError::Generate(format!(
                 "h{k} base {base} prefix depth {prefix_depth}: k is at most 11, the base at \
                  most 12, the prefix depth in 1..=base + 2"
+            )));
+        }
+        if ceiling && base > CEILING_MAX_BASE {
+            return Err(TableError::Generate(format!(
+                "ceiling groups need a base of at most {CEILING_MAX_BASE}"
             )));
         }
         let t0 = Instant::now();
@@ -550,6 +584,7 @@ impl<'c> Generator<'c> {
             threads,
             verbose,
             metric: _,
+            ceiling,
         } = self.settings;
         let t0 = Instant::now();
         let n_slots = rows.end.saturating_sub(rows.start) * N_SLOTS as u64;
@@ -580,6 +615,7 @@ impl<'c> Generator<'c> {
                 head: 0,
                 clear: 3 ^ u64::from(depth.saturating_sub(base).min(3)),
                 group_min: (depth <= base).then_some(u64::from(depth)),
+                ceiling: false,
             };
             for &e in level {
                 marker.push(reduce_key(e, k));
@@ -601,7 +637,7 @@ impl<'c> Generator<'c> {
             eo_mask,
             classes: first_class..=last_class,
         };
-        for depth in prefix_depth + 1..=base + 2 {
+        for depth in prefix_depth + 1..=base + 2 + u8::from(ceiling) {
             let tp = Instant::now();
             run.pass(depth)?;
             if verbose {
@@ -614,8 +650,36 @@ impl<'c> Generator<'c> {
                 ));
             }
         }
-        Ok(finish_group_minima(words, base, threads)?)
+        if ceiling {
+            Ok(finish_ceiling(words, base, threads)?)
+        } else {
+            Ok(finish_group_minima(words, base, threads)?)
+        }
     }
+}
+
+/// Ceiling groups: in the groups without an entry of depth `<= base`
+/// (minimum field 15), swap codes 0 (depth `base + 3`, marked by the
+/// ceiling pass) and 3 (deeper), and set the minimum field to
+/// `ceiling_value(base)`.
+fn finish_ceiling(words: &[AtomicU64], base: u8, threads: usize) -> Result<(), WorkerPanicked> {
+    let groups = words.as_chunks::<2>().0;
+    let ceiling = u64::from(ceiling_value(base));
+    par_chunks(groups.len(), threads, |a, b| {
+        for (g, [w0, w1]) in (a..b).zip(&groups[a..b]) {
+            let x0 = w0.load(Relaxed);
+            if x0 & 15 != 15 {
+                continue;
+            }
+            let x0 = super::swap_zero_three(x0, entry_low_bits(2 * g as u64));
+            w0.store((x0 & !15) | ceiling, Relaxed);
+            let x1 = w1.load(Relaxed);
+            w1.store(
+                super::swap_zero_three(x1, entry_low_bits(2 * g as u64 + 1)),
+                Relaxed,
+            );
+        }
+    })
 }
 
 /// Group minima of the groups without an entry of depth <= base: base + 1

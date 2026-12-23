@@ -19,6 +19,15 @@
 //! turns only: a half turn is two quarter turns, so the levels are the QTM
 //! distances of the cosets. (The move set is closed under inverses in both
 //! metrics, as the backward steps need.)
+//!
+//! With ceiling groups (`Generator::ceiling`, see `H48Table`), one more
+//! step follows: in the groups without an entry of depth `<= base` (whose
+//! minimum is above the base), the entries of depth `base + 3` (code 3
+//! with a neighbor of code 2) are marked with code 0, which those groups
+//! do not use; then in those groups codes 0 and 3 are swapped and the
+//! minimum field becomes `base + 4`. That step is a backward step over the
+//! code-3 entries of those groups (about half the cost of the last BFS
+//! level on h11). The derived tables of the run do not get ceiling groups.
 
 pub mod collapse;
 pub mod dfs;
@@ -29,8 +38,8 @@ use crate::cubie::Move;
 use crate::metric::Metric;
 use crate::simd::Cube;
 use crate::tables::{
-    entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_bytes, h48_rows, Cocsep,
-    H48Meta, Memory, TableError, WORDS_PER_ROW,
+    ceiling_value, entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_bytes,
+    h48_rows, Cocsep, H48Meta, Memory, TableError, CEILING_MAX_BASE, WORDS_PER_ROW,
 };
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -48,6 +57,9 @@ pub struct Generator<'a> {
     pub derived: Vec<(H48Meta, &'a [AtomicU64])>,
     /// The metric of the distances (the derived tables' too).
     pub metric: Metric,
+    /// Whether the table gets ceiling groups (see the module docs; a base
+    /// of at most `CEILING_MAX_BASE`).
+    pub ceiling: bool,
 }
 
 /// The 12 quarter turns.
@@ -183,6 +195,11 @@ impl Generator<'_> {
         if self.base > 12 || self.derived.iter().any(|(meta, _)| meta.base > 12) {
             return Err(TableError::Generate("table base is above 12".into()));
         }
+        if self.ceiling && self.base > CEILING_MAX_BASE {
+            return Err(TableError::Generate(format!(
+                "ceiling groups need a base of at most {CEILING_MAX_BASE}"
+            )));
+        }
         let n_words = table_words(self.k)?;
         // SAFETY: the caller grants writable memory without byte aliases.
         let words = unsafe { memory.words()? };
@@ -281,7 +298,98 @@ impl Generator<'_> {
             entries - total
         ));
         counts.push(entries - total);
+        if self.ceiling {
+            let step_start = Instant::now();
+            progress::start(format_args!("h{} ceiling groups", self.k), 2 * chunks);
+            self.for_word_chunks(n_words, |first, end| {
+                self.mark_ceiling_level(words, first, end);
+                progress::advance(1);
+            })?;
+            self.for_word_chunks(n_words, |first, end| {
+                self.finish_ceiling(words, first, end);
+                progress::advance(1);
+            })?;
+            progress::line(format_args!(
+                "[gen h{}] ceiling groups: {:.1}s step, {:.1}s total",
+                self.k,
+                step_start.elapsed().as_secs_f64(),
+                t0.elapsed().as_secs_f64()
+            ));
+        }
         Ok(counts)
+    }
+
+    /// Ceiling groups, first step: in words `first..end`, mark the entries of
+    /// depth `base + 3` of the groups without an entry of depth `<= base`
+    /// (code 3 with a neighbor of code 2, depth `base + 2`) with code 0,
+    /// which such groups do not use otherwise. The codes 2 that the test
+    /// reads are not written here, so the order of the threads' marks does
+    /// not matter. Entries go in batches of 8 as in `expand_backward`.
+    fn mark_ceiling_level(&self, words: &[AtomicU64], first: usize, end: usize) {
+        const BATCH: usize = 8;
+        let base = u64::from(self.base);
+        let mut pending: [u64; BATCH] = [0; BATCH];
+        let mut n_pending = 0;
+        let mut neighbors = [[0u64; 18]; BATCH];
+        let moves = bfs_moves(self.metric);
+        let flush = |pending: &[u64], neighbors: &mut [[u64; 18]; BATCH]| {
+            for (p, &index) in pending.iter().enumerate() {
+                let cube = decode_index(self.corners, self.k, index);
+                for (&mv, slot) in moves.iter().zip(neighbors[p].iter_mut()) {
+                    let i = self.index(cube.apply_move(mv));
+                    *slot = i;
+                    let (w, _) = entry_position(i);
+                    crate::prefetch::read(words.as_ptr().wrapping_add(w));
+                }
+            }
+            for (p, &index) in pending.iter().enumerate() {
+                if neighbors[p][..moves.len()]
+                    .iter()
+                    .any(|&i| code_at(words, i) == 2)
+                {
+                    let (w, shift) = entry_position(index);
+                    words[w].fetch_and(!(3u64 << shift), Relaxed); // 3 -> 0
+                }
+            }
+        };
+        for wi in first..end {
+            let w = wi as u64;
+            // (Chunks are whole rows: the group's first word is in the chunk.)
+            if words[wi & !1].load(Relaxed) & 15 <= base {
+                continue;
+            }
+            let bits = words[wi].load(Relaxed);
+            let mut deep = bits & (bits >> 1) & entry_low_bits(w); // code 3
+            while deep != 0 {
+                let bit = u64::from(deep.trailing_zeros());
+                deep ^= deep.isolate_lowest_one();
+                pending[n_pending] = w * 32 + bit / 2;
+                n_pending += 1;
+                if n_pending == BATCH {
+                    flush(&pending, &mut neighbors);
+                    n_pending = 0;
+                }
+            }
+        }
+        flush(&pending[..n_pending], &mut neighbors);
+    }
+
+    /// Ceiling groups, second step: in the groups of words `first..end`
+    /// without an entry of depth `<= base`, swap codes 0 (depth `base + 3`,
+    /// marked by `mark_ceiling_level`) and 3 (deeper), and set the minimum
+    /// field to `ceiling_value(base)`.
+    fn finish_ceiling(&self, words: &[AtomicU64], first: usize, end: usize) {
+        let ceiling = u64::from(ceiling_value(self.base));
+        for w in (first..end).step_by(2) {
+            let x0 = words[w].load(Relaxed);
+            if x0 & 15 <= u64::from(self.base) {
+                continue;
+            }
+            let x1 = words[w + 1].load(Relaxed);
+            let x0 = swap_zero_three(x0, entry_low_bits(w as u64));
+            words[w].store((x0 & !15) | ceiling, Relaxed);
+            words[w + 1].store(swap_zero_three(x1, entry_low_bits(w as u64 + 1)), Relaxed);
+        }
     }
 
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
@@ -399,6 +507,18 @@ impl Generator<'_> {
         }
         count
     }
+}
+
+/// `x` with codes 0 and 3 swapped in the 2-bit slots whose low bits are in
+/// `mask` (codes 1 and 2 and the other slots unchanged).
+#[must_use]
+#[inline(always)]
+pub fn swap_zero_three(x: u64, mask: u64) -> u64 {
+    let lo = x & mask;
+    let hi = (x >> 1) & mask;
+    // (Slots whose two bits are equal: codes 0 and 3.)
+    let equal = !(lo ^ hi) & mask;
+    x ^ (equal | equal << 1)
 }
 
 /// Number of `u64` words of an hk table.

@@ -1232,20 +1232,32 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // value): from this run or recorded by an earlier one (every
             // full-length job ran whole before its first split iteration;
             // the value is not recorded if it pruned X there). Else the X
-            // sibling runs too. (In a split iteration no value prunes a
-            // root child, `remaining_depth - 1` being at least the largest
-            // bound, so an X run earlier in it recorded its value; with
-            // `remaining_depth - 1` above it the root's children are not
-            // looked up and X' needs no value.)
+            // sibling runs too. An X run earlier in this iteration that left
+            // the value unknown was pruned by it (only a table with ceiling
+            // groups has a value above `remaining_depth - 1` here), and X'
+            // with it: counted as run, not generated.
             let unknown = unknown_twins(&order.twin_values);
             children |= (children & unknown) >> 2 & !done;
+            let pruned = children & unknown & done << 2;
             let job = *unsafe { self.jobs.get_unchecked(job_index) };
             // (Split runs are HTM only: `start_iteration`.)
             debug_assert!(!QTM);
             let remaining_depth = self.target - job.len;
+            // (Values are at most `base + 4`, and a split iteration's jobs
+            // were full-length in the previous one, so `remaining_depth` is
+            // at least that: `Solver::job_len`.)
             debug_assert!(
-                job.normal_bound < remaining_depth && job.inverse_bound < remaining_depth
+                job.normal_bound <= remaining_depth && job.inverse_bound <= remaining_depth
             );
+            // Tight bounds leave out half turns, as in `setup_job`.
+            let mut todo = allowed & children & !pruned;
+            let mut other_moves = ALL_MOVES;
+            if tight::<QTM>(job.inverse_bound, remaining_depth) {
+                todo &= QUARTER_TURNS;
+            }
+            if tight::<QTM>(job.normal_bound, remaining_depth) {
+                other_moves &= QUARTER_TURNS;
+            }
             let (cube, inverse) = self.job_cubes(&job);
             self.child_stats = [0.0; 18];
             self.run_state.current_job = job_index;
@@ -1255,8 +1267,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 moved: cube,
                 other: inverse,
                 other_side_bound: job.inverse_bound,
-                other_moves: ALL_MOVES,
-                todo: allowed & children,
+                other_moves,
+                todo,
                 skip: 0,
                 remaining_depth,
                 normal: true,
@@ -1743,7 +1755,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let other_bound = self.pending_other_bound;
         // SAFETY: bounds are below 16 (4-bit table entries and corner
         // depths, or base + 3; the twin value is known for every X' move
-        // reached), so the pair index is below 256; moves are below 18.
+        // reached: `setup_run`), so the pair index is below 256; moves are
+        // below 18.
         unsafe {
             let root_child = self.stack[1].mv as usize;
             let pair = (other_bound as usize) << 4 | moved_bound as usize;
@@ -2259,9 +2272,12 @@ mod tests {
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
     /// for a whole iteration and then split ones, and check the coverage:
-    /// every child of every job root runs exactly once per iteration, split
-    /// runs branch on the normal side, and an X' child runs with its X
-    /// sibling or with X's other-side value known.
+    /// every child of every job root runs exactly once per iteration (or is
+    /// left out: a half turn by a tight root, an X' child with its X
+    /// sibling's value pruning it), split runs branch on the normal side,
+    /// and an X' child runs with its X sibling or with X's other-side value
+    /// known. Bounds and values go up to 14, as in a table of base 10 with
+    /// ceiling groups.
     #[test]
     #[expect(clippy::cast_possible_truncation, reason = "random numbers")]
     fn split_runs_cover_each_child_once() {
@@ -2281,10 +2297,13 @@ mod tests {
                         allowed = ALLOWED_AFTER[(m / 3) as usize];
                     }
                     // bounds at most the first target's remaining depth (13),
-                    // some tight (half turns masked)
+                    // some tight (half turns masked), and some 14 (ceiling
+                    // groups: infeasible first, then tight)
                     let bound = |bits: u64| {
                         if bits.is_multiple_of(3) {
                             13
+                        } else if bits % 7 == 1 {
+                            14
                         } else {
                             (bits % 13) as u8
                         }
@@ -2313,14 +2332,22 @@ mod tests {
                 }
                 let remaining_depth = lane.target - 4;
                 let mut ran = vec![0u32; n_jobs];
+                let mut covered = vec![0u32; n_jobs];
                 let mut runs = vec![0usize; n_jobs];
                 while lane.setup_run() {
                     let job = lane.run_state.current_job;
                     let root = lane.stack[0];
+                    let job_entry = lane.jobs[job];
                     assert_eq!(root.remaining_depth, remaining_depth);
                     assert_eq!(root.todo & ran[job], 0, "child run twice");
+                    if job_entry.inverse_bound == remaining_depth {
+                        assert_eq!(root.todo & !QUARTER_TURNS, 0, "half turn of a tight root");
+                    }
                     if iter > 0 {
                         assert!(root.normal, "side");
+                        let children = lane.run_state.current_children & lane.side_moves(job);
+                        assert_eq!(root.todo & !children, 0, "child not of the run");
+                        assert_eq!(children & covered[job], 0, "child counted twice");
                         for face in 0..6 {
                             let (x, x_prime) = (1 << (3 * face), 4 << (3 * face));
                             if root.todo & x_prime != 0 && root.todo & x == 0 {
@@ -2329,7 +2356,13 @@ mod tests {
                                     "X' without X or its value"
                                 );
                             }
+                            if children & x_prime & !root.todo != 0 {
+                                // (left out: X ran before without a value)
+                                assert_ne!(covered[job] & x, 0, "X' left out");
+                                assert_eq!(root.twin_values[face], 0xFF, "X' left out");
+                            }
                         }
+                        covered[job] |= children;
                     }
                     ran[job] |= root.todo;
                     runs[job] += 1;
@@ -2344,11 +2377,13 @@ mod tests {
                             };
                             // (An X value is only recorded if X passed: in a
                             // whole run at remaining depth 13 a value can
-                            // prune X; in a split iteration (remaining depth
-                            // - 1 >= every value) none does.)
-                            if m.is_multiple_of(3)
-                                && (iter > 0 || !(random >> 24).is_multiple_of(4))
-                            {
+                            // prune X, at 14 only a value of 14, at 15 none.)
+                            let pruned = match remaining_depth {
+                                13 => (random >> 24).is_multiple_of(4),
+                                14 => (random >> 24).is_multiple_of(9),
+                                _ => false,
+                            };
+                            if m.is_multiple_of(3) && !pruned {
                                 lane.stack[0].twin_values[m / 3] = (random >> 16) as u8 % 14;
                             }
                         }
@@ -2360,10 +2395,12 @@ mod tests {
                 }
                 assert!(lane.iteration_covered());
                 for job in 0..n_jobs {
+                    let feasible = lane.jobs[job].normal_bound <= remaining_depth
+                        && lane.jobs[job].inverse_bound <= remaining_depth;
                     if iter == 0 {
-                        assert_eq!(runs[job], 1);
+                        assert_eq!(runs[job], usize::from(feasible));
                     } else {
-                        assert_eq!(ran[job], lane.side_moves(job), "children not run");
+                        assert_eq!(covered[job], lane.side_moves(job), "children not run");
                     }
                 }
                 lane.target += 1;

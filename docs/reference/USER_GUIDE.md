@@ -84,6 +84,10 @@ God's number is 20 in HTM and 26 in QTM: the superflip needs 24 quarter turns, a
 
 Measured on the 48-core server (2026-11-16, h7 tables copied into RAM with transparent huge pages, `solve -c 1 -t 48`, the first 50 states of `testdata/random_state.txt`): QTM on a QTM h7 (base 11) took 29.1 ms per cube on average (median 18.5 ms, 79 M nodes per cube), against 19.6 ms (median 11.0 ms) for HTM on the HTM h7. QTM on the HTM h7 took 549 ms per cube on the first 10 states, 19 times as long as with the QTM table. The states were 18 to 22 quarter turns from solved (21 for 27 of them). With the QTM h7, the superflip took 0.87 s (24 quarter turns) and the superflip composed with the four-spot 56 s (26). These are single runs on a machine shared with other work, not benchmarks.
 
+## Ceiling groups
+
+`gen ... --ceiling` (bases up to 10) makes a table with ceiling groups. A group of 62 entries with no entry at depth `base` or less has no use for code 0, which in other groups means "at most `base`". In those groups code 3 then means exactly `base + 3` and code 0 means `base + 4` or more, and the group's 4-bit minimum holds `base + 4`. The solver reads both kinds of group the same way, so the search loop does not change: entries at depth `base + 4` or more prune children with `base + 3` moves left. The table has the same size. Its trailer layout is `h48-ceiling` (`h48-qtm-ceiling` in QTM), so builds without ceiling groups refuse it. The BFS generators (h0, h11) take one more backward step over the code-3 entries. The depth-first generator takes one more pass, about 13 times as long as its last one, which suits bases up to 9. `gen derive` and `gen compare` keep ceiling groups, and its shared memory segment has its own key (bit 6 of the k byte).
+
 ## All solutions
 
 By default `solve` prints one optimal solution per cube. The shortest algorithm is not always the easiest to execute, so `solve` can also list every distinct solution up to a length:

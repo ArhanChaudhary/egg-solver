@@ -516,6 +516,7 @@ fn dfs_table_in_parts(k: u32, prefix_depth: u8, parts: u64) -> H48Table {
         prefix_depth,
         verbose: false,
         metric: Metric::Htm,
+        ceiling: false,
     };
     let generator = egg_solver::gen::dfs::Generator::new(corners(), settings).unwrap();
     let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
@@ -549,6 +550,7 @@ fn dfs_table_in_parts(k: u32, prefix_depth: u8, parts: u64) -> H48Table {
             k,
             base: 3,
             metric: Metric::Htm,
+            ceiling: false,
         },
     )
     .unwrap()
@@ -818,4 +820,140 @@ fn symmetric_start_keeps_optimal_lengths() {
     // Random states: never filtered, identical search.
     let randoms: Vec<CubieCube> = dataset("depth15.txt").into_iter().take(10).collect();
     assert_eq!(solve_all(&filtered, &randoms), solve_all(&plain, &randoms));
+}
+
+/// A table with ceiling groups (`H48Table`): the BFS's h0 against brute
+/// force (base 2: every entry of depth <= base + 3 = 5 is decided by the
+/// positions within 5 moves) and against the depth-first generator, and hk
+/// that collapse to h(k-1) keeping their ceiling groups.
+#[test]
+fn ceiling_tables_match_brute_force() {
+    let cs = corners();
+    let base = 2u8;
+    let threads = egg_solver::thread_count();
+    let (bfs, _) =
+        unsafe { egg_solver::generate_with(cs, 0, base, Metric::Htm, true, None, &[], threads) }
+            .unwrap();
+    assert!(bfs.meta().ceiling);
+    let ceiling = base + 4;
+    let mut best: HashMap<u64, u8> = HashMap::new();
+    for &(c, d) in ball(5).values() {
+        let e = best.entry(cs.index(c, 0)).or_insert(d);
+        *e = (*e).min(d);
+    }
+    let mut group_min: HashMap<u64, u8> = HashMap::new();
+    for (&idx, &d) in &best {
+        let g = group_min.entry(idx >> 6).or_insert(d);
+        *g = (*g).min(d);
+    }
+    // Every real entry of the groups seen: those not within 5 moves are at
+    // least 6 deep.
+    for &g in group_min.keys() {
+        let ceiling_group = group_min[&g] > base;
+        let (_, field) = bfs.get(g << 6 | 2).unwrap();
+        assert_eq!(field == ceiling, ceiling_group, "group {g} field {field}");
+        for slot in 2..64 {
+            let idx = g << 6 | slot;
+            if idx % 512 == 511 {
+                continue;
+            }
+            let d = best.get(&idx).copied().unwrap_or(6);
+            let (code, field) = bfs.get(idx).unwrap();
+            let value = if code == 0 { field } else { base + code };
+            if ceiling_group {
+                assert_eq!(value, d.min(ceiling), "idx {idx} depth {d}");
+            } else if d > base {
+                assert_eq!(value, d.min(base + 3), "idx {idx} depth {d}");
+            } else {
+                assert_eq!((code, field), (0, group_min[&g]), "idx {idx} depth {d}");
+            }
+        }
+    }
+    // The depth-first generator: the same table.
+    let dfs = |k: u32| {
+        let settings = egg_solver::gen::dfs::Settings {
+            k,
+            base,
+            threads,
+            prefix_depth: 2,
+            verbose: false,
+            metric: Metric::Htm,
+            ceiling: true,
+        };
+        let generator = egg_solver::gen::dfs::Generator::new(cs, settings).unwrap();
+        let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
+        let rows = h48_rows(k);
+        let part = egg_solver::gen::dfs::Part {
+            // SAFETY: fresh writable memory, read only after the workers finish.
+            words: unsafe { memory.words().unwrap() },
+            first_slot: 0,
+            end_slot: rows * N_SLOTS as u64,
+        };
+        generator.generate(&(0..rows), &part).unwrap();
+        let meta = H48Meta {
+            k,
+            base,
+            metric: Metric::Htm,
+            ceiling: true,
+        };
+        H48Table::from_memory(memory, meta).unwrap()
+    };
+    let len = usize::try_from(h48_bytes(0)).unwrap();
+    let t0 = dfs(0);
+    assert!(
+        t0.memory().bytes().unwrap()[..len] == bfs.memory().bytes().unwrap()[..len],
+        "h0 depth-first"
+    );
+    // Collapse: h3 -> h2, h3 -> h0.
+    let (t2, t3) = (dfs(2), dfs(3));
+    for (small, want) in [(&t2, 2), (&bfs, 0)] {
+        let derived = egg_solver::gen::collapse::derive(&t3, want, threads).unwrap();
+        assert!(derived.meta().ceiling);
+        let n = usize::try_from(h48_bytes(want)).unwrap();
+        assert!(
+            derived.memory().bytes().unwrap()[..n] == small.memory().bytes().unwrap()[..n],
+            "h3 -> h{want}"
+        );
+        let diff = egg_solver::gen::collapse::compare(small, &t3, threads).unwrap();
+        assert_eq!((diff.codes, diff.group_minima), (0, 0), "{diff:?}");
+    }
+}
+
+/// Every mode solves optimally with a table with ceiling groups: h0 of base
+/// 7, whose largest value (11) equals the remaining depth of the 4-move job
+/// roots in the first split iteration (target 15), where it makes some
+/// tight and prunes some root children.
+#[test]
+fn ceiling_table_solves_optimally() {
+    let (table, _) = unsafe {
+        egg_solver::generate_with(
+            corners(),
+            0,
+            7,
+            Metric::Htm,
+            true,
+            None,
+            &[],
+            egg_solver::thread_count(),
+        )
+    }
+    .unwrap();
+    let cubes: Vec<CubieCube> = dataset("depth15.txt").into_iter().take(24).collect();
+    let check = |solutions: &[Vec<u8>], mode: &str| {
+        for (c, s) in cubes.iter().zip(solutions) {
+            assert_eq!(c.apply_moves(s), Some(CubieCube::SOLVED), "{mode}");
+            assert_eq!(s.len(), 15, "{mode}");
+        }
+    };
+    check(&par_solve(&cubes, &table), "recursive");
+    for nlanes in [1, 7] {
+        check(&lanes_solve(&cubes, &table, nlanes), "lanes");
+    }
+    for (threads, nlanes, max_active) in [(4, 7, usize::MAX), (3, 1, 2)] {
+        let (solutions, counters) = share_solve(&cubes, &table, threads, nlanes, max_active);
+        check(
+            &solutions,
+            &format!("share {threads} {nlanes} {max_active}: {counters}"),
+        );
+    }
 }
