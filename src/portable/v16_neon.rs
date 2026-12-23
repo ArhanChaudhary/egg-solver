@@ -148,6 +148,29 @@ impl V16 {
         unsafe { vld1q_u8(WEIGHTS.as_ptr()) }
     }
 
+    /// The bytes of `x` with bit `BIT` set as 0xFF, the others 0.
+    #[inline(always)]
+    fn flags<const BIT: u32>(x: uint8x16_t) -> uint8x16_t {
+        // SAFETY: NEON is enabled (this backend).
+        let bit = unsafe { vdupq_n_u8(1 << BIT) };
+        // SAFETY: NEON is enabled (this backend).
+        #[cfg(miri)]
+        return unsafe { vtstq_u8(x, bit) };
+        // (LLVM expands `vtstq_u8` to an `and` and a compare with 0, and
+        // inverts the next `and` of the result: a step more.)
+        #[cfg(not(miri))]
+        {
+            let flags: uint8x16_t;
+            // SAFETY: a NEON instruction on registers, no other effects.
+            unsafe {
+                std::arch::asm!("cmtst {f:v}.16b, {x:v}.16b, {b:v}.16b",
+                    f = lateout(vreg) flags, x = in(vreg) x, b = in(vreg) bit,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+            flags
+        }
+    }
+
     /// Bit `BIT` of bytes 0..16, as a 16-bit mask (x86 `pmovmskb` of a
     /// shift): each byte's flag weighted by its bit, summed per half.
     #[inline(always)]
@@ -171,8 +194,8 @@ impl V16 {
         unsafe {
             let weights = Self::bit_weights();
             let bit7 = vandq_u8(vtstq_u8(self.0, vdupq_n_u8(0x80)), weights);
-            let bit6 = vandq_u8(vtstq_u8(self.0, vdupq_n_u8(0x40)), weights);
-            let bit4 = vandq_u8(vtstq_u8(other.0, vdupq_n_u8(0x10)), weights);
+            let bit6 = vandq_u8(Self::flags::<6>(self.0), weights);
+            let bit4 = vandq_u8(Self::flags::<4>(other.0), weights);
             let sums = vpaddq_u8(vpaddq_u8(bit7, bit6), vpaddq_u8(bit4, bit4));
             let sums = vpaddq_u8(sums, sums);
             // Bytes: bit 7's low/high half, bit 6's, bit 4's.
