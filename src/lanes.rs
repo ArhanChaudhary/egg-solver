@@ -1432,10 +1432,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 if depth == 0 {
                     // job finished
                     if self.shared {
-                        // (`child_stats` stays for `share`, which reads it at
-                        // the job's end and clears it at the next job's start.)
-                        self.job_stat = sum18(&self.child_stats);
-                        self.stats.nodes += nodes;
+                        self.finish_shared_job(nodes);
                         return Step::JobDone;
                     }
                     if !self.next_run(solver) {
@@ -1618,6 +1615,17 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             solver.prefetch(index);
             return Step::Pending;
         }
+    }
+
+    /// The end of a share-mode job: its statistic, and the `nodes` generated
+    /// since they were last added to `stats`. Out of line, as `next_run`.
+    /// (`child_stats` stays for `share`, which reads it at the job's end and
+    /// clears it at the next job's start.)
+    #[cold]
+    #[inline(never)]
+    fn finish_shared_job(&mut self, nodes: u64) {
+        self.job_stat = sum18(&self.child_stats);
+        self.stats.nodes += nodes;
     }
 
     /// Record a value learned for a child on `face` of the top node.
