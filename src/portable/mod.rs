@@ -344,8 +344,10 @@ pub static HOT_TABLES: HotTables = HotTables {
 };
 
 /// A cube state: corners in `corners` (bytes 0..8), edges in `edges`
-/// (bytes 0..12); the other bytes are unspecified, as in `simd.rs`.
+/// (bytes 0..12); the other bytes are unspecified, as in `simd.rs`. (`repr(C)`:
+/// 32 bytes in the order of `Halves`, see `child_lookup_at`.)
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Cube {
     pub(crate) corners: V16,
     pub(crate) edges: V16,
@@ -677,6 +679,40 @@ impl Cube {
         left.compose(right)
     }
 
+    /// `child_lookup` of the cubes at `moved` and `other`, for an X move if
+    /// `x_move`: the operands are chosen by address (two selects of pointers
+    /// instead of four loads, a mask and four selects of vectors).
+    ///
+    /// # Safety
+    /// `mv < 18`, and `x_move` is `mv % 3 == 0`.
+    #[inline(always)]
+    #[must_use]
+    pub unsafe fn child_lookup_at(moved: &Cube, other: &Cube, mv: usize, x_move: bool) -> Cube {
+        type Half = [u8; 16];
+        // SAFETY: `p` is at the 32 bytes of a `Cube` or a `Halves`: the
+        // corners, then the edges.
+        let load = |p: *const Half| unsafe {
+            Cube {
+                corners: V16::load(&*p),
+                edges: V16::load(&*p.add(1)),
+            }
+        };
+        // SAFETY: `mv < 18` (the caller's contract).
+        let (inverse_move, move_cube) = unsafe {
+            (
+                HOT_TABLES.inverse_moves.as_ptr().add(mv).cast::<Half>(),
+                HOT_TABLES.move_cubes.as_ptr().add(mv).cast::<Half>(),
+            )
+        };
+        let (moved, other) = (
+            std::ptr::from_ref(moved).cast::<Half>(),
+            std::ptr::from_ref(other).cast::<Half>(),
+        );
+        let left = std::hint::select_unpredictable(x_move, inverse_move, moved);
+        let right = std::hint::select_unpredictable(x_move, other, move_cube);
+        load(left).compose(load(right))
+    }
+
     /// Low 64 bits: the 8 corner bytes.
     #[inline(always)]
     #[must_use]
@@ -797,6 +833,12 @@ mod tests {
                     assert_eq!(
                         Cube::child_lookup(inverse_a, fb, mv, !0),
                         fb.premove_inverse(m)
+                    );
+                    let x_move = mv.is_multiple_of(3);
+                    let mask = if x_move { !0 } else { 0 };
+                    assert_eq!(
+                        Cube::child_lookup_at(&fa, &inverse_b, mv, x_move),
+                        Cube::child_lookup(fa, inverse_b, mv, mask)
                     );
                     assert_eq!(fa.apply_move_unchecked(mv), fa.apply_move(m));
                     assert_eq!(fa.premove_inverse_unchecked(mv), fa.premove_inverse(m));
