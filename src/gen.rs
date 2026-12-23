@@ -329,8 +329,10 @@ impl Generator<'_> {
                     .iter()
                     .any(|&i| code_at(words, i) == 1)
                 {
+                    // (Only this thread writes the words `first..end`.)
                     let (w, shift) = entry_position(index);
-                    words[w].fetch_and(!(1u64 << shift), Relaxed); // 3 -> 2
+                    let word = &words[w];
+                    word.store(word.load(Relaxed) & !(1u64 << shift), Relaxed); // 3 -> 2
                 }
             }
         };
