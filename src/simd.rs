@@ -96,6 +96,9 @@ pub struct HotTables {
     /// `Cube::child_lookup` masks by move: all ones for X moves (quarter
     /// turns `mv % 3 == 0`, looked up on the other side first), else 0.
     pub x_move_mask: [u32; 18],
+    /// `lanes::QTM_KEEP`, and `move_cost` of each move in QTM.
+    pub qtm_keep: [[u32; 4]; 18],
+    pub qtm_cost: [u8; 18],
 }
 
 /// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
@@ -144,6 +147,16 @@ pub static HOT_TABLES: HotTables = HotTables {
     tetrad_pext_mask: 0x0404_0404_0404_0404,
     stat_pairs: crate::lanes::STAT_PAIRS,
     allowed_after: crate::solver::ALLOWED_AFTER_CONST,
+    qtm_keep: crate::lanes::QTM_KEEP,
+    qtm_cost: {
+        let mut result = [0u8; 18];
+        let mut mv = 0u8;
+        while mv < 18 {
+            result[mv as usize] = crate::metric::move_cost(true, mv);
+            mv += 1;
+        }
+        result
+    },
     face_keep: {
         let mut result = [0u32; 6];
         let mut face = 0;
