@@ -45,7 +45,8 @@ pub struct Cocsep {
     /// Depth distribution of the 153090 cocsep coordinates.
     pub(crate) distribution: Box<[u64]>,
     /// Hot-path copy of `entries` packed into 3 bytes per entry (25% less
-    /// L2 footprint): `class << 10 | sym_to_rep << 4 | depth` (+1 pad byte),
+    /// L2 footprint): `class << 12 | sym_to_rep << 6 | depth` (+1 pad byte;
+    /// the symmetry in place is the offset of a 64-byte `sym_edges` line),
     /// on a transparent huge page (one TLB entry instead of ~113). (+2.8% at
     /// 48T when added, with the direct index, packed-cocsep.)
     packed: Memory,
@@ -63,13 +64,13 @@ const _: () = assert!(3 * N_COCSEP < PACKED_LEN);
 #[must_use]
 #[inline(always)]
 pub fn packed_class(packed: u32) -> usize {
-    ((packed >> 10) & 0xFFF) as usize
+    ((packed >> 12) & 0xFFF) as usize
 }
 /// Symmetry to the class representative of a packed cocsep entry.
 #[must_use]
 #[inline(always)]
 pub fn packed_sym_to_rep(packed: u32) -> usize {
-    ((packed >> 4) & 0x3F) as usize
+    ((packed >> 6) & 0x3F) as usize
 }
 /// Depth of a packed cocsep entry.
 #[must_use]
@@ -233,7 +234,7 @@ impl Cocsep {
         for (slot, ((&class, &sym_to_rep), &depth)) in
             bytes.as_chunks_mut::<3>().0.iter_mut().zip(packed_entries)
         {
-            let entry = (class << 10) | (u32::from(sym_to_rep) << 4) | u32::from(depth);
+            let entry = (class << 12) | (u32::from(sym_to_rep) << 6) | u32::from(depth);
             let [first, second, third, _] = entry.to_le_bytes();
             *slot = [first, second, third];
         }
@@ -319,7 +320,7 @@ impl Cocsep {
             }
             frontier = next;
         }
-        // Packed entries `class << 10 | sym_to_rep << 4 | depth` with class
+        // Packed entries `class << 12 | sym_to_rep << 6 | depth` with class
         // and sym_to_rep 0: just the depth byte.
         let packed = Memory::anonymous(PACKED_LEN).unwrap();
         let bytes = unsafe { std::slice::from_raw_parts_mut(packed.ptr(), 3 * N_COCSEP + 1) };
