@@ -2806,12 +2806,12 @@ where
                 let value = lane.pending_value(solver);
                 let outcome = match lane.phase {
                     Phase::WaitOther => {
-                        if lane.resolve_other(value, solver) {
+                        let Some(top) = lane.resolve_other(value, solver) else {
                             // SAFETY: at most one past the active lanes.
                             next = unsafe { next.add(1) };
                             continue;
-                        }
-                        lane.advance(solver)
+                        };
+                        lane.advance(solver, top)
                     }
                     Phase::WaitMoved => lane.resolve_moved(value, solver),
                 };
