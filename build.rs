@@ -187,8 +187,8 @@ fn main() -> Result<(), Error> {
     }
     writeln!(s, "];")?;
     // Edge-only conjugation tables (see `coord::edge_key_sym`), per
-    // symmetry: `classes` classifies a piece j of T (edge lane: bit 7 =
-    // E-slice, bit 6 = S-slice, bit 4 = eo of T at j), `perm` is the
+    // symmetry: `classes` classifies a piece j of T (edge lane: bit 7 = not
+    // of the E-slice, bit 6 = S-slice, bit 4 = eo of T at j), `perm` is the
     // position permutation Tinv (edge lane; 0x80 = zero elsewhere), and
     // `perm_eo` the eo of Tinv by source position: byte j (edge lane) is bit
     // 4 of Tinv at the position i that Tinv maps from j (`Tinv[i] & 15 ==
@@ -199,7 +199,7 @@ fn main() -> Result<(), Error> {
         let t_inverse = simd_bytes(&sym.cube_inverse);
         let (mut classes, mut perm, mut perm_eo) = ([0u8; 32], [0u8; 32], [0u8; 32]);
         for (class, &x) in classes.iter_mut().zip(&t).skip(16).take(12) {
-            *class = ((x & 0x0C) << 4) | (x & 0x10);
+            *class = (!x & 0x08) << 4 | (x & 0x04) << 4 | (x & 0x10);
         }
         for (i, (p, &x)) in perm.iter_mut().zip(&t_inverse).enumerate() {
             *p = if (16..28).contains(&i) { x } else { 0x80 };
