@@ -1280,8 +1280,9 @@ struct Local {
     phase_claimed: [u64; MAX_PHASES],
     nodes: u64,
     lookups: u64,
-    /// (trace) Of the current iteration.
-    iteration_nodes: u64,
+    /// (trace) `nodes` when jobs were last counted down (`Worker::settle`),
+    /// and the jobs that ended since.
+    settled_nodes: u64,
     iteration_jobs: u64,
 }
 
@@ -3212,8 +3213,9 @@ where
         let loc = unsafe { joined(&mut self.locals, slot) };
         loc.nodes += sl.lane.stats.nodes - sl.nodes_at_start;
         loc.lookups += sl.lane.stats.lookups - sl.lookups_at_start;
-        loc.iteration_nodes += sl.lane.stats.nodes - sl.nodes_at_start;
-        loc.iteration_jobs += 1;
+        if self.pool.trace_bits & TRACE_COUNTERS != 0 {
+            loc.iteration_jobs += 1;
+        }
         // The job's statistic is the sum of its per-child statistics, as stream
         // mode records them for c7's child ordering (part of c7-childsplit: -6..-8%
         // nodes in stream mode; share mode keeps whole-job order, not measured here).
@@ -3583,10 +3585,11 @@ where
             }
         }
         if self.pool.trace_bits & TRACE_COUNTERS != 0 {
+            let nodes = loc.nodes - std::mem::replace(&mut loc.settled_nodes, loc.nodes);
             loc.ctx
                 .rarely_written
                 .iteration_nodes
-                .fetch_add(std::mem::take(&mut loc.iteration_nodes), Relaxed);
+                .fetch_add(nodes, Relaxed);
             loc.ctx
                 .rarely_written
                 .iteration_jobs
@@ -3705,7 +3708,7 @@ where
             phase_claimed: [0; MAX_PHASES],
             nodes: 0,
             lookups: 0,
-            iteration_nodes: 0,
+            settled_nodes: 0,
             iteration_jobs: 0,
         };
         let free = self
