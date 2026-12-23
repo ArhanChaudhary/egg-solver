@@ -1912,6 +1912,7 @@ const ST_BUCKETS: usize = 4;
 const SORT_CHUNK: usize = 2048;
 const NBUCKETS: usize = 64;
 const SAMPLE: usize = 16;
+const SAMPLED: usize = NBUCKETS * SAMPLE;
 
 /// Open build stage `stage` with `tasks` tasks (and list the cube: it may have
 /// been dropped from the open list while the last stage's tasks ran).
@@ -1966,14 +1967,57 @@ fn key_index(k: u64) -> usize {
     (k & ((1 << KEY_SHIFT) - 1)) as usize
 }
 
+/// The keys `key(x)` for x below `SAMPLED`, in increasing order, to `out`.
+/// (All other threads wait for this: a radix sort by the top 24 bits, then
+/// an insertion sort, which finds them nearly in order.)
+fn sorted_sample(out: &mut Vec<u64>, key: impl Fn(usize) -> u64) {
+    const SHIFTS: [u32; 3] = [40, 48, 56];
+    let mut counts = [[0u32; 256]; SHIFTS.len()];
+    let mut buffers = [[0u64; SAMPLED]; 2];
+    let [from, to] = &mut buffers;
+    let (mut from, mut to) = (from, to);
+    for (x, slot) in from.iter_mut().enumerate() {
+        let k = key(x);
+        *slot = k;
+        for (counts, shift) in counts.iter_mut().zip(SHIFTS) {
+            counts[((k >> shift) & 255) as usize] += 1;
+        }
+    }
+    for (counts, shift) in counts.iter_mut().zip(SHIFTS) {
+        // Counts to first positions.
+        let mut sum = 0;
+        for count in counts.iter_mut() {
+            (*count, sum) = (sum, sum + *count);
+        }
+        for &k in from.iter() {
+            let position = &mut counts[((k >> shift) & 255) as usize];
+            // (Below SAMPLED: the remainder only drops the bounds check.)
+            to[*position as usize % SAMPLED] = k;
+            *position += 1;
+        }
+        std::mem::swap(&mut from, &mut to);
+    }
+    for i in 1..SAMPLED {
+        let k = from[i];
+        let mut hole = i;
+        while hole > 0 && from[hole - 1] > k {
+            from[hole] = from[hole - 1];
+            hole -= 1;
+        }
+        from[hole] = k;
+    }
+    out.clear();
+    out.extend_from_slice(from);
+}
+
 /// Splitters of the buckets and buffers of a parallel sort; returns the
 /// number of `ST_KEYS` tasks.
 fn sort_setup(inner: &mut Inner) -> usize {
     let n = inner.jobs.len();
     let chunks = n.div_ceil(SORT_CHUNK);
-    let sampled = |x: usize| x * n / (NBUCKETS * SAMPLE);
+    let sampled = |x: usize| x * n / SAMPLED;
     let from_atomics = inner.b.stats_from_atomics;
-    for x in 0..NBUCKETS * SAMPLE {
+    for x in 0..SAMPLED {
         // (The jobs, or statistics, were just written by other threads.)
         prefetch(&inner.jobs[sampled(x)], false);
         if from_atomics {
@@ -1981,15 +2025,14 @@ fn sort_setup(inner: &mut Inner) -> usize {
         }
     }
     if inner.split {
-        for x in 0..NBUCKETS * SAMPLE {
+        for x in 0..SAMPLED {
             prefetch(&inner.leads[sampled(x)], false);
         }
         inner.lead_threshold = lead_threshold(inner, n);
     }
     let bufs = &mut inner.b;
     let mut sample = std::mem::take(&mut bufs.splitters);
-    sample.clear();
-    sample.extend((0..NBUCKETS * SAMPLE).map(|x| {
+    sorted_sample(&mut sample, |x| {
         sort_key(
             &inner.jobs,
             &inner.stats,
@@ -1997,9 +2040,11 @@ fn sort_setup(inner: &mut Inner) -> usize {
             inner.target,
             sampled(x),
         )
-    }));
-    sample.sort_unstable();
-    sample.dedup();
+    });
+    // (The keys hold their job's index: the same only for the same job.)
+    if n < SAMPLED {
+        sample.dedup();
+    }
     let len = sample.len();
     for i in 1..NBUCKETS {
         sample[i - 1] = sample[i * len / NBUCKETS];
@@ -2049,8 +2094,8 @@ fn lead_threshold(inner: &Inner, n: usize) -> u8 {
     let tag = inner.read_tag;
     let mut histogram = [0u32; 256];
     let mut total = 0u32;
-    for x in 0..NBUCKETS * SAMPLE {
-        let i = x * n / (NBUCKETS * SAMPLE);
+    for x in 0..SAMPLED {
+        let i = x * n / SAMPLED;
         if let Some((code, _)) = lead_fields(inner.leads[i].load(Relaxed), tag) {
             histogram[usize::from(code)] += 1;
             total += 1;
@@ -5425,6 +5470,20 @@ mod tests {
         // The lane finds a solution (whatever its moves are here).
         worker.found(0);
         assert!(!ctx.done.load(Relaxed), "a longer solution was reported");
+    }
+
+    #[test]
+    fn sorted_sample_sorts() {
+        let mut rng = crate::cubie::Rng(23);
+        // (Keys apart in all bits, only in the low ones, and in few bits.)
+        for mask in [u64::MAX, 0xFFF_FFFF_FFFF, 0xF000_0000_0000_0003] {
+            let keys: Vec<u64> = (0..SAMPLED).map(|_| rng.next_u64() & mask).collect();
+            let mut want = keys.clone();
+            want.sort_unstable();
+            let mut got = Vec::new();
+            sorted_sample(&mut got, |x| keys[x]);
+            assert_eq!(got, want, "{mask:#x}");
+        }
     }
 
     /// The staged sort (its tasks run in any order within a stage) gives
