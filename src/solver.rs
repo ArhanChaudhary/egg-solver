@@ -453,7 +453,14 @@ impl<'a> Solver<'a> {
             let group_min = *words.add(w & !1) & 15;
             (((word >> ((index & 31) * 2)) & 3) as u8, group_min as u8)
         };
-        if code == 0 {
+        if cfg!(target_arch = "aarch64") {
+            // (Both words are in one line: only the branch is saved.)
+            std::hint::select_unpredictable(
+                code == 0,
+                group_min.max(corner_bound),
+                self.base + code,
+            )
+        } else if code == 0 {
             group_min.max(corner_bound)
         } else {
             self.base + code
