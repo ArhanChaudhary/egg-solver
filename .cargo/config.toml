@@ -1,8 +1,8 @@
-# Build for the CPU of the build machine (AVX2/AVX-512, BMI2 on x86). Only
-# for x86_64 targets: "native" would name the host CPU when cross-compiling,
-# and aarch64 targets already default to a NEON CPU (apple-m1 on macOS). For
-# portable binaries see docs/reference/USER_GUIDE.md ("Portable builds").
-[target.'cfg(target_arch = "x86_64")']
+# Build for the CPU of the build machine (AVX2/AVX-512, BMI2 on x86; LSE
+# atomics on aarch64). Not on macOS, whose aarch64 target defaults to
+# apple-m1. "native" names the host CPU: cross builds must set another one.
+# For portable binaries see docs/reference/USER_GUIDE.md ("Portable builds").
+[target.'cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "linux")))']
 rustflags = ["-C", "target-cpu=native"]
 
 # WebAssembly: SIMD128 (the `wasm` backend; every current browser, Node and

@@ -44,12 +44,19 @@ no_failure || exit 1
 # CHECK_BACKENDS=0 skips all.
 if [ "${CHECK_BACKENDS:-1}" != 0 ]; then
     installed=$(rustup target list --installed 2>/dev/null || true)
+    # (.cargo/config.toml builds aarch64 Linux for the CPU of this machine.)
+    aarch64_linux=()
+    if [ "$(uname -m)" != aarch64 ]; then
+        aarch64_linux=(env RUSTFLAGS="-C target-cpu=generic")
+    fi
     for target in aarch64-apple-darwin aarch64-unknown-linux-gnu wasm32-unknown-unknown \
         wasm32-wasip1 wasm32-wasip1-threads; do
         if ! grep -qx "$target" <<< "$installed"; then
             echo "check: target $target not installed: not checked" >&2
         elif [ $target = wasm32-unknown-unknown ]; then
             cargo clippy --release --lib --target $target -- -D warnings
+        elif [ $target = aarch64-unknown-linux-gnu ]; then
+            "${aarch64_linux[@]}" cargo clippy --release --all-targets --target $target -- -D warnings
         else
             cargo clippy --release --all-targets --target $target -- -D warnings
         fi
@@ -92,7 +99,7 @@ if [ "${CHECK_BACKENDS:-1}" != 0 ]; then
         neon_tests() {
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
                 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
-                cargo test --target aarch64-unknown-linux-gnu --lib -- "$@" 2>&1 | tee "$log" | grep -E "^test result"
+                "${aarch64_linux[@]}" cargo test --target aarch64-unknown-linux-gnu --lib -- "$@" 2>&1 | tee "$log" | grep -E "^test result"
         }
         # qemu-user (8.2) crashes ("QEMU internal SIGSEGV {code=MAPERR,
         # addr=0x20}", a fault in its own code) when the guest reads

@@ -271,16 +271,17 @@ A file in `/etc/sysctl.d` keeps the group setting after reboot. 1 GiB pages are 
 
 ## Portable builds
 
-On x86, replace the native target flags to build for another CPU:
+On x86 and on aarch64 Linux, replace the native target flags to build for another CPU:
 
 ```sh
 RUSTFLAGS="-C target-cpu=x86-64-v4" cargo build --release --locked
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked
 RUSTFLAGS="-C target-cpu=x86-64" cargo build --release --locked
+RUSTFLAGS="-C target-cpu=generic" cargo build --release --locked --target aarch64-unknown-linux-gnu
 cargo build --release --locked --target aarch64-apple-darwin
 ```
 
-The targets above require AVX-512-class features, AVX2/BMI2-class features, baseline x86-64, or Apple Silicon respectively. Cross-compilation also needs the target toolchain and linker. The portable fallback is available through the library's `scalar` feature for correctness/backend checks.
+The targets above require AVX-512-class features, AVX2/BMI2-class features, baseline x86-64, baseline Armv8.0, or Apple Silicon respectively. Cross-compilation also needs the target toolchain and linker. The portable fallback is available through the library's `scalar` feature for correctness/backend checks.
 
 ## WebAssembly
 
