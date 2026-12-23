@@ -696,8 +696,9 @@ impl CubeCtx {
         !self.done.load(Relaxed) && (self.unclaimed() > 0 || self.task_unclaimed())
     }
 
-    /// Claim up to `chunk` jobs of the current iteration: (first, count).
-    fn claim(&self, chunk: u32) -> Option<(u32, u32)> {
+    /// Claim up to `chunk` jobs of the current iteration: (first, count,
+    /// jobs left unclaimed then).
+    fn claim(&self, chunk: u32) -> Option<(u32, u32, u32)> {
         let (count, next) = claim_fields(self.claim.load(Acquire));
         // (Checked first so that exhausted counters are not bumped forever.)
         if next >= count || self.done.load(Relaxed) {
@@ -710,10 +711,19 @@ impl CubeCtx {
             }
             return None;
         }
+        self.claim_open(chunk)
+    }
+
+    /// `claim`, without looking first whether jobs are left: the counter is
+    /// moved on in any case.
+    #[inline(always)]
+    fn claim_open(&self, chunk: u32) -> Option<(u32, u32, u32)> {
         let (count, next) = claim_fields(self.claim.fetch_add(u64::from(chunk), AcqRel));
         #[cfg(target_family = "wasm")]
         search_claimed(next.saturating_add(chunk).min(count), count);
-        (next < count).then(|| (next, chunk.min(count - next)))
+        let left = count.checked_sub(next).filter(|&left| left != 0)?;
+        let taken = chunk.min(left);
+        Some((next, taken, left - taken))
     }
 }
 
@@ -1271,6 +1281,9 @@ struct Local {
     end: u32,
     /// Claimed jobs and received pieces not yet finished.
     pending: u32,
+    /// Jobs of the iteration that were unclaimed after this thread's last
+    /// claim; 0 once it has no job there (`claimed` is 0).
+    left: u32,
     /// Jobs and pieces to count down from `outstanding` once none is
     /// pending.
     claimed: u64,
@@ -3487,10 +3500,22 @@ where
         // hint: no division-by-zero check.)
         unsafe { std::hint::assert_unchecked(divisor != 0) };
         // (Chunks shrink as the iteration runs out: l5, not measured alone.)
-        let chunk = (loc.ctx.unclaimed() / divisor).clamp(1, CHUNK_MAX);
-        let Some((first, count)) = loc.ctx.claim(chunk) else {
+        let chunk = |left: u32| (left / divisor).clamp(1, CHUNK_MAX);
+        // (Jobs were left when this thread last claimed: likely some still
+        // are, so the counter's line is fetched once, to write it. The
+        // others have claimed since, about as much as is left now: half.)
+        // (`claim` stops at a solved cube.)
+        let claimed = if loc.left == 0 || loc.ctx.done.load(Relaxed) {
+            None
+        } else {
+            loc.ctx.claim_open(chunk(loc.left / 2))
+        };
+        let claimed = claimed.or_else(|| loc.ctx.claim(chunk(loc.ctx.unclaimed())));
+        let Some((first, count, left)) = claimed else {
+            loc.left = 0;
             return false;
         };
+        loc.left = left;
         loc.next = first;
         loc.end = first + count;
         loc.pending += count;
@@ -3574,6 +3599,7 @@ where
         }
         let claimed = loc.claimed;
         loc.claimed = 0;
+        loc.left = 0;
         if self.pool.trace {
             if let Some(t) = loc.ctx.thread_done_ns.get(self.id) {
                 t.store(
@@ -3700,6 +3726,7 @@ where
             next: 0,
             end: 0,
             pending: 0,
+            left: 0,
             claimed: 0,
             phase_pending: [0; MAX_PHASES],
             phase_claimed: [0; MAX_PHASES],
