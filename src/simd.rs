@@ -96,6 +96,8 @@ pub struct HotTables {
     /// `Cube::child_lookup` masks by move: all ones for X moves (quarter
     /// turns `mv % 3 == 0`, looked up on the other side first), else 0.
     pub x_move_mask: [u32; 18],
+    /// `solver::ALLOWED_COUNTED`.
+    pub allowed_counted: [[u32; 2]; 6],
 }
 
 /// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
@@ -144,6 +146,7 @@ pub static HOT_TABLES: HotTables = HotTables {
     tetrad_pext_mask: 0x0404_0404_0404_0404,
     stat_pairs: crate::lanes::STAT_PAIRS,
     allowed_after: crate::solver::ALLOWED_AFTER_CONST,
+    allowed_counted: crate::solver::ALLOWED_COUNTED,
     face_keep: {
         let mut result = [0u32; 6];
         let mut face = 0;
