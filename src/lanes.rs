@@ -1894,8 +1894,15 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let (moved_side, todo) = if child_remaining == 1 {
             (parent_normal, moved_moves & other_side_moves)
         } else {
-            let moved_has_fewer =
-                moved_moves.count_ones() < other_side_moves.count_ones() + u32::from(parent_normal);
+            let moved_has_fewer = if cfg!(target_arch = "aarch64") {
+                // (One popcount, which goes through a vector register there:
+                // the other side's moves and the ones that the moved side
+                // lacks.)
+                let bits = u64::from(other_side_moves) | u64::from(moved_moves ^ ALL_MOVES) << 32;
+                bits.count_ones() + u32::from(parent_normal) > ALL_MOVES.count_ones()
+            } else {
+                moved_moves.count_ones() < other_side_moves.count_ones() + u32::from(parent_normal)
+            };
             (
                 moved_has_fewer,
                 std::hint::select_unpredictable(moved_has_fewer, moved_moves, other_side_moves),
