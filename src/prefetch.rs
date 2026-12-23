@@ -2,6 +2,8 @@
 //! aarch64, nothing elsewhere (wasm has no prefetch; there `read_once` is a
 //! load). A prefetch never faults and has no effect on the program's state,
 //! so the pointers need not be valid (except for `read_once`).
+//! (`nomem` for the same reason: with `readonly` the compiler has to finish
+//! all stores before each `prfm` and load again after it.)
 
 /// Prefetch for a read used once (table lookups): x86 `prefetchnta`
 /// (measured better than T0 for the table, 6ccd6c8: +2.6%), aarch64
@@ -32,7 +34,7 @@ pub unsafe fn read_once<T>(p: *const T) {
     // SAFETY: see the module docs.
     unsafe {
         std::arch::asm!("prfm pldl1strm, [{p}]", p = in(reg) p,
-            options(nostack, preserves_flags, readonly));
+            options(nostack, preserves_flags, nomem));
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = p;
@@ -52,7 +54,7 @@ pub fn read<T>(p: *const T) {
     // SAFETY: see the module docs.
     unsafe {
         std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p,
-            options(nostack, preserves_flags, readonly));
+            options(nostack, preserves_flags, nomem));
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = p;
@@ -71,7 +73,7 @@ pub fn write<T>(p: *const T) {
     // SAFETY: see the module docs.
     unsafe {
         std::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) p,
-            options(nostack, preserves_flags, readonly));
+            options(nostack, preserves_flags, nomem));
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = p;
