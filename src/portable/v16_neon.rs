@@ -99,6 +99,21 @@ impl V16 {
         V16(unsafe { vbicq_u8(self.0, other.0) })
     }
 
+    /// `self ^ (other & !clear)` (`bcax` where the target has it).
+    #[inline(always)]
+    #[must_use]
+    pub fn xor_and_not(self, other: V16, clear: V16) -> V16 {
+        #[cfg(all(target_feature = "sha3", not(miri)))]
+        {
+            // SAFETY: the target has the sha3 extension.
+            V16(unsafe { std::arch::aarch64::vbcaxq_u8(self.0, other.0, clear.0) })
+        }
+        #[cfg(not(all(target_feature = "sha3", not(miri))))]
+        {
+            self.xor(other.and_not(clear))
+        }
+    }
+
     /// Each byte shifted left by one bit.
     #[inline(always)]
     #[must_use]

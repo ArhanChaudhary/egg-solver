@@ -103,6 +103,13 @@ impl V16 {
         V16(v128_andnot(self.0, other.0))
     }
 
+    /// `self ^ (other & !clear)`.
+    #[inline(always)]
+    #[must_use]
+    pub fn xor_and_not(self, other: V16, clear: V16) -> V16 {
+        self.xor(other.and_not(clear))
+    }
+
     /// Each byte shifted left by one bit: added to itself (x86 has no byte
     /// shift, so `i8x16.shl` costs a shift and a mask there; an add is one
     /// `paddb`).

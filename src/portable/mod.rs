@@ -392,10 +392,13 @@ impl Halves {
     }
 }
 
+/// The bits of a byte that hold the piece.
+const PIECE_BITS: u8 = 0x0F;
+
 /// The piece index of each byte (`& 0x0F`), for a lookup.
 #[inline(always)]
 fn pieces(x: V16) -> V16 {
-    x.and(V16::splat(0x0F))
+    x.and(V16::splat(PIECE_BITS))
 }
 
 impl Cube {
@@ -474,20 +477,24 @@ impl Cube {
         }
     }
 
-    /// "self then other".
+    /// "self then other". (A flip is one bit: the edges' are added by xor,
+    /// and are what is left of an edge byte without its piece.)
     #[inline(always)]
     #[must_use]
     pub fn compose(self, other: Cube) -> Cube {
-        let orient = ORIENT_BITS.load();
+        let twist_bits = V16::load(&ORIENT_BITS.corners.0);
+        let twist_wrap = V16::load(&ORIENT_WRAP.corners.0);
         let corners = self
             .corners
             .lookup(pieces(other.corners))
-            .wrapping_add(other.corners.and(orient.corners));
-        let edges = self
-            .edges
-            .lookup(pieces(other.edges))
-            .wrapping_add(other.edges.and(orient.edges));
-        Cube::wrap(corners, edges)
+            .wrapping_add(other.corners.and(twist_bits));
+        Cube {
+            corners: corners.min(corners.wrapping_sub(twist_wrap)),
+            edges: self
+                .edges
+                .lookup(pieces(other.edges))
+                .xor_and_not(other.edges, V16::splat(PIECE_BITS)),
+        }
     }
 
     /// The cube after move `mv`: `compose` with the move's lookup indices
@@ -734,6 +741,7 @@ mod tests {
                 (va.or(vb), sa.or(sb)),
                 (va.xor(vb), sa.xor(sb)),
                 (va.and_not(vb), sa.and_not(sb)),
+                (va.xor_and_not(vb, vi), sa.xor_and_not(sb, si)),
                 (va.shl1(), sa.shl1()),
                 (va.shr1(), sa.shr1()),
                 (

@@ -85,6 +85,13 @@ impl V16 {
         self.map2(other, |a, b| a & !b)
     }
 
+    /// `self ^ (other & !clear)`.
+    #[inline(always)]
+    #[must_use]
+    pub fn xor_and_not(self, other: V16, clear: V16) -> V16 {
+        self.xor(other.and_not(clear))
+    }
+
     /// Each byte shifted left by one bit.
     #[inline(always)]
     #[must_use]
