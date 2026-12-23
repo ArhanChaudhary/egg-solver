@@ -2135,6 +2135,66 @@ fn lead_bucket(code: u8) -> usize {
     usize::from(u8::MAX - code) >> LEAD_SHIFT
 }
 
+/// Sort the keys of a bucket (`sort_key`), which are in the order of their
+/// indices, the low bits: an LSD radix sort of the bits above them, from the
+/// lowest to the highest one that differs within the bucket.
+///
+/// # Safety
+/// `scratch` is valid for writes of `run.len()` keys and nothing else uses
+/// them during the call.
+unsafe fn sort_bucket(run: &mut [u64], scratch: *mut u64) {
+    /// Fewer keys, or more digits, than this: a comparison sort is as fast.
+    const MIN_KEYS: usize = 192;
+    const MAX_DIGITS: usize = 4;
+    let Some(&first) = run.first() else {
+        return;
+    };
+    let differ = run.iter().fold(0, |bits, &key| bits | (key ^ first)) >> KEY_SHIFT;
+    if differ == 0 {
+        return; // in order already
+    }
+    let same = differ.trailing_zeros();
+    let shift = KEY_SHIFT + same;
+    let digits = (u64::BITS - same - differ.leading_zeros()).div_ceil(8) as usize;
+    if run.len() < MIN_KEYS || digits > MAX_DIGITS {
+        // (Keys are distinct: the index breaks ties, as in a stable sort.)
+        run.sort_unstable();
+        return;
+    }
+    let digit = |key: u64, pass: usize| usize::from((key >> shift).to_le_bytes()[pass & 7]);
+    let mut counts = [[0u32; 256]; MAX_DIGITS];
+    for &key in run.iter() {
+        for (pass, counts) in counts.iter_mut().enumerate().take(digits) {
+            counts[digit(key, pass)] += 1;
+        }
+    }
+    let n = run.len();
+    let (mut from, mut to) = (run.as_mut_ptr(), scratch);
+    for (pass, counts) in counts.iter_mut().enumerate().take(digits) {
+        let mut sum = 0;
+        for count in counts.iter_mut() {
+            (*count, sum) = (sum, sum + *count);
+        }
+        for i in 0..n {
+            // SAFETY: both buffers have `n` keys, and the counts of their
+            // digits give each key a position of its own below `n`.
+            unsafe {
+                let key = *from.add(i);
+                let position = &mut counts[digit(key, pass)];
+                let at = *position as usize;
+                *position += 1;
+                *to.add(at) = key;
+            }
+        }
+        std::mem::swap(&mut from, &mut to);
+    }
+    if digits % 2 == 1 {
+        // SAFETY: the last pass wrote `n` keys to `scratch` (now `from`);
+        // `to` is `run`.
+        unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+    }
+}
+
 /// Task `task` of sort stage `stage`.
 ///
 /// # Safety
@@ -2222,9 +2282,9 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
             let lo = bufs.bucket_starts[task] as usize;
             let hi = bufs.bucket_starts[task + 1] as usize;
             let run = std::slice::from_raw_parts_mut(bufs.keys_tmp_ptr.0.add(lo), hi - lo);
-            // (Keys are distinct: the index breaks ties, as in a stable
-            // sort.)
-            run.sort_unstable();
+            // (`ST_SCATTER` has read all of `keys`: its part `lo..hi` is
+            // this task's scratch.)
+            sort_bucket(run, bufs.keys_ptr.0.add(lo));
             if inner.split {
                 // The rest runs: job indices (the jobs stay in place).
                 let runs = bufs.runs_ptr.0.add(bufs.first_runs + lo);
