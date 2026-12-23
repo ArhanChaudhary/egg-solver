@@ -2092,14 +2092,20 @@ fn done_now(order: &ChildOrder, tag: u32) -> u32 {
     }
 }
 
-/// The X' moves of the faces whose twin value is unknown.
+/// The X' moves of the faces whose twin value is unknown (0xFF: known ones
+/// are bounds, below 128). Bit 8f of the values' top bits goes to bit 3f + 2
+/// by one multiplication: the 36 products 8f + 25 - 5g are different, so
+/// there are no carries.
 #[inline(always)]
+#[expect(clippy::cast_possible_truncation, reason = "masked to 18 bits")]
 fn unknown_twins(twin_values: &[u8; 6]) -> u32 {
-    let mut moves = 0;
-    for (face, &value) in twin_values.iter().enumerate() {
-        moves |= u32::from(value == 0xFF) << (3 * face + 2);
-    }
-    moves
+    const GATHER: u64 = 1 | 1 << 5 | 1 << 10 | 1 << 15 | 1 << 20 | 1 << 25;
+    const XPRIMES: u32 = 0b100_100_100_100_100_100;
+    debug_assert!(twin_values.iter().all(|&v| v < 128 || v == 0xFF));
+    let [a, b, c, d, e, f] = *twin_values;
+    let values = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+    let unknown = values >> 7 & 0x0101_0101_0101;
+    (unknown.wrapping_mul(GATHER) >> 23) as u32 & XPRIMES
 }
 
 /// Counting sort of run entries by decreasing key (stable).
@@ -2255,6 +2261,25 @@ pub fn run_lanes_metric<const QTM: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `unknown_twins` has the X' move of each face whose value is 0xFF.
+    #[test]
+    fn unknown_twins_by_face() {
+        for unknown in 0..64u32 {
+            for known in [0, 1, 15, 127] {
+                let mut moves = 0;
+                let twins = std::array::from_fn(|face| {
+                    if unknown >> face & 1 != 0 {
+                        moves |= 4 << (3 * face);
+                        0xFF
+                    } else {
+                        known
+                    }
+                });
+                assert_eq!(unknown_twins(&twins), moves);
+            }
+        }
+    }
 
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
