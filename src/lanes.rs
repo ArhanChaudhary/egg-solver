@@ -171,6 +171,61 @@ struct Node {
     twin_values: [u8; 6],
 }
 
+/// A position in a lane's stack, below `MAXD`, in bytes: a node's address is
+/// one addition (its size is no scale of an addressing mode).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Depth(usize);
+
+impl Depth {
+    /// The job's root.
+    const ROOT: Depth = Depth(0);
+
+    #[inline(always)]
+    const fn new(depth: usize) -> Depth {
+        debug_assert!(depth < MAXD);
+        Depth(depth * size_of::<Node>())
+    }
+
+    #[inline(always)]
+    const fn get(self) -> usize {
+        self.0 / size_of::<Node>()
+    }
+
+    /// The child's depth (the caller's: at most the target, below `MAXD`).
+    #[inline(always)]
+    const fn child(self) -> Depth {
+        Depth(self.0 + size_of::<Node>())
+    }
+
+    /// The parent's depth, for a node that is not the root.
+    #[inline(always)]
+    const fn parent(self) -> Depth {
+        Depth(self.0 - size_of::<Node>())
+    }
+}
+
+/// The node at `depth`.
+///
+/// # Safety
+/// `depth` is below `MAXD`.
+#[inline(always)]
+unsafe fn node_at(stack: &[Node; MAXD], depth: Depth) -> &Node {
+    debug_assert!(depth.get() < MAXD);
+    // SAFETY: a node of the stack (the caller's contract).
+    unsafe { &*stack.as_ptr().byte_add(depth.0) }
+}
+
+/// The node at `depth`.
+///
+/// # Safety
+/// `depth` is below `MAXD`.
+#[inline(always)]
+unsafe fn node_at_mut(stack: &mut [Node; MAXD], depth: Depth) -> &mut Node {
+    debug_assert!(depth.get() < MAXD);
+    // SAFETY: a node of the stack (the caller's contract).
+    unsafe { &mut *stack.as_mut_ptr().byte_add(depth.0) }
+}
+
 /// A move prefix searched as a unit (see `solver::Job`); the cubes are
 /// recomputed from the lane's root when the job runs (`job_cubes`), which
 /// keeps a job at 12 bytes (not measured separately).
@@ -568,7 +623,7 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     target: u8,
     /// The path: `stack[0]` is the job root, `stack[depth]` the top node.
     stack: [Node; MAXD],
-    depth: usize,
+    depth: Depth,
     phase: Phase,
     /// The pending child of the top node (its lookup is in flight): its
     /// cube on the side looked up first (the other side for an X move, else
@@ -658,7 +713,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             }),
             target: 0,
             stack: [node; MAXD],
-            depth: 0,
+            depth: Depth::ROOT,
             phase: Phase::WaitMoved,
             pending_cube: Cube::solved(),
             pending_move: 0,
@@ -1250,7 +1305,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.child_stats = [0.0; 18];
             self.run_state.current_job = job_index;
             self.run_state.current_children = children;
-            self.depth = 0;
+            self.depth = Depth::ROOT;
             self.stack[0] = Node {
                 moved: cube,
                 other: inverse,
@@ -1322,7 +1377,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             if tight::<QTM>(job.normal_bound, remaining_depth) {
                 inverse_moves &= QUARTER_TURNS;
             }
-            self.depth = 0;
+            self.depth = Depth::ROOT;
             self.stack[0] = if self.run_state.full {
                 // Full-length jobs branch on the normal side, which their
                 // statistics per child (`ChildOrder::codes`) refer to (part
@@ -1388,7 +1443,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             solver.base + 3
         };
         let mut depth = self.depth;
-        // SAFETY (every `get_unchecked(depth)` of `stack` below): the depth
+        // SAFETY (every `node_at(depth)` of `stack` below): the depth
         // stays below the target, and `start_iteration` asserts that the
         // target is below MAXD. (No bounds checks in the lane loop: +1.1% at
         // 48T when added, m2-nobc. None left on the search loops' paths at
@@ -1397,7 +1452,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // f07b109; with m8's share-loop commit on f2cf828, -3.3% instructions
         // per node, stream +3.2% at 1T and +1.3% at 48T.)
         let (mut todo, mut lower_bound, mut remaining_depth) = {
-            let top = unsafe { self.stack.get_unchecked(depth) };
+            let top = unsafe { node_at(&self.stack, depth) };
             (top.todo, top.lower_bound, top.remaining_depth)
         };
         // Nodes generated (added to `stats` on return; part of p5-sched's
@@ -1414,7 +1469,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // (Back-jump: a bound above the moves left ends the node. Not
             // measured separately here; see `Solver::search`.)
             let done = lower_bound > remaining_depth || {
-                live = todo & !unsafe { self.stack.get_unchecked(depth) }.skip;
+                live = todo & !unsafe { node_at(&self.stack, depth) }.skip;
                 // One popcount for the skipped moves and the generated one,
                 // and one andn: fewer µops than a bzhi count, `nodes += 1`
                 // and a blsr (part of m7's µop stack: +1.5% at 1T averaged
@@ -1428,8 +1483,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             };
             if done {
                 // (The node is done: its `todo` is not needed any more.)
-                let mv = unsafe { self.stack.get_unchecked(depth) }.mv;
-                if depth == 0 {
+                let mv = unsafe { node_at(&self.stack, depth) }.mv;
+                if depth == Depth::ROOT {
                     // job finished
                     if self.shared {
                         // (`child_stats` stays for `share`, which reads it at
@@ -1442,14 +1497,14 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         return Step::Unsolved;
                     }
                     depth = self.depth;
-                    let top = unsafe { self.stack.get_unchecked(depth) };
+                    let top = unsafe { node_at(&self.stack, depth) };
                     (todo, lower_bound, remaining_depth) =
                         (top.todo, top.lower_bound, top.remaining_depth);
                     continue;
                 }
-                depth -= 1;
+                depth = depth.parent();
                 self.depth = depth;
-                let parent = unsafe { self.stack.get_unchecked_mut(depth) };
+                let parent = unsafe { node_at_mut(&mut self.stack, depth) };
                 let keep;
                 if QTM {
                     // (See `note_value_qtm`.)
@@ -1480,7 +1535,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // move masks are subsets of ALL_MOVES (relied on by every
             // unchecked use of `mv` below).
             let mv = live.trailing_zeros() as usize;
-            let node = unsafe { self.stack.get_unchecked_mut(depth) };
+            let node = unsafe { node_at_mut(&mut self.stack, depth) };
             node.todo = todo;
             // Face and kind by table, not a division (part of m7's µop stack:
             // +1.5% at 1T averaged over code offsets, even at 48T).
@@ -1531,7 +1586,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 self.pending_face = face as u8;
                 self.push_child(moved_child, other_child, 0, other_bound);
                 depth = self.depth;
-                let top = unsafe { self.stack.get_unchecked(depth) };
+                let top = unsafe { node_at(&self.stack, depth) };
                 (todo, lower_bound, remaining_depth) =
                     (top.todo, top.lower_bound, top.remaining_depth);
                 continue;
@@ -1542,7 +1597,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // root as well. A pushed child overwrites it with the same move.)
             // SAFETY: this node has a child, so depth + 1 is at most the
             // target, which is below MAXD.
-            unsafe { self.stack.get_unchecked_mut(depth + 1) }.mv = mv as u8;
+            unsafe { node_at_mut(&mut self.stack, depth.child()) }.mv = mv as u8;
             // Only the cube looked up first: most X children are pruned by
             // it (part of m7's µop stack: +1.5% at 1T averaged over code
             // offsets, even at 48T).
@@ -1563,13 +1618,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // skip-sibling's +13.6% at 48T).
             let other_first = kind == 0;
             // SAFETY: `face = mv / 3 < 6`.
-            let twin = unsafe {
-                *self
-                    .stack
-                    .get_unchecked(depth)
-                    .twin_values
-                    .get_unchecked(face)
-            };
+            let twin = unsafe { *node_at(&self.stack, depth).twin_values.get_unchecked(face) };
             // (LLVM would branch on `half` to skip the twin value's load.
             // The select: part of m3-hht's +3.5% at 48T.)
             let other_bound = std::hint::select_unpredictable(half, other_side_bound, twin);
@@ -1609,7 +1658,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 } else {
                     self.note(mv, face, corner_bound.max(other_bound));
                 }
-                let top = unsafe { self.stack.get_unchecked(depth) };
+                let top = unsafe { node_at(&self.stack, depth) };
                 (todo, lower_bound) = (top.todo, top.lower_bound);
                 continue;
             }
@@ -1638,7 +1687,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // face of a move, below 6.
         let (node, face_keep) = unsafe {
             (
-                self.stack.get_unchecked_mut(self.depth),
+                node_at_mut(&mut self.stack, self.depth),
                 *HOT_TABLES.face_keep.get_unchecked(face),
             )
         };
@@ -1652,7 +1701,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     #[inline(always)]
     fn note_value_qtm(&mut self, mv: usize, value: u8) {
         // SAFETY: the depth is below MAXD (see `advance`).
-        let node = unsafe { self.stack.get_unchecked_mut(self.depth) };
+        let node = unsafe { node_at_mut(&mut self.stack, self.depth) };
         #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
         let cost = move_cost(true, mv as u8);
         node.lower_bound = max_child_bound_cost(node.lower_bound, value, cost);
@@ -1675,7 +1724,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     #[inline(always)]
     fn skip_xprime(&mut self, mv: usize) {
         // SAFETY: the depth is below MAXD (see `advance`).
-        unsafe { self.stack.get_unchecked_mut(self.depth) }.skip |= 4 << mv;
+        unsafe { node_at_mut(&mut self.stack, self.depth) }.skip |= 4 << mv;
     }
 
     /// The pending lookup's value. Loaded before the phase dispatch, whose
@@ -1695,13 +1744,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // `skip_xprime`; with `get_unchecked` here the share loop had 39 more
         // instructions and 9 more stack operands, the stream loop 11 and 5.)
         unsafe {
-            std::hint::assert_unchecked(
-                self.depth < MAXD && self.pending_move < 18 && self.pending_face < 6,
-            );
+            std::hint::assert_unchecked(self.pending_move < 18 && self.pending_face < 6);
         }
         self.stats.lookups += 1;
         // (An X move: one move in either metric.)
-        let child_remaining = self.stack[self.depth].remaining_depth - 1;
+        // SAFETY (here and below): the depth is below MAXD.
+        let child_remaining = unsafe { node_at(&self.stack, self.depth) }.remaining_depth - 1;
         let face = self.pending_face as usize;
         if other_bound > child_remaining {
             self.note(self.pending_move as usize, face, other_bound);
@@ -1710,11 +1758,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         }
         // (The twin value is stored only once X passed: part of m6-micro's
         // resolve patch, +4.6% at 48T, +0.9% at 1T.)
-        self.stack[self.depth].twin_values[face] = other_bound;
+        unsafe { node_at_mut(&mut self.stack, self.depth) }.twin_values[face] = other_bound;
         // (The moved cube only now that X passed: see `advance`.)
         // SAFETY: the pending move is a move (and hinted above).
         let moved_child = unsafe {
-            self.stack[self.depth]
+            node_at(&self.stack, self.depth)
                 .moved
                 .apply_move_unchecked(usize::from(self.pending_move))
         };
@@ -1751,7 +1799,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 *HOT_TABLES.stat_pairs.get_unchecked(pair);
         }
         // SAFETY: the depth is below MAXD (see `advance`).
-        let child_remaining = unsafe { self.stack.get_unchecked(self.depth) }.remaining_depth
+        let child_remaining = unsafe { node_at(&self.stack, self.depth) }.remaining_depth
             - move_cost(QTM, self.pending_move);
         let face = self.pending_face as usize;
         self.note(
@@ -1791,13 +1839,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // is a move (below 18; with the bounds check, one compare and branch
         // more per pushed node).
         let other_child = unsafe {
-            self.stack
-                .get_unchecked(self.depth)
+            node_at(&self.stack, self.depth)
                 .other
                 .premove_inverse_unchecked(usize::from(self.pending_move))
         };
         let mut node = self.child_node(self.pending_cube, other_child, moved_bound, other_bound);
-        self.depth += 1;
+        self.depth = self.depth.child();
         let todo = node.todo;
         let child_remaining = node.remaining_depth.wrapping_sub(1);
         // (Rare kinds as in `advance`: `child_remaining` 0 or above the
@@ -1809,7 +1856,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         };
         if todo == 0 || child_remaining.wrapping_sub(1) >= max_value {
             // SAFETY: the child's depth is at most the target, below MAXD.
-            unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+            unsafe { *node_at_mut(&mut self.stack, self.depth) = node };
             return self.advance_cold(solver);
         }
         // (Below 18: move masks are subsets of ALL_MOVES.)
@@ -1831,7 +1878,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_move = mv as u8;
         let (index, corner_bound) = solver.index(other_child);
         // SAFETY: as above.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+        unsafe { *node_at_mut(&mut self.stack, self.depth) = node };
         if corner_bound > child_remaining {
             self.note(mv, face, corner_bound);
             self.skip_xprime(mv);
@@ -1857,9 +1904,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         other_bound: u8,
     ) {
         let child = self.child_node(moved_child, other_child, moved_bound, other_bound);
-        self.depth += 1;
+        self.depth = self.depth.child();
         // SAFETY: the child's depth is at most the target, below MAXD.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = child };
+        unsafe { *node_at_mut(&mut self.stack, self.depth) = child };
     }
 
     /// The pending child as a node (see `push_child`): `make_node` of the
@@ -1869,7 +1916,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     #[inline(always)]
     fn child_node(&self, moved: Cube, other: Cube, moved_bound: u8, other_bound: u8) -> Node {
         // SAFETY: the depth is below MAXD (see `advance`).
-        let parent = unsafe { self.stack.get_unchecked(self.depth) };
+        let parent = unsafe { node_at(&self.stack, self.depth) };
         let child_remaining = parent.remaining_depth - move_cost(QTM, self.pending_move);
         let parent_normal = parent.normal;
         // Allowed moves on the moved side and on the other side.
@@ -1977,7 +2024,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// moves (premoves), inverted and in reverse order.
     fn reconstruct(&self) -> Vec<u8> {
         let job = &self.jobs[self.run_state.current_job];
-        let path = &self.stack[1..=self.depth];
+        let path = &self.stack[1..=self.depth.get()];
         // (One allocation of the final length, no premove Vec: 3.0 fewer
         // reallocations and 0.4 fewer allocations per cube in 1T share mode.)
         let mut moves = Vec::with_capacity(usize::from(job.len) + path.len() + 1);

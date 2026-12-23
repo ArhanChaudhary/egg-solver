@@ -76,7 +76,7 @@
 //! comments at each optimization give its own measured gain.
 
 use super::{
-    job_weight, max_target, moves_after, target_step, Job, Lane, Node, Phase, Step, MAXD,
+    job_weight, max_target, moves_after, target_step, Depth, Job, Lane, Node, Phase, Step, MAXD,
     MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
@@ -2596,7 +2596,7 @@ fn trace_found<const QTM: bool, const ALL: bool>(
             sl.started.saturating_duration_since(inner.published).as_secs_f64() * 1e3,
             sl.lane.stats.nodes - sl.nodes_at_start,
             sl.split,
-            sl.lane.depth
+            sl.lane.depth.get()
         ),
     );
 }
@@ -3918,7 +3918,7 @@ where
                 lane.stack
                     .get_unchecked_mut(..piece.depth + 1)
                     .copy_from_slice(piece.nodes.get_unchecked(..piece.depth + 1));
-                lane.depth = piece.depth;
+                lane.depth = Depth::new(piece.depth);
                 (piece.ctx.take().unwrap_unchecked(), piece.job, piece.phase)
             }
         };
@@ -3983,8 +3983,9 @@ where
                 continue;
             }
             let lane = &sl.lane;
-            debug_assert!(lane.depth < MAXD);
-            for depth in 0..=lane.depth {
+            let lane_depth = lane.depth.get();
+            debug_assert!(lane_depth < MAXD);
+            for depth in 0..=lane_depth {
                 // SAFETY: see above.
                 let node = unsafe { lane.stack.get_unchecked(depth) };
                 if node.remaining_depth <= best_r {
@@ -3994,8 +3995,8 @@ where
                     continue;
                 }
                 // (An active lane's pending child is `pending_move`.)
-                let face = if depth < lane.depth {
-                    // SAFETY: `depth + 1 <= lane.depth < MAXD`.
+                let face = if depth < lane_depth {
+                    // SAFETY: `depth + 1 <= lane_depth < MAXD`.
                     unsafe { lane.stack.get_unchecked(depth + 1) }.mv / 3
                 } else {
                     lane.pending_move / 3
@@ -4045,7 +4046,7 @@ where
         }
         to_stack[depth].todo = give;
         from_stack[depth].todo &= !give;
-        to.lane.depth = depth;
+        to.lane.depth = Depth::new(depth);
         to.lane.child_stats = [0.0; 18];
         // SAFETY: a shared lane has its one job slot (`SharedLane::new`).
         unsafe { *to.lane.jobs.get_unchecked_mut(0) = *from.lane.jobs.get_unchecked(0) };
