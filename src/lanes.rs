@@ -422,45 +422,55 @@ fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
     (0..18).fold(0, |mask, mv| mask | u32::from(codes[mv] > threshold) << mv)
 }
 
-/// The largest `codes[m]` over the moves m in `moves` (0 if none).
-#[cfg(avx512)]
+/// The largest of the codes, from two overlapping vectors (all 18 without a
+/// scalar tail). SSE4.1's horizontal minimum is of 16-bit lanes: the
+/// complements' bytes are folded into the low byte of each first.
+#[cfg(backend = "x86")]
 #[inline(always)]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_ptr_alignment,
-    reason = "the low 16 moves; the low byte; unaligned load"
+    reason = "the low byte; unaligned loads"
 )]
-fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
-    let low_max = unsafe {
+fn max_code(codes: &[u8; 18]) -> u8 {
+    // SAFETY: SSE4.1 is enabled (the x86 backend); the loads are of
+    // `codes[0..16]` and `codes[2..18]`.
+    let complement = unsafe {
         use std::arch::x86_64::{
-            __m128i, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_maskz_mov_epi8, _mm_max_epu8,
-            _mm_srli_si128,
+            __m128i, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_max_epu8, _mm_min_epu8,
+            _mm_minpos_epu16, _mm_set1_epi8, _mm_srli_epi16, _mm_xor_si128,
         };
-        let low = _mm_maskz_mov_epi8(
-            moves as u16,
-            _mm_loadu_si128(codes.as_ptr().cast::<__m128i>()),
+        let codes = codes.as_ptr();
+        let largest = _mm_max_epu8(
+            _mm_loadu_si128(codes.cast::<__m128i>()),
+            _mm_loadu_si128(codes.add(2).cast::<__m128i>()),
         );
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 8));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 4));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 2));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 1));
-        _mm_cvtsi128_si32(low) as u8
+        let complements = _mm_xor_si128(largest, _mm_set1_epi8(-1));
+        let pairs = _mm_min_epu8(complements, _mm_srli_epi16::<8>(complements));
+        _mm_cvtsi128_si32(_mm_minpos_epu16(pairs)) as u8
     };
-    let code16 = if moves >> 16 & 1 != 0 { codes[16] } else { 0 };
-    let code17 = if moves >> 17 & 1 != 0 { codes[17] } else { 0 };
-    low_max.max(code16).max(code17)
+    !complement
 }
 
-/// `max_code` without AVX-512.
-#[cfg(not(avx512))]
+/// The largest of the codes, from two overlapping vectors.
+#[cfg(backend = "neon")]
 #[inline(always)]
-fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
-    (0..18)
-        .filter(|mv| moves >> mv & 1 != 0)
-        .map(|mv| codes[mv])
-        .max()
-        .unwrap_or(0)
+fn max_code(codes: &[u8; 18]) -> u8 {
+    // SAFETY: NEON is a target feature of every aarch64 target; the loads
+    // are of `codes[0..16]` and `codes[2..18]`.
+    unsafe {
+        use std::arch::aarch64::{vld1q_u8, vmaxq_u8, vmaxvq_u8};
+        let codes = codes.as_ptr();
+        vmaxvq_u8(vmaxq_u8(vld1q_u8(codes), vld1q_u8(codes.add(2))))
+    }
+}
+
+/// The largest of the codes.
+#[cfg(not(any(backend = "x86", backend = "neon")))]
+#[inline(always)]
+fn max_code(codes: &[u8; 18]) -> u8 {
+    codes.iter().fold(0, |max, &code| max.max(code))
 }
 
 /// Job statistic contribution of each lookup value h: 8^(16-h). Steeper
@@ -1045,7 +1055,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             if remaining != 0 {
                 // The job's best code of all its children, not only of those
                 // left (-0.5% nodes on 20K random and 33K depth-18 cubes, c8).
-                let key = max_code(&order.codes, ALL_MOVES);
+                let key = max_code(&order.codes);
                 counts[key as usize] += 1;
                 // SAFETY: at most one entry per job: `n_runs < n_jobs <=
                 // capacity` (no capacity check per entry).
@@ -2255,6 +2265,22 @@ pub fn run_lanes_metric<const QTM: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `max_code` finds the largest code at every place.
+    #[test]
+    fn max_code_finds_the_largest() {
+        assert_eq!(max_code(&[0; 18]), 0);
+        for place in 0..18 {
+            for largest in 1..=u8::MAX {
+                let mut codes = [largest - 1; 18];
+                codes[place] = largest;
+                assert_eq!(max_code(&codes), largest);
+                codes = [0; 18];
+                codes[place] = largest;
+                assert_eq!(max_code(&codes), largest);
+            }
+        }
+    }
 
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
