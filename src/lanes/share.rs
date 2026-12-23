@@ -733,7 +733,9 @@ fn task_fields(word: u64) -> (usize, usize, usize) {
     )
 }
 
-/// `*stat += v` for f32 bits.
+/// `*stat += v` for f32 bits. (Out of line: only split jobs add, and the
+/// loop would cost every job's end a saved vector register.)
+#[inline(never)]
 fn add_f32(stat: &AtomicU32, v: f32) {
     let mut old = stat.load(Relaxed);
     while let Err(now) =
@@ -3113,14 +3115,20 @@ where
         }
     }
 
-    /// The entries of a phase of `ctx`'s first pass have all ended: report
-    /// its shortest solution if the phases below it have all ended now.
-    fn phase_done(&mut self, ctx: &CubeCtx) {
+    /// The entries of a phase of the first pass of the cube in `slot` have
+    /// all ended: report its shortest solution if the phases below it have
+    /// all ended now. (Out of line: at most `MAX_PHASES` times per cube, and
+    /// its callers run at every job's end.)
+    #[cold]
+    #[inline(never)]
+    fn phase_done(&mut self, slot: usize) {
+        // SAFETY: `slot` is joined (`phase_ended`'s).
+        let ctx = unsafe { joined_ref(&self.locals, slot) }.ctx.clone();
         let phases = ctx.inner().phases;
         let ended = |phase: u32| ctx.phase_left[phase as usize].load(Acquire) == 0;
         let solution = ctx.pass.lock().ended(phases, ended);
         if let Some(solution) = solution {
-            self.report_pass(ctx, solution);
+            self.report_pass(&ctx, solution);
         }
     }
 
@@ -3471,8 +3479,7 @@ where
         }
         let ended = std::mem::take(claimed);
         if left.fetch_sub(ended, AcqRel) == ended {
-            let ctx = loc.ctx.clone();
-            self.phase_done(&ctx);
+            self.phase_done(slot);
         }
     }
 
