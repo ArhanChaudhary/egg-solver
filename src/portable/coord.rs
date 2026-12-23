@@ -27,20 +27,6 @@ pub fn pext12(x: u32, mask: u32) -> u32 {
     }
 }
 
-/// `pext(x, mask)` for a contiguous `mask` (the eo bits of `coord::index_sym`):
-/// a mask and a shift.
-#[inline(always)]
-#[must_use]
-pub fn pext_contiguous(x: u32, mask: u32) -> u32 {
-    // (`mask` is 0 for h0: the shift is then by 32, done in 64 bits.)
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the bits under a 32-bit mask"
-    )]
-    let bits = (u64::from(x & mask) >> mask.trailing_zeros()) as u32;
-    bits
-}
-
 /// `pdep(x, mask)` (deposit the low bits of `x` at the set bits of `mask`;
 /// generation only).
 #[must_use]
@@ -92,7 +78,7 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
 }
 
 /// x86 `coord::edge_parts_sym_raw`: (msplit, eo of edges 0..12 in bits
-/// 16..28, eslot) of `cube` conjugated by symmetry `sym`. One lookup
+/// 0..12, eslot) of `cube` conjugated by symmetry `sym`. One lookup
 /// classifies each piece (E/S flags, eo of T), xor adds the cube's eo and
 /// Tinv's (by source position), a second lookup applies the position
 /// permutation Tinv.
@@ -117,7 +103,7 @@ pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
             u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize)),
         )
     };
-    (msplit, flipped << 16, eslot)
+    (msplit, flipped, eslot)
 }
 
 #[cfg(test)]
@@ -144,13 +130,6 @@ mod tests {
                 assert_eq!(u64::from(pext12(x, mask)), want);
                 let low = u32::MAX.unbounded_shr(32 - mask.count_ones());
                 assert_eq!(pext12(pdep12(x, mask), mask), x & low);
-            }
-        }
-        for k in 0..=11u32 {
-            let mask = u32::MAX.unbounded_shr(32 - k) << (28 - k);
-            for x in [0u32, 0x0FFF_0000, 0x0ABC_0000, 0x0555_0000] {
-                let want = pext_reference(u64::from(x), u64::from(mask));
-                assert_eq!(u64::from(pext_contiguous(x, mask)), want);
             }
         }
         let mut rng = crate::cubie::Rng(3);
@@ -192,19 +171,14 @@ mod cross_check {
         for sym in 0..48 {
             let (msplit, eo_bits, eslot) = edge_parts_sym_raw(p, sym);
             assert_eq!(
-                (msplit, u64::from(eo_bits >> 17), eslot),
+                (msplit, u64::from(eo_bits >> 1), eslot),
                 crate::coord::edge_parts_sym(x, sym).unwrap()
             );
             for k in [0, 1, 7, 10, 11] {
-                let eo_mask = u32::MAX.unbounded_shr(32 - k) << (28 - k);
-                let row_mul = 1 << (k + 9);
                 let row = 1234 * crate::coord::N_MSPLIT as u64 + msplit;
-                let index =
-                    (row * row_mul) | u64::from(pext_contiguous(eo_bits, eo_mask)) << 9 | eslot;
-                assert_eq!(
-                    index,
-                    crate::coord::index_sym(x, sym, 1234, row_mul, eo_mask)
-                );
+                let index = (row << (k + 9)) | u64::from(eo_bits >> (12 - k)) << 9 | eslot;
+                let shape = crate::coord::IndexShape::new(k);
+                assert_eq!(index, crate::coord::index_sym(x, sym, 1234, shape));
             }
         }
     }

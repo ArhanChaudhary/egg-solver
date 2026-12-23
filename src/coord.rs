@@ -35,7 +35,7 @@ use std::arch::x86_64::{
 #[cfg(not(backend = "x86"))]
 pub use crate::simd::coord::edge_masks;
 #[cfg(not(backend = "x86"))]
-use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pdep12, pext12, pext_contiguous};
+use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pdep12, pext12};
 
 /// Corner orientations (the 8th follows from the others).
 pub const N_CO: usize = 2187;
@@ -329,6 +329,13 @@ pub fn edge_key_sym(cube: Cube, sym: usize) -> Option<u64> {
     Some((msplit << 20) | (eo11 << 9) | eslot)
 }
 
+/// The bit of edge 0's flip in the eo mask of `edge_parts_sym_raw`: where
+/// each backend's movemask has it.
+#[cfg(backend = "x86")]
+const EO_BIT: u32 = 16;
+#[cfg(not(backend = "x86"))]
+const EO_BIT: u32 = 0;
+
 /// (msplit, eo11, eslot) of `cube` conjugated by `sym` (see `edge_key_sym`).
 #[must_use]
 #[inline(always)]
@@ -337,7 +344,7 @@ pub fn edge_parts_sym(cube: Cube, sym: usize) -> Option<(u64, u64, u64)> {
         return None;
     }
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
-    Some((msplit, u64::from(eo_bits >> 17), eslot))
+    Some((msplit, u64::from(eo_bits >> (EO_BIT + 1)), eslot))
 }
 
 /// `edge_parts_sym` with the eo part unshifted: the eo of edges 0..11 in
@@ -396,22 +403,56 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     }
 }
 
-/// `index_from_parts(class, edge_parts_sym(cube, sym), k)`, with the shifts
-/// by `k` done as a multiply by `row_mul` = `1 << (k + 9)` and a pext by
-/// `eo_mask` = the top `k` eo bits, `((1 << k) - 1) << (28 - k)` (memory
-/// operands: no variable shift counts to keep in registers). (The index
-/// straight from the parts: part of packed-cocsep's +2.8% at 48T; the
-/// multiply and pext: part of m6-micro's index patch.)
+/// What `index_sym` needs of a table's `k`: how far the row goes up, and
+/// which eo bits (the top `k`) are kept.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexShape {
+    /// `1 << (k + 9)` and `((1 << k) - 1) << (28 - k)`: the memory operands
+    /// of a multiply and a pext (no variable shift counts to keep in
+    /// registers; part of m6-micro's index patch: +0.7% at 1T, -0.4% at 48T).
+    #[cfg(backend = "x86")]
+    row_mul: u64,
+    #[cfg(backend = "x86")]
+    eo_mask: u32,
+    /// `k + 9` and `12 - k`: shift counts, one instruction each.
+    #[cfg(not(backend = "x86"))]
+    row_shift: u32,
+    #[cfg(not(backend = "x86"))]
+    eo_shift: u32,
+}
+
+impl IndexShape {
+    /// The shape of `hk` indices (`k` at most 11).
+    pub(crate) const fn new(k: u32) -> IndexShape {
+        IndexShape {
+            #[cfg(backend = "x86")]
+            row_mul: 1 << (k + 9),
+            #[cfg(backend = "x86")]
+            eo_mask: u32::MAX.unbounded_shr(32 - k) << (28 - k),
+            #[cfg(not(backend = "x86"))]
+            row_shift: k + 9,
+            #[cfg(not(backend = "x86"))]
+            eo_shift: 12 - k,
+        }
+    }
+}
+
+/// `index_from_parts(class, edge_parts_sym(cube, sym), k)` for `shape` =
+/// `IndexShape::new(k)`. (The index straight from the parts: part of
+/// packed-cocsep's +2.8% at 48T.)
 #[must_use]
 #[inline(always)]
-pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, row_mul: u64, eo_mask: u32) -> u64 {
+pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, shape: IndexShape) -> u64 {
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
     let row = class as u64 * N_MSPLIT as u64 + msplit;
+    // SAFETY: BMI2 is enabled (the x86 backend requires it).
     #[cfg(backend = "x86")]
-    let eo = u64::from(unsafe { _pext_u32(eo_bits, eo_mask) });
+    let (row, eo) = (row * shape.row_mul, unsafe {
+        _pext_u32(eo_bits, shape.eo_mask)
+    });
     #[cfg(not(backend = "x86"))]
-    let eo = u64::from(pext_contiguous(eo_bits, eo_mask));
-    (row * row_mul) | (eo << 9) | eslot
+    let (row, eo) = (row << shape.row_shift, eo_bits >> shape.eo_shift);
+    row | (u64::from(eo) << 9) | eslot
 }
 
 /// hk index of class `class` and edge parts `(msplit, eo11, eslot)`; equals
