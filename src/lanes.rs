@@ -195,17 +195,21 @@ fn job_weight(job: &Job) -> f32 {
     [47525.0, 58206.0][((job.moves[(job.len as usize).wrapping_sub(1) & 3] / 3) % 2) as usize]
 }
 
-/// The bits of `stat * job_weight` (`sort_jobs` sorts by decreasing key).
+/// The order of a job of statistic `stat` (instead of `job.stat`) in an
+/// iteration: jobs run by decreasing `stat * job_weight`, so by increasing
+/// `!job_key`. The bits of a non-negative float order like its value. The low
+/// `KEY_DROPPED` ones are all set, which leaves two digits to a radix sort:
+/// values within 1/4096 of each other can tie (the order is a heuristic).
 #[inline(always)]
-fn job_key(job: &Job) -> u32 {
-    (job.stat * job_weight(job)).to_bits()
+fn job_key(job: &Job, stat: f32) -> u32 {
+    (stat * job_weight(job)).to_bits() | ((1 << KEY_DROPPED) - 1)
 }
 
-/// Sort jobs by decreasing `stat * job_weight`, stably: the same order as
-/// a stable `sort_by` with `total_cmp`, since the keys are non-negative
-/// floats, whose bit patterns order like their values. LSD radix sort of
-/// (inverted key, index) pairs, then a gather into `out` (scratch, swapped
-/// with `jobs`). ~43K jobs; much cheaper than a comparison sort (part of
+const KEY_DROPPED: u32 = 11;
+
+/// Sort jobs by decreasing `job_key`, stably. LSD radix sort of (inverted
+/// key, index) pairs, then a gather into `out` (scratch, swapped with
+/// `jobs`). ~43K jobs; much cheaper than a comparison sort (part of
 /// m2-jobs' +4.3% at 48T when added).
 #[expect(
     clippy::cast_possible_truncation,
@@ -216,10 +220,10 @@ fn sort_jobs(jobs: &mut Vec<Job>, out: &mut Vec<Job>) {
     let mut keys: Vec<u64> = jobs
         .iter()
         .enumerate()
-        .map(|(i, j)| (u64::from(!job_key(j)) << 32) | i as u64)
+        .map(|(i, j)| (u64::from(!job_key(j, j.stat)) << 32) | i as u64)
         .collect();
     let mut scratch = vec![0u64; n];
-    for (shift, bits) in [(32u32, 11u32), (43, 11), (54, 10)] {
+    for (shift, bits) in [(32 + KEY_DROPPED, 11u32), (54, 10)] {
         let mask = u64::MAX.unbounded_shr(64 - bits);
         let mut counts = [0u32; 2048];
         for &key in &keys {
@@ -2427,7 +2431,7 @@ mod tests {
                 })
                 .collect();
             let mut want = jobs.clone();
-            want.sort_by(|a, b| (b.stat * job_weight(b)).total_cmp(&(a.stat * job_weight(a))));
+            want.sort_by_key(|job| std::cmp::Reverse(job_key(job, job.stat)));
             let mut got = jobs.clone();
             sort_jobs(&mut got, &mut Vec::new());
             let id = |j: &Job| (j.moves, j.normal_bound, j.stat.to_bits());

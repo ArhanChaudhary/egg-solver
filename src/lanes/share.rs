@@ -76,7 +76,7 @@
 //! comments at each optimization give its own measured gain.
 
 use super::{
-    job_weight, max_target, moves_after, target_step, Job, Lane, Node, Phase, Step, MAXD,
+    job_key, max_target, moves_after, target_step, Job, Lane, Node, Phase, Step, KEY_DROPPED, MAXD,
     MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
@@ -1871,11 +1871,7 @@ fn sort_serial(jobs: &mut Vec<Job>, bufs: &mut Bufs, target: u8) -> usize {
     keys_tmp.clear();
     keys_tmp.resize(n, 0);
     // (The indices, in the low bits, are in order.)
-    for (shift, bits) in [
-        (KEY_SHIFT, 11u32),
-        (KEY_SHIFT + 11, 11),
-        (KEY_SHIFT + 22, 11),
-    ] {
+    for (shift, bits) in [(KEY_SHIFT + KEY_DROPPED, 11u32), (KEY_SHIFT + 22, 11)] {
         let mask = (1u64 << bits) - 1;
         let mut counts = [0u32; 2048];
         for &key in keys.iter() {
@@ -1954,9 +1950,7 @@ fn sort_key(jobs: &[Job], stats: &[AtomicU32], from_atomics: bool, target: u8, i
     // (`cost` is the length in HTM.)
     let infeasible = u32::from(job.normal_bound.max(job.inverse_bound)) + u32::from(job.cost)
         > u32::from(target);
-    u64::from(infeasible) << 63
-        | u64::from(!(stat * job_weight(job)).to_bits()) << KEY_SHIFT
-        | i as u64
+    u64::from(infeasible) << 63 | u64::from(!job_key(job, stat)) << KEY_SHIFT | i as u64
 }
 
 const KEY_SHIFT: u32 = 31;
