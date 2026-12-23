@@ -18,31 +18,53 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[inline(always)]
 fn min_codes(x: u64, y: u64) -> u64 {
     const LO: u64 = 0x5555_5555_5555_5555;
-    let (x0, x1) = (x & LO, (x >> 1) & LO);
-    let (y0, y1) = (y & LO, (y >> 1) & LO);
-    let hi = x1 & y1;
-    // Equal high bits: the low bits' AND; else the low bit of the one with
-    // high bit 0.
-    let lo = ((!(x1 ^ y1)) & x0 & y0) | (x1 & !y1 & y0) | (!x1 & y1 & x0);
-    (hi << 1) | (lo & LO)
+    // The AND is the minimum of every pair but 1 and 2: both bits differ (as
+    // in 0 and 3), and so do the two bits of x.
+    let differ = x ^ y;
+    let one_and_two = differ & (differ >> 1) & (x ^ (x >> 1)) & LO;
+    (x & y) | one_and_two
 }
 
-/// The word `w` (of a row) of the collapse of `rows` (`16 * n` words, n
-/// rows of the larger table).
+/// The words of a row.
+type Row = [u64; WORDS_PER_ROW];
+
+/// The row `row`. (By a plain read, which the compiler can vectorize.)
+///
+/// # Safety
+/// Nothing writes to the row during the call.
 #[inline(always)]
-fn collapsed_word(rows: &[AtomicU64], w: usize) -> u64 {
-    let mut out = u64::MAX;
-    let mut min = 15;
-    for r in rows.as_chunks::<WORDS_PER_ROW>().0 {
-        let x = r[w].load(Relaxed);
-        out = min_codes(out, x);
-        min = min.min(x & 15);
+unsafe fn read_row(row: &[AtomicU64; WORDS_PER_ROW]) -> Row {
+    // SAFETY: the caller's contract; `AtomicU64` has the layout of `u64`.
+    unsafe { row.as_ptr().cast::<Row>().read() }
+}
+
+/// The collapse of `rows` (`16 * n` words, n rows of the larger table) to
+/// one row.
+///
+/// # Safety
+/// Nothing writes to `rows` during the call.
+#[inline(always)]
+unsafe fn collapsed_row(rows: &[AtomicU64]) -> Row {
+    let mut codes = [u64::MAX; WORDS_PER_ROW];
+    let mut minima = [15; WORDS_PER_ROW];
+    for row in rows.as_chunks::<WORDS_PER_ROW>().0 {
+        // SAFETY: the caller's contract.
+        let row = unsafe { read_row(row) };
+        for ((codes, min), x) in codes.iter_mut().zip(&mut minima).zip(row) {
+            *codes = min_codes(*codes, x);
+            *min = (*min).min(x & 15);
+        }
     }
-    if w.is_multiple_of(2) {
-        (out & !15) | min
-    } else {
-        out
+    // (Every second word starts with a group minimum.)
+    for (codes, minima) in codes
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(minima.as_chunks::<2>().0)
+    {
+        codes[0] = (codes[0] & !15) | minima[0];
     }
+    codes
 }
 
 /// The rows of hk and the number of rows of h`larger_k` (`k <= larger_k`)
@@ -82,8 +104,10 @@ pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, Tab
     let words = unsafe { memory.words()? };
     par_rows(rows, threads, |row| {
         let covered = &source_words[row * factor * 16..(row + 1) * factor * 16];
-        for w in 0..16 {
-            words[row * 16 + w].store(collapsed_word(covered, w), Relaxed);
+        // SAFETY: a table's words do not change.
+        let collapsed = unsafe { collapsed_row(covered) };
+        for (word, x) in words[row * 16..(row + 1) * 16].iter().zip(collapsed) {
+            word.store(x, Relaxed);
         }
     })?;
     Ok(H48Table {
@@ -109,6 +133,10 @@ pub struct Diff {
     /// Group minima above the base that differ (harmless).
     pub unread_group_minima: u64,
 }
+
+/// Real entries of a row: 512 slots without 8 group minima of 2 slots each
+/// and the last slot.
+const ENTRIES_PER_ROW: u64 = 495;
 
 /// Compare `table` with the collapse of `larger` to `table`'s k (the same
 /// table if the ks are equal).
@@ -137,17 +165,22 @@ pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Di
         return Err(TableError::TooLarge(table.meta.k));
     }
     let total = [(); 4].map(|()| AtomicU64::new(0));
+    let table_rows = words.as_chunks::<WORDS_PER_ROW>().0;
     par_rows_chunked(rows, threads, |first, end| {
         let mut counts = [0u64; 4];
-        for row in first..end {
-            let collapsed = &larger_words[row * factor * 16..(row + 1) * factor * 16];
-            for w in 0..16 {
-                let x = words[row * 16 + w].load(Relaxed);
-                let y = if factor == 1 {
-                    collapsed[w].load(Relaxed)
-                } else {
-                    collapsed_word(collapsed, w)
-                };
+        for (row, table_row) in (first..end).zip(&table_rows[first..end]) {
+            // SAFETY: a table's words do not change.
+            let (xs, ys) = unsafe {
+                (
+                    read_row(table_row),
+                    collapsed_row(&larger_words[row * factor * 16..(row + 1) * factor * 16]),
+                )
+            };
+            if xs == ys {
+                counts[0] += ENTRIES_PER_ROW;
+                continue;
+            }
+            for (w, (x, y)) in xs.into_iter().zip(ys).enumerate() {
                 let mask = entry_low_bits(w as u64);
                 counts[0] += u64::from(mask.count_ones());
                 let differ = (x ^ y) | ((x ^ y) >> 1);
