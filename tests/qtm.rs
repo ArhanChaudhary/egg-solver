@@ -379,6 +379,7 @@ fn dfs_qtm_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
         prefix_depth,
         verbose: false,
         metric: Metric::Qtm,
+        ceiling: false,
     };
     let generator = egg_solver::gen::dfs::Generator::new(corners(), settings).unwrap();
     let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
@@ -397,6 +398,7 @@ fn dfs_qtm_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
             k,
             base,
             metric: Metric::Qtm,
+            ceiling: false,
         },
     )
     .unwrap()

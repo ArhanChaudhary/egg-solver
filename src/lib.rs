@@ -98,17 +98,13 @@ pub unsafe fn generate(
 }
 
 /// Generate a table of `metric` by BFS on h0 or h11, plus derived tables
-/// (each `(k, base, file)`, of the same metric). Returns the main table and
-/// the derived tables (each with its own memory); tables with a file are
-/// written to it.
+/// (each `(k, base, file)`, of the same metric): `generate_with` without
+/// ceiling groups.
 ///
 /// # Errors
-/// If `k` is not 0 or 11, a derived `k` is above `k`, memory cannot be
-/// allocated, or a table file cannot be created or written.
+/// As `generate_with`.
 /// # Safety
-/// Output files must not be accessed through other handles or mappings during
-/// generation, or changed or truncated while any returned table uses them.
-/// Calls with no output files use private anonymous memory and are unrestricted.
+/// As `generate_with`.
 pub unsafe fn generate_metric(
     corners: &Cocsep,
     k: u32,
@@ -118,12 +114,44 @@ pub unsafe fn generate_metric(
     derived: &[(u32, u8, Option<String>)],
     threads: usize,
 ) -> Result<(H48Table, Vec<H48Table>), TableError> {
+    // SAFETY: the caller's contract.
+    unsafe { generate_with(corners, k, base, metric, false, out, derived, threads) }
+}
+
+/// Generate a table of `metric` by BFS on h0 or h11, with ceiling groups if
+/// `ceiling` (see `H48Table`), plus derived tables (each `(k, base, file)`,
+/// of the same metric, without ceiling groups). Returns the main table and
+/// the derived tables (each with its own memory); tables with a file are
+/// written to it.
+///
+/// # Errors
+/// If `k` is not 0 or 11, a derived `k` is above `k`, the base is too large
+/// for ceiling groups, memory cannot be allocated, or a table file cannot be
+/// created or written.
+/// # Safety
+/// Output files must not be accessed through other handles or mappings during
+/// generation, or changed or truncated while any returned table uses them.
+/// Calls with no output files use private anonymous memory and are unrestricted.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn generate_with(
+    corners: &Cocsep,
+    k: u32,
+    base: u8,
+    metric: Metric,
+    ceiling: bool,
+    out: Option<&str>,
+    derived: &[(u32, u8, Option<String>)],
+    threads: usize,
+) -> Result<(H48Table, Vec<H48Table>), TableError> {
     if k != 0 && k != 11 {
         return Err(TableError::Generate(format!(
             "BFS only on true coordinates (h0, h11), not h{k}"
         )));
     }
-    if base > 12 || derived.iter().any(|(dk, db, _)| *dk > k || *db > 12) {
+    if base > 12
+        || derived.iter().any(|(dk, db, _)| *dk > k || *db > 12)
+        || (ceiling && base > tables::CEILING_MAX_BASE)
+    {
         return Err(TableError::Generate("invalid generation metadata".into()));
     }
     let allocate = |k: u32, path: Option<&str>| -> Result<Memory, TableError> {
@@ -166,18 +194,25 @@ pub unsafe fn generate_metric(
                         k: *dk,
                         base: *dbase,
                         metric,
+                        ceiling: false,
                     },
                     words,
                 )
             })
             .collect(),
         metric,
+        ceiling,
     };
     // SAFETY: fresh writable memory, not exposed to readers before this ends.
     let _counts = unsafe { generator.run(&memory)? };
     let table = H48Table {
         memory,
-        meta: H48Meta { k, base, metric },
+        meta: H48Meta {
+            k,
+            base,
+            metric,
+            ceiling,
+        },
     };
     if let Some(path) = out {
         // SAFETY: output storage is exclusively owned; no trailer view is live.
@@ -193,6 +228,7 @@ pub unsafe fn generate_metric(
                     k: *dk,
                     base: *dbase,
                     metric,
+                    ceiling: false,
                 },
             };
             if let Some(path) = path {
@@ -220,12 +256,11 @@ pub fn generate_table(
     generate_table_metric(corners, k, base, Metric::Htm, threads, verbose)
 }
 
-/// Generate hk of any k (0..=11) of `metric` in anonymous memory: by BFS
-/// for the true coordinates h0 and h11, else by `gen::dfs`.
+/// Generate hk of any k (0..=11) of `metric` in anonymous memory:
+/// `generate_table_with` without ceiling groups.
 ///
 /// # Errors
-/// If `k` is above 11 or `base` above 12, memory cannot be allocated, or a
-/// thread panicked.
+/// As `generate_table_with`.
 pub fn generate_table_metric(
     corners: &Cocsep,
     k: u32,
@@ -234,9 +269,30 @@ pub fn generate_table_metric(
     threads: usize,
     verbose: bool,
 ) -> Result<H48Table, TableError> {
+    generate_table_with(corners, k, base, metric, false, threads, verbose)
+}
+
+/// Generate hk of any k (0..=11) of `metric`, with ceiling groups if
+/// `ceiling` (see `H48Table`), in anonymous memory: by BFS for the true
+/// coordinates h0 and h11, else by `gen::dfs`.
+///
+/// # Errors
+/// If `k` is above 11 or `base` above 12 (above `CEILING_MAX_BASE` with
+/// ceiling groups), memory cannot be allocated, or a thread panicked.
+pub fn generate_table_with(
+    corners: &Cocsep,
+    k: u32,
+    base: u8,
+    metric: Metric,
+    ceiling: bool,
+    threads: usize,
+    verbose: bool,
+) -> Result<H48Table, TableError> {
     if k == 0 || k == 11 {
         // SAFETY: no output files; all memory is privately owned.
-        return Ok(unsafe { generate_metric(corners, k, base, metric, None, &[], threads) }?.0);
+        let (table, _) =
+            unsafe { generate_with(corners, k, base, metric, ceiling, None, &[], threads) }?;
+        return Ok(table);
     }
     let settings = gen::dfs::Settings {
         k,
@@ -245,6 +301,7 @@ pub fn generate_table_metric(
         prefix_depth: gen::dfs::Settings::default_prefix_depth(metric, base),
         verbose,
         metric,
+        ceiling,
     };
     let generator = gen::dfs::Generator::new(corners, settings)?;
     let len = usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))?;
@@ -259,7 +316,12 @@ pub fn generate_table_metric(
     generator.generate(&rows, &part)?;
     Ok(H48Table {
         memory,
-        meta: H48Meta { k, base, metric },
+        meta: H48Meta {
+            k,
+            base,
+            metric,
+            ceiling,
+        },
     })
 }
 
@@ -321,16 +383,25 @@ mod safe_api_tests {
                 k: 12,
                 base: 2,
                 metric: Metric::Htm,
+                ceiling: false,
             },
             H48Meta {
                 k: 0,
                 base: 13,
                 metric: Metric::Htm,
+                ceiling: false,
+            },
+            H48Meta {
+                k: 0,
+                base: 11,
+                metric: Metric::Htm,
+                ceiling: true,
             },
             H48Meta {
                 k: 0,
                 base: 2,
                 metric: Metric::Htm,
+                ceiling: false,
             },
         ] {
             assert!(H48Table::from_memory(Memory::anonymous(4096).unwrap(), meta).is_err());
@@ -343,6 +414,7 @@ mod safe_api_tests {
                 k: 0,
                 base: 2,
                 metric: Metric::Htm,
+                ceiling: false,
             },
         };
         assert_eq!(table.get(0), Some((0, 0)));

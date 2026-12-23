@@ -10,8 +10,11 @@
 //!     k:base:path), other k by depth-first passes (`gen::dfs`; --dfs uses
 //!     them for h0 too, a check of one generator against the other).
 //!     `--metric qtm` makes a quarter-turn-metric table (for `solve
-//!     --metric qtm`; its trailer's layout is `h48-qtm`). (`gen generate
-//!     ...` is the same.)
+//!     --metric qtm`; its trailer's layout is `h48-qtm`). `--ceiling` gives
+//!     the table ceiling groups (bases up to 10; layouts `h48-ceiling` and
+//!     `h48-qtm-ceiling`): groups without an entry of depth <= base tell
+//!     base + 3 from deeper entries (`H48Table`). (`gen generate ...` is the
+//!     same.)
 //! gen stamp <path> <k> <base> [--metric qtm]
 //!     Add a trailer to a table file made before trailers (in place: the
 //!     trailer goes after the data, which is never written).
@@ -156,6 +159,13 @@ struct GenerateArgs {
     /// of one generator against the other.
     #[arg(long)]
     dfs: bool,
+    /// Give the table ceiling groups (a base of at most 10): in groups
+    /// without an entry of depth <= base, code 0 means base + 4 or more and
+    /// code 3 exactly base + 3. Derived tables do not get them. (Depth-first
+    /// generation takes one more pass, about 13 times the cost of the
+    /// others.)
+    #[arg(long)]
+    ceiling: bool,
     /// Smaller tables to derive in the same run (BFS only: K 0 or 11).
     #[arg(value_name = "K:BASE:PATH", value_parser = parse_derived)]
     derived: Vec<(u32, u8, String)>,
@@ -336,7 +346,14 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         Base::Fixed(base) => base,
     };
     let (out, threads, parts) = (&args.out, args.threads, args.parts);
-    let force_dfs = args.dfs;
+    let (force_dfs, ceiling) = (args.dfs, args.ceiling);
+    if ceiling && base > egg_solver::tables::CEILING_MAX_BASE {
+        return Err(BadInput(format!(
+            "--ceiling needs a base of at most {}",
+            egg_solver::tables::CEILING_MAX_BASE
+        ))
+        .into());
+    }
     if force_dfs && k != 0 {
         return Err(BadInput(
             "--dfs is for h0 (h1..h10 are always made by depth-first passes)".to_string(),
@@ -368,8 +385,9 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         progress::install(Box::new(BarReporter(bar.clone())));
     }
     let qtm = qtm_label(metric);
+    let ceiling_label = if ceiling { " ceiling" } else { "" };
     progress::line(format_args!(
-        "[gen] h{k} base {base}{qtm}: {:.2} GiB, {threads} threads{}",
+        "[gen] h{k} base {base}{qtm}{ceiling_label}: {:.2} GiB, {threads} threads{}",
         gib(h48_bytes(k)),
         if parts > 1 {
             format!(", {parts} parts")
@@ -392,11 +410,12 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         );
         // SAFETY: Output files are exclusively owned during generation and retained unchanged while mapped.
         let (table, ds) = unsafe {
-            egg_solver::generate_metric(
+            egg_solver::generate_with(
                 &corners,
                 k,
                 base,
                 metric,
+                ceiling,
                 in_place.then_some(out.as_str()),
                 &derived,
                 threads,
@@ -419,7 +438,16 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         }
     } else {
         log::info!("depth-first passes, {parts} parts");
-        generate_dfs(&corners, k, base, metric, threads, parts, out)?
+        let settings = dfs::Settings {
+            k,
+            base,
+            threads,
+            prefix_depth: dfs::Settings::default_prefix_depth(metric, base),
+            verbose: true,
+            metric,
+            ceiling,
+        };
+        generate_dfs(&corners, settings, parts, out)?
     };
     if let Some(bar) = bar {
         bar.finish_and_clear();
@@ -430,7 +458,7 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         peak_rss_gib()
     );
     eprintln!(
-        "h{k} base {base}{qtm} distribution {:?}",
+        "h{k} base {base}{qtm}{ceiling_label} distribution {:?}",
         trailer.distribution.unwrap_or_default()
     );
     Ok(ExitCode::SUCCESS)
@@ -445,25 +473,22 @@ fn qtm_label(metric: Metric) -> &'static str {
     }
 }
 
-/// `gen::dfs` in `parts` row ranges, each in anonymous memory, written into
-/// `out` when done; then the trailer.
+/// `gen::dfs` with `settings` in `parts` row ranges, each in anonymous
+/// memory, written into `out` when done; then the trailer.
 fn generate_dfs(
     corners: &Cocsep,
-    k: u32,
-    base: u8,
-    metric: Metric,
-    threads: usize,
+    settings: dfs::Settings,
     parts: u64,
     out: &str,
 ) -> anyhow::Result<Trailer> {
-    let settings = dfs::Settings {
+    let dfs::Settings {
         k,
         base,
         threads,
-        prefix_depth: dfs::Settings::default_prefix_depth(metric, base),
-        verbose: true,
         metric,
-    };
+        ceiling,
+        ..
+    } = settings;
     let generator = dfs::Generator::new(corners, settings)?;
     let rows = h48_rows(k);
     let data_bytes = h48_bytes(k);
@@ -509,6 +534,7 @@ fn generate_dfs(
         distribution: Some(dist),
         checksum: Some(file::combine_hashes(data_bytes, &hashes)),
         metric,
+        ceiling,
     };
     // SAFETY: output storage is exclusively owned; no trailer view is live.
     unsafe { file::write_trailer(out, &trailer) }?;
@@ -655,7 +681,13 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let data = unsafe { Memory::map_read_only(path, usize::try_from(data_bytes)?, true) }
         .with_context(|| format!("cannot map {path}"))?;
-    let table = H48Table::from_memory(data, H48Meta { k, base, metric })?;
+    let meta = H48Meta {
+        k,
+        base,
+        metric,
+        ceiling: false,
+    };
+    let table = H48Table::from_memory(data, meta)?;
     let trailer = table.trailer(egg_solver::thread_count())?;
     drop(table);
     // SAFETY: output storage is exclusively owned; no trailer view is live.
@@ -675,6 +707,8 @@ struct CheckReport<'a> {
     k: u32,
     base: u8,
     metric: Metric,
+    /// Whether the table has ceiling groups.
+    ceiling: bool,
     /// Entries per code (0..3) in the data.
     distribution: [u64; 4],
     /// The data's checksum (16 hex digits).
@@ -709,6 +743,7 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
             k: got.k,
             base: got.base,
             metric: got.metric,
+            ceiling: got.ceiling,
             distribution,
             checksum: got.checksum.map(hex).unwrap_or_default(),
             trailer_distribution: want.distribution,
@@ -717,10 +752,11 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
         })?;
     } else {
         println!(
-            "{path}: h{} base {}{}",
+            "{path}: h{} base {}{}{}",
             got.k,
             got.base,
-            qtm_label(got.metric)
+            qtm_label(got.metric),
+            if got.ceiling { " ceiling" } else { "" }
         );
         println!("distribution {distribution:?}");
         if !distribution_ok {
@@ -837,16 +873,20 @@ fn compare(a: &str, b: &str) -> anyhow::Result<ExitCode> {
     if ta.meta().base != tb.meta().base
         || ta.meta().k > tb.meta().k
         || ta.meta().metric != tb.meta().metric
+        || ta.meta().ceiling != tb.meta().ceiling
     {
+        let ceiling = |t: &H48Table| if t.meta().ceiling { " ceiling" } else { "" };
         return Err(BadInput(format!(
-            "{a} is h{} base {} {}, {b} h{} base {} {}: compare needs the same base and \
-             metric, {b}'s k at least {a}'s",
+            "{a} is h{} base {} {}{}, {b} h{} base {} {}{}: compare needs the same base, \
+             metric and ceiling groups, {b}'s k at least {a}'s",
             ta.meta().k,
             ta.meta().base,
             ta.meta().metric,
+            ceiling(&ta),
             tb.meta().k,
             tb.meta().base,
-            tb.meta().metric
+            tb.meta().metric,
+            ceiling(&tb)
         ))
         .into());
     }

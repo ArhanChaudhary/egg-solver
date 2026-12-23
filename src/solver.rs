@@ -94,9 +94,10 @@ pub struct Solver<'a> {
     eo_mask: u32,
     /// The table's base: codes 1..=3 mean `base + code`.
     pub(crate) base: u8,
-    /// The largest bound a lookup can give: `base + 3`, in QTM also the
-    /// largest corner depth (10 with QTM depths, above `base + 3` for bases
-    /// below 7). With more moves left no lookup can prune.
+    /// The most moves left at which children are looked up: `base + 3`, in
+    /// QTM also the largest corner depth (10 with QTM depths, above `base +
+    /// 3` for bases below 7). With more moves left no lookup can prune (the
+    /// largest table value is `base + 3`, `base + 4` with ceiling groups).
     pub(crate) max_value: u8,
     /// The metric of the search.
     metric: Metric,
@@ -439,7 +440,8 @@ impl<'a> Solver<'a> {
     }
 
     /// The lower bound of table entry `index`: `base + code`, or for code 0
-    /// (at most `base`) the larger of the group minimum and the corner bound.
+    /// (at most `base`; in a ceiling group at least `base + 4`, its minimum
+    /// field) the larger of the group minimum and the corner bound.
     #[inline(always)]
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
     pub(crate) fn value(&self, index: u64, corner_bound: u8) -> u8 {
@@ -1280,6 +1282,7 @@ mod tests {
                     k,
                     base: 10,
                     metric: Metric::Htm,
+                    ceiling: false,
                 },
             };
             let solver = Solver::new(&corners, &table);

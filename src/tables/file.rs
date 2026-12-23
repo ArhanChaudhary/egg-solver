@@ -11,6 +11,9 @@
 //! read as an h48 one. `h48-qtm` is the same layout with quarter-turn-metric
 //! distances (`metric`): a distinct layout, so that readers without QTM
 //! refuse those tables (their values are not lower bounds on HTM distances).
+//! `h48-ceiling` and `h48-qtm-ceiling` are those layouts with ceiling groups
+//! (`H48Table`): distinct, so that readers without them refuse those tables
+//! (whose group minimum fields they would collapse into wrong tables).
 //! Files on hugetlbfs are whole 1 GiB pages; their trailer sits in the
 //! slack after the data, so tables made before trailers existed can be
 //! stamped in place (`gen stamp`). Tables without a trailer are described by
@@ -34,6 +37,10 @@ const LEGACY_MAGIC: &str = "cubeopt h48 table v1\n";
 pub const LAYOUT: &str = "h48";
 /// `LAYOUT` with QTM distances (see the module docs).
 pub const LAYOUT_QTM: &str = "h48-qtm";
+/// `LAYOUT` with ceiling groups (see the module docs).
+pub const LAYOUT_CEILING: &str = "h48-ceiling";
+/// `LAYOUT_QTM` with ceiling groups.
+pub const LAYOUT_QTM_CEILING: &str = "h48-qtm-ceiling";
 
 /// Page size of hugetlbfs mounts used for tables (files there are whole pages).
 pub const HUGE_PAGE: u64 = 1 << 30;
@@ -207,6 +214,8 @@ pub struct Trailer {
     pub checksum: Option<u64>,
     /// The metric of the distances (`layout`).
     pub metric: Metric,
+    /// Whether the table has ceiling groups (`layout`).
+    pub ceiling: bool,
 }
 
 impl Trailer {
@@ -217,10 +226,11 @@ impl Trailer {
         use std::fmt::Write as _;
         let mut text = String::with_capacity(TRAILER_LEN);
         text.push_str(MAGIC);
-        let layout = if self.metric.is_qtm() {
-            LAYOUT_QTM
-        } else {
-            LAYOUT
+        let layout = match (self.metric.is_qtm(), self.ceiling) {
+            (false, false) => LAYOUT,
+            (true, false) => LAYOUT_QTM,
+            (false, true) => LAYOUT_CEILING,
+            (true, true) => LAYOUT_QTM_CEILING,
         };
         let _ = writeln!(text, "layout {layout}");
         let _ = writeln!(text, "k {}", self.k);
@@ -255,7 +265,7 @@ impl Trailer {
         let text = std::str::from_utf8(&rest[..end]).map_err(|_| invalid("not text"))?;
         let (mut k, mut base, mut data_bytes) = (None, None, None);
         let (mut distribution, mut checksum) = (None, None);
-        let mut metric = Metric::Htm;
+        let (mut metric, mut ceiling) = (Metric::Htm, false);
         for line in text.lines() {
             let mut words = line.split_whitespace();
             let key = words.next().unwrap_or("");
@@ -267,8 +277,12 @@ impl Trailer {
                     .ok_or_else(|| invalid(line))
             };
             match key {
-                "layout" if values == [LAYOUT] => metric = Metric::Htm,
-                "layout" if values == [LAYOUT_QTM] => metric = Metric::Qtm,
+                "layout" if values == [LAYOUT] => (metric, ceiling) = (Metric::Htm, false),
+                "layout" if values == [LAYOUT_QTM] => (metric, ceiling) = (Metric::Qtm, false),
+                "layout" if values == [LAYOUT_CEILING] => (metric, ceiling) = (Metric::Htm, true),
+                "layout" if values == [LAYOUT_QTM_CEILING] => {
+                    (metric, ceiling) = (Metric::Qtm, true);
+                }
                 "layout" => {
                     return Err(invalid(&format!("unsupported layout {values:?}")));
                 }
@@ -298,6 +312,7 @@ impl Trailer {
             distribution,
             checksum,
             metric,
+            ceiling,
         }))
     }
 }
@@ -886,6 +901,7 @@ mod tests {
             distribution: None,
             checksum: Some(123),
             metric: Metric::Htm,
+            ceiling: false,
         };
         let modern = trailer.to_bytes();
         let mut previous = super::LEGACY_MAGIC.as_bytes().to_vec();
@@ -906,6 +922,7 @@ mod tests {
             distribution: Some([88_529_771, 897_323_586, 6_126_261_227, 7_936_519_016]),
             checksum: Some(0x0123_4567_89ab_cdef),
             metric: Metric::Htm,
+            ceiling: false,
         };
         let bytes = t.to_bytes();
         assert_eq!(bytes.len() as u64, TRAILER_BYTES);
@@ -945,6 +962,22 @@ mod tests {
                 .map(|t| t.metric),
             Some(Metric::Qtm)
         );
+        // Ceiling groups: their own layouts, which round-trip.
+        for metric in [Metric::Htm, Metric::Qtm] {
+            let ceiling = Trailer {
+                metric,
+                ceiling: true,
+                ..t
+            };
+            let text = ceiling.to_bytes();
+            let layout = if metric.is_qtm() {
+                "\nlayout h48-qtm-ceiling\n"
+            } else {
+                "\nlayout h48-ceiling\n"
+            };
+            assert!(String::from_utf8_lossy(&text).contains(layout));
+            assert_eq!(Trailer::parse(&text).unwrap(), Some(ceiling));
+        }
     }
 
     #[test]
@@ -961,6 +994,7 @@ mod tests {
             distribution: None,
             checksum: Some(checksum(&data, 3).unwrap()),
             metric: Metric::Htm,
+            ceiling: false,
         };
         // Too small for data plus trailer: refused, file untouched.
         std::fs::write(&path, &data).unwrap();
