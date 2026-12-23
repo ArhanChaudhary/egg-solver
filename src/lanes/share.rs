@@ -1412,6 +1412,8 @@ fn build<const QTM: bool, const ALL: bool>(
     inner.extended = now;
     // (The next target, after the first.)
     inner.target += if first { 0 } else { target_step(QTM) };
+    // (A first pass leaves its jobs as they were made: `first_pass_order`.)
+    let jobs_in_order = !first && inner.phases > 1 && !ctx.sym_filter.is_active();
     if ALL {
         inner.phases = 1;
     } else {
@@ -1479,16 +1481,13 @@ fn build<const QTM: bool, const ALL: bool>(
             // serial `extend_jobs`.
             let bufs = &mut inner.b;
             bufs.extension_moves = moves;
-            bufs.child_offsets.clear();
-            let mut offset = 0u32;
-            let chunk = if moves == 1 { EXT_CHUNK } else { 1 };
-            for parents in inner.jobs.chunks(chunk) {
-                bufs.child_offsets.push(offset);
-                for parent in parents {
-                    offset += kept_children(parent, moves, &ctx.sym_filter);
-                }
+            if jobs_in_order && moves == 1 && inner.jobs.len() == JOBS_OF_3 {
+                bufs.child_offsets.clear();
+                bufs.child_offsets.extend_from_slice(&OFFSETS_OF_3);
+            } else {
+                count_children(&mut bufs.child_offsets, &inner.jobs, moves, &ctx.sym_filter);
             }
-            bufs.child_offsets.push(offset);
+            let offset = bufs.child_offsets.last().copied().unwrap_or(0);
             bufs.out.clear();
             bufs.out.reserve(offset as usize); // (the tasks write via `out_ptr`)
             bufs.out_ptr = TaskPtr(bufs.out.as_mut_ptr());
@@ -1524,6 +1523,54 @@ fn build<const QTM: bool, const ALL: bool>(
     finish_build(pool, ctx);
     false
 }
+
+/// `Bufs::child_offsets` of a parallel extension of `jobs` by `moves` moves:
+/// where the children of each task's parents start, and their number.
+fn count_children(offsets: &mut Vec<u32>, jobs: &[Job], moves: usize, filter: &SymFilter) {
+    offsets.clear();
+    let mut offset = 0u32;
+    let chunk = if moves == 1 { EXT_CHUNK } else { 1 };
+    for parents in jobs.chunks(chunk) {
+        offsets.push(offset);
+        for parent in parents {
+            offset += kept_children(parent, moves, filter);
+        }
+    }
+    offsets.push(offset);
+}
+
+/// All jobs of 3 moves (without a symmetric-start filter).
+const JOBS_OF_3: usize = 3240;
+
+/// `count_children` of all jobs of 3 moves, in the order in which
+/// `extend_jobs` makes them, by one move: known without a look at the jobs,
+/// which other threads have written.
+static OFFSETS_OF_3: [u32; JOBS_OF_3.div_ceil(EXT_CHUNK) + 1] = {
+    let mut offsets = [0; JOBS_OF_3.div_ceil(EXT_CHUNK) + 1];
+    let (mut jobs, mut children) = (0, 0);
+    let mut first = 0;
+    while first < 18 {
+        let mut second = 0;
+        while second < 18 {
+            let mut third = 0;
+            while third < 18 && ALLOWED_AFTER[first / 3] & (1 << second) != 0 {
+                if ALLOWED_AFTER[second / 3] & (1 << third) != 0 {
+                    if jobs % EXT_CHUNK == 0 {
+                        offsets[jobs / EXT_CHUNK] = children;
+                    }
+                    jobs += 1;
+                    children += ALLOWED_AFTER[third / 3].count_ones();
+                }
+                third += 1;
+            }
+            second += 1;
+        }
+        first += 1;
+    }
+    assert!(jobs == JOBS_OF_3);
+    offsets[JOBS_OF_3.div_ceil(EXT_CHUNK)] = children;
+    offsets
+};
 
 /// Make the iteration of `inner` (target `inner.target`) a cube's first
 /// pass if it is one (`Inner::phases`, else 1 phase): the iterations up to
@@ -5425,6 +5472,24 @@ mod tests {
         // The lane finds a solution (whatever its moves are here).
         worker.found(0);
         assert!(!ctx.done.load(Relaxed), "a longer solution was reported");
+    }
+
+    /// `OFFSETS_OF_3` is what `count_children` counts on the jobs that
+    /// `extend_jobs` makes.
+    #[test]
+    fn offsets_of_3_match_the_jobs() {
+        let corners = Cocsep::truncated(4);
+        let table = H48Table::zeroed(0, 2);
+        let solver = Solver::new(&corners, &table);
+        let mut lane = Lane::<false>::new();
+        lane.jobs = vec![EMPTY_JOB];
+        for _ in 0..3 {
+            lane.extend_jobs(&solver);
+        }
+        assert_eq!(lane.jobs.len(), JOBS_OF_3);
+        let mut offsets = Vec::new();
+        count_children(&mut offsets, &lane.jobs, 1, &SymFilter::NONE);
+        assert_eq!(offsets, OFFSETS_OF_3);
     }
 
     /// The staged sort (its tasks run in any order within a stage) gives
