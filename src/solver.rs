@@ -28,7 +28,7 @@
 //! and the bounds learned from a child or sibling are lowered by the moves
 //! between them (see `Learned`).
 
-use crate::coord::{cocsep_x3, index_sym};
+use crate::coord::{cocsep_x3, index_sym, IndexShape};
 use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::{move_cost, Metric};
 use crate::simd::Cube;
@@ -88,10 +88,8 @@ pub struct Solver<'a> {
     table_ptr: *const u8,
     /// `corners.packed_ptr()`, cached (saves a dependent load per index).
     packed_ptr: *const u8,
-    /// `coord::index_sym` constants of the table's `k` (with `packed_ptr`,
-    /// part of m6-micro's index patch: +0.7% at 1T, -0.4% at 48T).
-    row_mul: u64,
-    eo_mask: u32,
+    /// `coord::index_sym` constants of the table's `k`.
+    index_shape: IndexShape,
     /// The table's base: codes 1..=3 mean `base + code`.
     pub(crate) base: u8,
     /// The largest bound a lookup can give: `base + 3`, in QTM also the
@@ -353,8 +351,7 @@ impl<'a> Solver<'a> {
             table,
             table_ptr: table.ptr(),
             packed_ptr: corners.packed_ptr(),
-            row_mul: 1 << (k + 9),
-            eo_mask: u32::MAX.unbounded_shr(32 - k) << (28 - k),
+            index_shape: IndexShape::new(k),
             base,
             max_value: match metric {
                 Metric::Htm => base + 3,
@@ -432,8 +429,7 @@ impl<'a> Solver<'a> {
             cube,
             packed_sym_to_rep(packed),
             packed_class(packed),
-            self.row_mul,
-            self.eo_mask,
+            self.index_shape,
         );
         (index, packed_depth(packed))
     }
