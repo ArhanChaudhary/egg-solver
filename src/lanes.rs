@@ -39,10 +39,13 @@
 //! The quarter-turn metric is the lanes' `QTM` parameter (`Lane<true>`):
 //! a half turn takes two moves of the target, targets step by 2, and the
 //! sibling pruning and node bounds use the moves between siblings
-//! (`qtm_siblings`), as in `solver`. QTM runs whole jobs in every iteration
-//! (no split iterations: their roots may be pruned or masked in QTM, which
-//! those runs do not allow for). The HTM code is the same as without the
-//! parameter (`QTM` is a constant: its branches fold away).
+//! (`qtm_siblings`), as in `solver`. Split iterations run in QTM too: a
+//! split run's root takes the tight masks and feasibility test of
+//! `setup_job` (in QTM a job bound can be within one of the remaining
+//! depth, or above it, and a root child can be pruned), and a full-length
+//! root branches on the normal side only where `make_node` would choose it
+//! (`normal_root`). The HTM code is the same as without the parameter
+//! (`QTM` is a constant: its branches fold away).
 
 use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::move_cost;
@@ -261,7 +264,8 @@ fn sort_jobs(jobs: &mut Vec<Job>, out: &mut Vec<Job>) {
 struct ChildOrder {
     /// Quantized statistic (`quantize`) of each root child's subtree in the
     /// job's last run of that child; 0 if unknown. The children are the
-    /// normal-side moves (full-length job roots branch on the normal side).
+    /// normal-side moves (full-length job roots branch on the normal side;
+    /// a QTM root on the inverse side, `normal_root`, gives `UNSEEN_CODE`).
     codes: [u8; 18],
     /// `Node::twin_values` of the root after its last run (0xFF: unknown,
     /// e.g. X was pruned by it). Position-only, so valid in any iteration: a
@@ -859,8 +863,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 extended = true;
             }
             let was_full = self.run_state.full;
-            // (Not in QTM: see the module docs.)
-            self.run_state.full = !QTM && job_len == MAX_JOB_LEN && !self.shared;
+            self.run_state.full = job_len == MAX_JOB_LEN && !self.shared;
             if self.run_state.full && was_full && !extended {
                 self.build_first();
                 self.run_state.part = 1;
@@ -1121,14 +1124,26 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // `build_rest`: -1.0% nodes on 20K random and 33K depth-18
             // cubes, +0.6% at 48T, 1T within noise when added, c8).
             let allowed = unsafe { self.side_moves_unchecked(job) };
-            let codes = quantize18(&self.child_stats, allowed & children);
-            debug_assert!(root.normal);
+            // (A QTM root on the inverse side, `normal_root`: its statistics
+            // and twin values are of inverse-side moves, not recorded.)
+            let inverse_root = QTM && !root.normal;
+            let codes = if inverse_root {
+                quantize18(&[0.0; 18], allowed & children)
+            } else {
+                quantize18(&self.child_stats, allowed & children)
+            };
+            let twin_values = if inverse_root {
+                [0xFF; 6]
+            } else {
+                root.twin_values
+            };
+            debug_assert!(QTM || root.normal);
             let order = if self.run_state.part == 0 {
                 // A whole run: the entry is all new (not read: it is not
                 // in the cache; reading it took 2-3% of the samples, c7).
                 ChildOrder {
                     codes,
-                    twin_values: root.twin_values,
+                    twin_values,
                     done: tag | ALL_MOVES,
                     _pad: 0,
                 }
@@ -1142,7 +1157,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
                 ChildOrder {
                     codes: merged,
-                    twin_values: root.twin_values,
+                    twin_values,
                     done: tag | done_now(order, tag) | children,
                     _pad: 0,
                 }
@@ -1228,35 +1243,65 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     .max(self.run_state.theta);
                 children = (codes_above(&order.codes, threshold) & !done) | 1 << mv;
             }
+            let job = *unsafe { self.jobs.get_unchecked(job_index) };
+            // (In QTM at least 1: `Solver::job_len`.)
+            let remaining_depth = self.target - if QTM { job.cost } else { job.len };
+            // A job infeasible here (only in QTM, where it was infeasible
+            // in the previous iteration too, as in `setup_job`): its
+            // children are counted as run.
+            if job.normal_bound > remaining_depth
+                || job.inverse_bound > remaining_depth
+                || (QTM && usize::from(remaining_depth) >= MAXD)
+            {
+                // SAFETY: as above.
+                unsafe { self.run_state.child_orders.get_unchecked_mut(job_index) }.done =
+                    tag | done | children;
+                continue;
+            }
+            // Tight bounds leave out half turns, as in `setup_job`.
+            let (normal_moves, inverse_moves) = root_moves::<QTM>(&job, allowed, remaining_depth);
+            let (cube, inverse) = self.job_cubes(&job);
+            self.child_stats = [0.0; 18];
+            self.run_state.current_job = job_index;
+            self.depth = 0;
+            if !normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth) {
+                // A QTM root on the inverse side (as in `setup_job`, the same
+                // for all of the job's runs in an iteration): one run of all
+                // its children, at its first entry.
+                debug_assert!(done == 0);
+                self.run_state.current_children = allowed;
+                self.stack[0] = make_node(
+                    cube,
+                    inverse,
+                    job.normal_bound,
+                    job.inverse_bound,
+                    normal_moves,
+                    inverse_moves,
+                    remaining_depth,
+                    0,
+                    true,
+                );
+                return true;
+            }
             // An X' child needs its X sibling's other-side value (its twin
             // value): from this run or recorded by an earlier one (every
             // full-length job ran whole before its first split iteration;
             // the value is not recorded if it pruned X there). Else the X
-            // sibling runs too. (In a split iteration no value prunes a
-            // root child, `remaining_depth - 1` being at least the largest
-            // bound, so an X run earlier in it recorded its value; with
-            // `remaining_depth - 1` above it the root's children are not
-            // looked up and X' needs no value.)
+            // sibling runs too. An X run earlier in this iteration that left
+            // the value unknown was pruned by it (in HTM no value prunes a
+            // root child here, `remaining_depth - 1` being at least the
+            // largest; in QTM one can), and X' with it: counted as run, not
+            // generated.
             let unknown = unknown_twins(&order.twin_values);
             children |= (children & unknown) >> 2 & !done;
-            let job = *unsafe { self.jobs.get_unchecked(job_index) };
-            // (Split runs are HTM only: `start_iteration`.)
-            debug_assert!(!QTM);
-            let remaining_depth = self.target - job.len;
-            debug_assert!(
-                job.normal_bound < remaining_depth && job.inverse_bound < remaining_depth
-            );
-            let (cube, inverse) = self.job_cubes(&job);
-            self.child_stats = [0.0; 18];
-            self.run_state.current_job = job_index;
+            let pruned = children & unknown & done << 2;
             self.run_state.current_children = children;
-            self.depth = 0;
             self.stack[0] = Node {
                 moved: cube,
                 other: inverse,
                 other_side_bound: job.inverse_bound,
-                other_moves: ALL_MOVES,
-                todo: allowed & children,
+                other_moves: inverse_moves,
+                todo: normal_moves & children & !pruned,
                 skip: 0,
                 remaining_depth,
                 normal: true,
@@ -1314,19 +1359,16 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             }
             self.run_state.current_job = self.job_pos;
             self.run_state.current_children = ALL_MOVES;
-            let mut normal_moves = moves_after(&job);
-            let mut inverse_moves = ALL_MOVES;
-            if tight::<QTM>(job.inverse_bound, remaining_depth) {
-                normal_moves &= QUARTER_TURNS;
-            }
-            if tight::<QTM>(job.normal_bound, remaining_depth) {
-                inverse_moves &= QUARTER_TURNS;
-            }
+            let (normal_moves, inverse_moves) =
+                root_moves::<QTM>(&job, moves_after(&job), remaining_depth);
             self.depth = 0;
-            self.stack[0] = if self.run_state.full {
+            self.stack[0] = if self.run_state.full
+                && normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth)
+            {
                 // Full-length jobs branch on the normal side, which their
                 // statistics per child (`ChildOrder::codes`) refer to (part
-                // of c7).
+                // of c7); in QTM only where `make_node` would, as tight
+                // roots are common there (see `normal_root`).
                 Node {
                     moved: cube,
                     other: inverse,
@@ -1743,7 +1785,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let other_bound = self.pending_other_bound;
         // SAFETY: bounds are below 16 (4-bit table entries and corner
         // depths, or base + 3; the twin value is known for every X' move
-        // reached), so the pair index is below 256; moves are below 18.
+        // reached: `setup_run`), so the pair index is below 256; moves are
+        // below 18.
         unsafe {
             let root_child = self.stack[1].mv as usize;
             let pair = (other_bound as usize) << 4 | moved_bound as usize;
@@ -2024,6 +2067,35 @@ fn max_child_bound_cost(lower_bound: u8, value: u8, cost: u8) -> u8 {
         .cast_unsigned()
 }
 
+/// The moves of a job root on the normal side (from `allowed`) and on the
+/// inverse side, less half turns where the other side's bound is tight.
+#[inline(always)]
+fn root_moves<const QTM: bool>(job: &Job, allowed: u32, remaining_depth: u8) -> (u32, u32) {
+    let mut normal_moves = allowed;
+    let mut inverse_moves = ALL_MOVES;
+    if tight::<QTM>(job.inverse_bound, remaining_depth) {
+        normal_moves &= QUARTER_TURNS;
+    }
+    if tight::<QTM>(job.normal_bound, remaining_depth) {
+        inverse_moves &= QUARTER_TURNS;
+    }
+    (normal_moves, inverse_moves)
+}
+
+/// Whether a full-length job root branches on the normal side: always in
+/// HTM (c7, where a split iteration's roots are not tight with values up
+/// to base + 3), in QTM where `make_node` would choose it (a tight normal
+/// bound leaves the inverse side 12 moves to the normal side's 15, and
+/// tight roots are common in QTM's last iterations).
+#[inline(always)]
+fn normal_root<const QTM: bool>(
+    normal_moves: u32,
+    inverse_moves: u32,
+    remaining_depth: u8,
+) -> bool {
+    !QTM || remaining_depth == 1 || normal_moves.count_ones() <= inverse_moves.count_ones()
+}
+
 /// A node of the given cubes, bounds and allowed moves on each side,
 /// branching on the side with fewer moves (as `Solver::search`).
 #[allow(clippy::too_many_arguments)]
@@ -2259,15 +2331,27 @@ mod tests {
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
     /// for a whole iteration and then split ones, and check the coverage:
-    /// every child of every job root runs exactly once per iteration, split
-    /// runs branch on the normal side, and an X' child runs with its X
-    /// sibling or with X's other-side value known.
+    /// every child of every feasible job root runs exactly once per
+    /// iteration (or is left out: a half turn by a tight root, an X' child
+    /// with its X sibling's value pruning it), roots branch on the normal
+    /// side (in QTM where `make_node` would; else all of a job's children
+    /// run at once), and an X' child runs with its X sibling or with X's
+    /// other-side value known.
     #[test]
-    #[expect(clippy::cast_possible_truncation, reason = "random numbers")]
     fn split_runs_cover_each_child_once() {
-        let mut rng = crate::cubie::Rng(11);
+        // HTM: bounds and values at most 13 (base 10), targets 17, 18, 19.
+        drive_split_runs::<false>(11, 17, 13);
+        // QTM: bounds and values at most 14 (base 11), targets 19, 21, 23,
+        // jobs of costs 4 to 8: some infeasible or tight, and root children
+        // pruned in the first split iteration.
+        drive_split_runs::<true>(12, 19, 14);
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "random numbers")]
+    fn drive_split_runs<const QTM: bool>(seed: u64, first_target: u8, max_value: u8) {
+        let mut rng = crate::cubie::Rng(seed);
         for trial in 0..40 {
-            let mut lane = Lane::<false>::new();
+            let mut lane = Lane::<QTM>::new();
             let n_jobs = [1usize, 7, 300, 2000][trial % 4];
             lane.jobs = (0..n_jobs)
                 .map(|_| {
@@ -2280,26 +2364,27 @@ mod tests {
                         *mv = m as u8;
                         allowed = ALLOWED_AFTER[(m / 3) as usize];
                     }
-                    // bounds at most the first target's remaining depth (13),
-                    // some tight (half turns masked)
+                    let cost = moves.iter().map(|&m| move_cost(QTM, m)).sum();
+                    // some bounds the largest value (tight or infeasible
+                    // in a first iteration)
                     let bound = |bits: u64| {
                         if bits.is_multiple_of(3) {
-                            13
+                            max_value
                         } else {
-                            (bits % 13) as u8
+                            (bits % u64::from(max_value)) as u8
                         }
                     };
                     Job {
                         moves,
                         len: 4,
-                        cost: 4,
+                        cost,
                         normal_bound: bound(rng.next_u64()),
                         inverse_bound: bound(rng.next_u64()),
                         stat: 0.0,
                     }
                 })
                 .collect();
-            lane.target = 17;
+            lane.target = first_target;
             lane.run_state.full = true;
             for iter in 0..3 {
                 if iter == 0 {
@@ -2311,16 +2396,44 @@ mod tests {
                     lane.build_first();
                     lane.run_state.part = 1;
                 }
-                let remaining_depth = lane.target - 4;
+                let remaining = |job: &Job| lane.target - if QTM { job.cost } else { job.len };
+                let remaining_of: Vec<u8> = lane.jobs.iter().map(remaining).collect();
                 let mut ran = vec![0u32; n_jobs];
+                let mut covered = vec![0u32; n_jobs];
                 let mut runs = vec![0usize; n_jobs];
                 while lane.setup_run() {
                     let job = lane.run_state.current_job;
                     let root = lane.stack[0];
+                    let job_entry = lane.jobs[job];
+                    let remaining_depth = remaining_of[job];
                     assert_eq!(root.remaining_depth, remaining_depth);
+                    let feasible =
+                        job_entry.normal_bound.max(job_entry.inverse_bound) <= remaining_depth;
+                    assert!(feasible, "infeasible job run");
                     assert_eq!(root.todo & ran[job], 0, "child run twice");
-                    if iter > 0 {
-                        assert!(root.normal, "side");
+                    let (normal_moves, inverse_moves) =
+                        root_moves::<QTM>(&job_entry, moves_after(&job_entry), remaining_depth);
+                    let normal = normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth);
+                    assert_eq!(root.normal, normal, "side");
+                    let other_bound = if normal {
+                        job_entry.inverse_bound
+                    } else {
+                        job_entry.normal_bound
+                    };
+                    if tight::<QTM>(other_bound, remaining_depth) {
+                        assert_eq!(root.todo & !QUARTER_TURNS, 0, "half turn of a tight root");
+                    }
+                    if iter > 0 && !normal {
+                        // (QTM, inverse side: all of the job's children at once)
+                        assert!(QTM);
+                        let children = lane.run_state.current_children & lane.side_moves(job);
+                        assert_eq!(children, lane.side_moves(job), "inverse root's children");
+                        assert_eq!(covered[job], 0, "inverse root run twice");
+                        covered[job] = children;
+                    } else if iter > 0 {
+                        let children = lane.run_state.current_children & lane.side_moves(job);
+                        assert_eq!(root.todo & !children, 0, "child not of the run");
+                        assert_eq!(children & covered[job], 0, "child counted twice");
                         for face in 0..6 {
                             let (x, x_prime) = (1 << (3 * face), 4 << (3 * face));
                             if root.todo & x_prime != 0 && root.todo & x == 0 {
@@ -2329,7 +2442,13 @@ mod tests {
                                     "X' without X or its value"
                                 );
                             }
+                            if children & x_prime & !root.todo != 0 {
+                                // (left out: X ran before without a value)
+                                assert_ne!(covered[job] & x, 0, "X' left out");
+                                assert_eq!(root.twin_values[face], 0xFF, "X' left out");
+                            }
                         }
+                        covered[job] |= children;
                     }
                     ran[job] |= root.todo;
                     runs[job] += 1;
@@ -2342,14 +2461,14 @@ mod tests {
                             } else {
                                 STAT_TERMS[(random % 40) as usize] * f32::from((random >> 8) as u8)
                             };
-                            // (An X value is only recorded if X passed: in a
-                            // whole run at remaining depth 13 a value can
-                            // prune X; in a split iteration (remaining depth
-                            // - 1 >= every value) none does.)
-                            if m.is_multiple_of(3)
-                                && (iter > 0 || !(random >> 24).is_multiple_of(4))
-                            {
-                                lane.stack[0].twin_values[m / 3] = (random >> 16) as u8 % 14;
+                            // (An X value is only recorded if X passed: a
+                            // value can prune X with at most `max_value`
+                            // moves left at the root.)
+                            let pruned =
+                                remaining_depth <= max_value && (random >> 24).is_multiple_of(4);
+                            if m.is_multiple_of(3) && !pruned {
+                                lane.stack[0].twin_values[m / 3] =
+                                    (random >> 16) as u8 % remaining_depth;
                             }
                         }
                     }
@@ -2360,13 +2479,17 @@ mod tests {
                 }
                 assert!(lane.iteration_covered());
                 for job in 0..n_jobs {
+                    let feasible = lane.jobs[job].normal_bound <= remaining_of[job]
+                        && lane.jobs[job].inverse_bound <= remaining_of[job];
                     if iter == 0 {
-                        assert_eq!(runs[job], 1);
+                        assert_eq!(runs[job], usize::from(feasible));
+                    } else if feasible {
+                        assert_eq!(covered[job], lane.side_moves(job), "children not run");
                     } else {
-                        assert_eq!(ran[job], lane.side_moves(job), "children not run");
+                        assert_eq!(runs[job], 0, "infeasible job run");
                     }
                 }
-                lane.target += 1;
+                lane.target += target_step(QTM);
             }
         }
     }
