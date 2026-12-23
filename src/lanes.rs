@@ -1901,9 +1901,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 std::hint::select_unpredictable(moved_has_fewer, moved_moves, other_side_moves),
             )
         };
+        // (One mask for both cubes, made in a general register: with AVX-512
+        // it is the blends' mask register.)
+        let side_mask = u32::from(moved_side).wrapping_neg();
         let child = Node {
-            moved: Cube::select(moved_side, moved, other),
-            other: Cube::select(moved_side, other, moved),
+            moved: Cube::select_mask(side_mask, moved, other),
+            other: Cube::select_mask(side_mask, other, moved),
             other_side_bound: std::hint::select_unpredictable(moved_side, other_bound, moved_bound),
             other_moves: std::hint::select_unpredictable(moved_side, other_side_moves, moved_moves),
             todo,
