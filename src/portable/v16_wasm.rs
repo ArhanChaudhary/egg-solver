@@ -103,6 +103,25 @@ impl V16 {
         V16(v128_andnot(self.0, other.0))
     }
 
+    /// The bytes of corners as 5-bit indices: the piece in bits 0..3, the
+    /// twist (bits 5..7) in bits 3..5 (bits 3..5 of `self` are ignored).
+    #[inline(always)]
+    #[must_use]
+    pub fn corner_keys(self) -> V16 {
+        // (Below 8 before the shift: none crosses its byte.)
+        let twists = i16x8_shl(u8x16_shr(self.0, 5), 3);
+        V16(v128_or(v128_and(self.0, u8x16_splat(7)), twists))
+    }
+
+    /// Each byte's entry in the 32 bytes `low`, `high`; 0 for a byte above
+    /// 31.
+    #[inline(always)]
+    #[must_use]
+    pub fn index_into(self, low: V16, high: V16) -> V16 {
+        low.lookup(self)
+            .or(high.lookup(self.wrapping_sub(V16::splat(16))))
+    }
+
     /// Each byte shifted left by one bit: added to itself (x86 has no byte
     /// shift, so `i8x16.shl` costs a shift and a mask there; an add is one
     /// `paddb`).

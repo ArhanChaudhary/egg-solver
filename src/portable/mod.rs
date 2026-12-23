@@ -143,7 +143,7 @@ pub struct HotTables {
     /// Each move's permutation as lookup indices, and its orientation part.
     pub moves: [Halves; 18],
     pub move_orients: [Halves; 18],
-    /// Each move's inverse (the data of `premove_inverse`'s `compose`).
+    /// Each move's inverse (the operand of `child_lookup`'s `compose`).
     pub inverse_moves: [Halves; 18],
     /// Each move as a cube (the operand of `child_lookup`'s `compose`).
     pub move_cubes: [Halves; 18],
@@ -181,6 +181,46 @@ pub struct HotTables {
     pub move_keep: [u32; 18],
     /// `Cube::child_lookup` masks by move: all ones for X moves, else 0.
     pub x_move_mask: [u32; 18],
+    /// `Cube::premove_inverse` by move.
+    pub premoves: [PremoveTable; 18],
+}
+
+/// `premove_inverse` of a move as two lookups of 32 bytes: by the
+/// `corner_keys` of a cube's corners and by its edge bytes, the cube bytes
+/// of the move's inverse with the key's orientation added.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct PremoveTable {
+    pub corners: [Aligned16; 2],
+    pub edges: [Aligned16; 2],
+}
+
+const fn premove_table(inverse_move: &Aligned32) -> PremoveTable {
+    let empty = [Aligned16([0; 16]); 2];
+    let mut table = PremoveTable {
+        corners: empty,
+        edges: empty,
+    };
+    let mut i = 0;
+    while i < 8 {
+        let corner = inverse_move.0[i];
+        let mut twist = 0;
+        while twist < 3 {
+            let sum = ((corner >> 5) + twist) % 3;
+            let key = i + 8 * twist as usize;
+            table.corners[key / 16].0[key % 16] = (corner & 0x1F) | sum << 5;
+            twist += 1;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 12 {
+        let edge = inverse_move.0[16 + i];
+        table.edges[0].0[i] = edge;
+        table.edges[1].0[i] = edge ^ 0x10;
+        i += 1;
+    }
+    table
 }
 
 /// Each of `N` constants as halves (`index`: as lookup indices).
@@ -337,6 +377,15 @@ pub static HOT_TABLES: HotTables = HotTables {
         let mut mv = 0;
         while mv < 18 {
             result[mv] = if mv.is_multiple_of(3) { !0 } else { 0 };
+            mv += 1;
+        }
+        result
+    },
+    premoves: {
+        let mut result = [premove_table(&INVERSE_MOVES[0]); 18];
+        let mut mv = 1;
+        while mv < 18 {
+            result[mv] = premove_table(&INVERSE_MOVES[mv]);
             mv += 1;
         }
         result
@@ -530,7 +579,9 @@ impl Cube {
         unsafe { self.premove_inverse_unchecked(mv.index()) }
     }
 
-    /// `premove_inverse` without the bounds check of the move table.
+    /// `premove_inverse` without the bounds check of the move table: the
+    /// move's inverse then `self`, a `compose` whose left operand is a
+    /// constant, so that its sums of orientations are in a table.
     ///
     /// # Safety
     /// `mv < 18`.
@@ -538,9 +589,18 @@ impl Cube {
     #[must_use]
     pub unsafe fn premove_inverse_unchecked(self, mv: usize) -> Cube {
         // SAFETY: `mv < 18` (the caller's contract).
-        unsafe { HOT_TABLES.inverse_moves.get_unchecked(mv) }
-            .load()
-            .compose(self)
+        let table = unsafe { HOT_TABLES.premoves.get_unchecked(mv) };
+        let [corners_low, corners_high] = &table.corners;
+        let [edges_low, edges_high] = &table.edges;
+        Cube {
+            corners: self
+                .corners
+                .corner_keys()
+                .index_into(V16::load(&corners_low.0), V16::load(&corners_high.0)),
+            edges: self
+                .edges
+                .index_into(V16::load(&edges_low.0), V16::load(&edges_high.0)),
+        }
     }
 
     /// Corner twists negated (mod 3): 1 <-> 2 (mirror symmetries).
@@ -734,6 +794,12 @@ mod tests {
                 (va.or(vb), sa.or(sb)),
                 (va.xor(vb), sa.xor(sb)),
                 (va.and_not(vb), sa.and_not(sb)),
+                (va.corner_keys(), sa.corner_keys()),
+                (vi.index_into(va, vb), si.index_into(sa, sb)),
+                (
+                    vi.and(V16::splat(31)).index_into(va, vb),
+                    si.and(Scalar::splat(31)).index_into(sa, sb),
+                ),
                 (va.shl1(), sa.shl1()),
                 (va.shr1(), sa.shr1()),
                 (

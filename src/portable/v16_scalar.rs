@@ -85,6 +85,23 @@ impl V16 {
         self.map2(other, |a, b| a & !b)
     }
 
+    /// The bytes of corners as 5-bit indices: the piece in bits 0..3, the
+    /// twist (bits 5..7) in bits 3..5 (bits 3..5 of `self` are ignored).
+    #[inline(always)]
+    #[must_use]
+    pub fn corner_keys(self) -> V16 {
+        V16(self.0.map(|x| (x & 7) | x >> 5 << 3))
+    }
+
+    /// Each byte's entry in the 32 bytes `low`, `high`; 0 for a byte above
+    /// 31.
+    #[inline(always)]
+    #[must_use]
+    pub fn index_into(self, low: V16, high: V16) -> V16 {
+        low.lookup(self)
+            .or(high.lookup(self.wrapping_sub(V16::splat(16))))
+    }
+
     /// Each byte shifted left by one bit.
     #[inline(always)]
     #[must_use]
