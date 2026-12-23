@@ -138,11 +138,43 @@ const fn sym_edge_line(sym: &SymEdge) -> SymEdgeLine {
 
 /// The small lookup tables of the move/index hot path in one static (one
 /// base register), as in `simd.rs` (same names, the move tables in halves).
+/// Their order puts each offset within the reach of its load's immediate on
+/// aarch64, so that no offset needs a register, and tables of 64 bytes and
+/// more start on a cache line.
 #[repr(C, align(64))]
 pub struct HotTables {
+    /// `co_low`, `co_high` and `rank8` (of tetrad masks) times 3: the byte
+    /// offset of a packed cocsep entry (`coord::cocsep_x3`). (The high part
+    /// at offset 0: a scaled index from the base register, without an add.)
+    pub co_high_x3: [u32; 64],
     /// Each move's permutation as lookup indices, and its orientation part.
     pub moves: [Halves; 18],
     pub move_orients: [Halves; 18],
+    pub tetrads_x3: [u8; 256],
+    /// `coord::RANK8`.
+    pub rank8: [u8; 256],
+    /// The number of set bits (with `pext6`).
+    pub popcnt6: [u8; 64],
+    pub co_low_x3: [u32; 256],
+    /// Face (`mv / 3`), kind (`mv % 3`) and `face_keep` of the face, by
+    /// move (as in `simd.rs`).
+    pub move_face: [u8; 18],
+    pub move_kind: [u8; 18],
+    /// `solver::ALLOWED_AFTER`.
+    pub allowed_after: [u32; 6],
+    /// `!(7 << (3 * f))`: all moves but those of face `f`.
+    pub face_keep: [u32; 6],
+    pub move_keep: [u32; 18],
+    /// `Cube::child_lookup` masks by move: all ones for X moves, else 0.
+    pub x_move_mask: [u32; 18],
+    pub pad: [u8; 28],
+    /// `pext6[mask][x]`: the bits of `x` at the set bits of `mask`, packed
+    /// (a 6-bit `pext`; two make a 12-bit one).
+    pub pext6: [[u8; 64]; 64],
+    /// `coord::ESLOT` indexed by the complement (in 12 bits) of the mask.
+    pub eslot_complement: [u16; 4096],
+    /// `lanes::STAT_PAIRS`.
+    pub stat_pairs: [f32; 256],
     /// Each move's inverse (the data of `premove_inverse`'s `compose`).
     pub inverse_moves: [Halves; 18],
     /// Each move as a cube (the operand of `child_lookup`'s `compose`).
@@ -155,33 +187,16 @@ pub struct HotTables {
     /// `coord::CO_LOW`, `coord::CO_HIGH`.
     pub co_low: [u32; 256],
     pub co_high: [u32; 64],
-    /// `co_low`, `co_high` and `rank8` (of tetrad masks) times 3: the byte
-    /// offset of a packed cocsep entry (`coord::cocsep_x3`).
-    pub co_low_x3: [u32; 256],
-    pub co_high_x3: [u32; 64],
-    pub tetrads_x3: [u8; 256],
-    /// `coord::ESLOT` indexed by the complement (in 12 bits) of the mask.
-    pub eslot_complement: [u16; 4096],
-    /// `coord::RANK8`.
-    pub rank8: [u8; 256],
-    /// `pext6[mask][x]`: the bits of `x` at the set bits of `mask`, packed
-    /// (a 6-bit `pext`; two make a 12-bit one), and `popcnt6[mask]`.
-    pub pext6: [[u8; 64]; 64],
-    pub popcnt6: [u8; 64],
-    /// `lanes::STAT_PAIRS`.
-    pub stat_pairs: [f32; 256],
-    /// `solver::ALLOWED_AFTER`.
-    pub allowed_after: [u32; 6],
-    /// `!(7 << (3 * f))`: all moves but those of face `f`.
-    pub face_keep: [u32; 6],
-    /// Face (`mv / 3`), kind (`mv % 3`) and `face_keep` of the face, by
-    /// move (as in `simd.rs`).
-    pub move_face: [u8; 18],
-    pub move_kind: [u8; 18],
-    pub move_keep: [u32; 18],
-    /// `Cube::child_lookup` masks by move: all ones for X moves, else 0.
-    pub x_move_mask: [u32; 18],
 }
+
+// The last table of each load width starts within the immediate offset of
+// `ldrb` (4095), `ldrh` (8190) and `ldr` (16380), and rows are whole lines.
+const _: () = assert!(
+    std::mem::offset_of!(HotTables, pext6) <= 4095
+        && std::mem::offset_of!(HotTables, eslot_complement) <= 8190
+        && std::mem::offset_of!(HotTables, stat_pairs) <= 16380
+        && std::mem::offset_of!(HotTables, pext6).is_multiple_of(64)
+);
 
 /// Each of `N` constants as halves (`index`: as lookup indices).
 const fn map_halves<const N: usize>(table: &[Aligned32; N], index: bool) -> [Halves; N] {
@@ -214,30 +229,9 @@ const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
 }
 
 pub static HOT_TABLES: HotTables = HotTables {
+    co_high_x3: times3(crate::coord::CO_HIGH),
     moves: map_halves(&MOVES, true),
     move_orients: map_halves(&MOVE_ORIENTS, false),
-    inverse_moves: map_halves(&INVERSE_MOVES, false),
-    move_cubes: map_halves(&MOVES, false),
-    sym_edges: {
-        let empty = SymEdgeLine {
-            classes: Aligned16([0; 16]),
-            positions: Aligned16([0; 16]),
-            source_flips: Aligned16([0; 16]),
-        };
-        let mut result = [empty; 48];
-        let mut sym = 0;
-        while sym < 48 {
-            result[sym] = sym_edge_line(&SYM_EDGES[sym]);
-            sym += 1;
-        }
-        result
-    },
-    sym_cubes: map_halves(&SYM_CUBES, false),
-    sym_cube_inverses: map_halves(&SYM_CUBE_INVERSES, false),
-    co_low: crate::coord::CO_LOW,
-    co_high: crate::coord::CO_HIGH,
-    co_low_x3: times3(crate::coord::CO_LOW),
-    co_high_x3: times3(crate::coord::CO_HIGH),
     tetrads_x3: {
         // (Only masks of 4 corners occur; the others keep the 0xFF marker.)
         let mut result = [0xFFu8; 256];
@@ -250,16 +244,66 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
-    eslot_complement: {
-        let mut result = [0u16; 4096];
-        let mut mask = 0;
-        while mask < 4096 {
-            result[mask] = crate::coord::ESLOT_CONST[mask ^ 0xFFF];
+    rank8: crate::coord::RANK8_CONST,
+    popcnt6: {
+        let mut result = [0u8; 64];
+        let mut mask = 0u32;
+        while mask < 64 {
+            #[expect(clippy::cast_possible_truncation, reason = "at most 6")]
+            let count = mask.count_ones() as u8;
+            result[mask as usize] = count;
             mask += 1;
         }
         result
     },
-    rank8: crate::coord::RANK8_CONST,
+    co_low_x3: times3(crate::coord::CO_LOW),
+    move_face: {
+        let mut result = [0u8; 18];
+        let mut mv = 0u8;
+        while mv < 18 {
+            result[mv as usize] = mv / 3;
+            mv += 1;
+        }
+        result
+    },
+    move_kind: {
+        let mut result = [0u8; 18];
+        let mut mv = 0u8;
+        while mv < 18 {
+            result[mv as usize] = mv % 3;
+            mv += 1;
+        }
+        result
+    },
+    allowed_after: crate::solver::ALLOWED_AFTER_CONST,
+    face_keep: {
+        let mut result = [0u32; 6];
+        let mut face = 0;
+        while face < 6 {
+            result[face] = !(7 << (3 * face));
+            face += 1;
+        }
+        result
+    },
+    move_keep: {
+        let mut result = [0u32; 18];
+        let mut mv = 0;
+        while mv < 18 {
+            result[mv] = !(7 << (3 * (mv / 3)));
+            mv += 1;
+        }
+        result
+    },
+    x_move_mask: {
+        let mut result = [0u32; 18];
+        let mut mv = 0;
+        while mv < 18 {
+            result[mv] = if mv.is_multiple_of(3) { !0 } else { 0 };
+            mv += 1;
+        }
+        result
+    },
+    pad: [0; 28],
     pext6: {
         let mut result = [[0u8; 64]; 64];
         let mut mask = 0;
@@ -283,64 +327,36 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
-    popcnt6: {
-        let mut result = [0u8; 64];
-        let mut mask = 0u32;
-        while mask < 64 {
-            #[expect(clippy::cast_possible_truncation, reason = "at most 6")]
-            let count = mask.count_ones() as u8;
-            result[mask as usize] = count;
+    eslot_complement: {
+        let mut result = [0u16; 4096];
+        let mut mask = 0;
+        while mask < 4096 {
+            result[mask] = crate::coord::ESLOT_CONST[mask ^ 0xFFF];
             mask += 1;
         }
         result
     },
     stat_pairs: crate::lanes::STAT_PAIRS,
-    allowed_after: crate::solver::ALLOWED_AFTER_CONST,
-    face_keep: {
-        let mut result = [0u32; 6];
-        let mut face = 0;
-        while face < 6 {
-            result[face] = !(7 << (3 * face));
-            face += 1;
+    inverse_moves: map_halves(&INVERSE_MOVES, false),
+    move_cubes: map_halves(&MOVES, false),
+    sym_edges: {
+        let empty = SymEdgeLine {
+            classes: Aligned16([0; 16]),
+            positions: Aligned16([0; 16]),
+            source_flips: Aligned16([0; 16]),
+        };
+        let mut result = [empty; 48];
+        let mut sym = 0;
+        while sym < 48 {
+            result[sym] = sym_edge_line(&SYM_EDGES[sym]);
+            sym += 1;
         }
         result
     },
-    move_face: {
-        let mut result = [0u8; 18];
-        let mut mv = 0u8;
-        while mv < 18 {
-            result[mv as usize] = mv / 3;
-            mv += 1;
-        }
-        result
-    },
-    move_kind: {
-        let mut result = [0u8; 18];
-        let mut mv = 0u8;
-        while mv < 18 {
-            result[mv as usize] = mv % 3;
-            mv += 1;
-        }
-        result
-    },
-    move_keep: {
-        let mut result = [0u32; 18];
-        let mut mv = 0;
-        while mv < 18 {
-            result[mv] = !(7 << (3 * (mv / 3)));
-            mv += 1;
-        }
-        result
-    },
-    x_move_mask: {
-        let mut result = [0u32; 18];
-        let mut mv = 0;
-        while mv < 18 {
-            result[mv] = if mv.is_multiple_of(3) { !0 } else { 0 };
-            mv += 1;
-        }
-        result
-    },
+    sym_cubes: map_halves(&SYM_CUBES, false),
+    sym_cube_inverses: map_halves(&SYM_CUBE_INVERSES, false),
+    co_low: crate::coord::CO_LOW,
+    co_high: crate::coord::CO_HIGH,
 };
 
 /// A cube state: corners in `corners` (bytes 0..8), edges in `edges`
