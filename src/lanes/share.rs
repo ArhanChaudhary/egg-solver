@@ -3529,6 +3529,7 @@ where
         // checks. The claimed jobs are in range anyway.)
         let (first, end) = (jobs.0 as usize, jobs.1 as usize);
         let (job_lines, stat_lines) = (inner.jobs.as_ptr(), inner.stats.as_ptr());
+        let lead_lines = inner.leads.as_ptr();
         if inner.split {
             // (The runs' jobs are scattered.)
             // SAFETY: claimed entries are below the run count (`first..end`
@@ -3538,6 +3539,9 @@ where
                 let job = run_job(run) as usize;
                 crate::prefetch::read(job_lines.wrapping_add(job));
                 crate::prefetch::write(stat_lines.wrapping_add(job));
+                if inner.record_leads {
+                    crate::prefetch::write(lead_lines.wrapping_add(job));
+                }
             }
             return true;
         }
@@ -3550,7 +3554,6 @@ where
         }
         crate::prefetch::write(stat_lines.wrapping_add(end - 1));
         if inner.record_leads {
-            let lead_lines = inner.leads.as_ptr();
             for i in (first..end).step_by(16) {
                 crate::prefetch::write(lead_lines.wrapping_add(i));
             }
