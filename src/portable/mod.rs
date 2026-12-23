@@ -603,10 +603,22 @@ impl Cube {
         corners.or(edges).is_zero()
     }
 
+    /// The corners decide nearly always, in a general register (no vector
+    /// constants, no reduction); the edges only for solved corners.
     #[inline(always)]
     #[must_use]
     pub fn is_solved(self) -> bool {
-        self.equals(Cube::solved())
+        self.corners_u64() == 0x0706_0504_0302_0100 && self.edges_solved()
+    }
+
+    /// Whether the edges are solved. (A call, so that a loop that tests
+    /// cubes keeps no register for these constants.)
+    #[cold]
+    #[inline(never)]
+    fn edges_solved(self) -> bool {
+        let used = V16::load(&USED_BYTES.edges.0);
+        let solved = V16::load(&SOLVED_BYTES.edges.0);
+        self.edges.xor(solved).and(used).is_zero()
     }
 
     /// Conjugate by symmetry `sym`.
