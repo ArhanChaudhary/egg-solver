@@ -325,8 +325,16 @@ fn set_group_min(words: &[AtomicU64], w: usize, depth: u64) {
     }
 }
 
+/// Start the cache miss of word `w` of a mark that will be applied later.
 #[inline(always)]
 fn prefetch_write(words: &[AtomicU64], w: usize) {
+    // wasm has no prefetch; a load whose value is dropped starts the miss
+    // (see `prefetch::read_once`; atomic, as other threads write the words).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(word) = words.get(w) {
+        std::hint::black_box(word.load(Relaxed));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     crate::prefetch::write(words.as_ptr().wrapping_add(w));
 }
 
