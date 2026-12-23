@@ -318,7 +318,7 @@ pub fn edge_key(cube: Cube) -> u64 {
 /// Edge part of the h11 key of `cube` conjugated by symmetry `sym`; equals
 /// `edge_key(cube.transform_edges(sym))`. Only the edge classes and
 /// orientations of the conjugate are built: one shuffle classifies each
-/// piece `p` as `T[p]` (E/S flags, eo of T), xor adds the cube's eo and
+/// piece `p` as `T[p]` (non-E and S flags, eo of T), xor adds the cube's eo and
 /// Tinv's (by source position: one three-way xor), and a second shuffle
 /// applies the position permutation `Tinv`. (Instead of a full
 /// conjugation: +5.5% at 48T when added, edge-conj.)
@@ -365,7 +365,9 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         );
         let conj = _mm256_shuffle_epi8(classes, positions);
         // Masks of edge positions 0..12, in bits 16..28 (all else zero).
-        let e_mask = _mm256_movemask_epi8(conj).cast_unsigned();
+        // The first, of the non-E positions, is the mask of the pext, and
+        // (shifted) the index of the complemented eslot table.
+        let non_e = _mm256_movemask_epi8(conj).cast_unsigned();
         // asm: LLVM would turn movemask(conj + conj) into vptestmb + kmovd,
         // which is ~1.5 cycles longer on Zen 5 (this mask feeds the pext;
         // part of m1-micro's +2.2% at 48T).
@@ -381,10 +383,6 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         std::arch::asm!("vpmovmskb {s:e}, {zz}", s = out(reg) s_mask, zz = in(ymm_reg) doubled,
             options(pure, nomem, nostack, preserves_flags));
         let eo_bits = _mm256_movemask_epi8(_mm256_slli_epi16(conj, 3)).cast_unsigned();
-        // The non-E positions (`e_mask` is within bits 16..28): the mask of
-        // the pext, and (shifted) the index of the complemented eslot
-        // table, which saves a copy of `e_mask`.
-        let non_e = e_mask ^ 0x0FFF_0000;
         // (64-bit pext: no zero extension of the index.)
         let msplit = u64::from(
             *tabs

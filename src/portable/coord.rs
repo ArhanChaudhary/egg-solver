@@ -93,7 +93,7 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
 
 /// x86 `coord::edge_parts_sym_raw`: (msplit, eo of edges 0..12 in bits
 /// 16..28, eslot) of `cube` conjugated by symmetry `sym`. One lookup
-/// classifies each piece (E/S flags, eo of T), xor adds the cube's eo and
+/// classifies each piece (non-E and S flags, eo of T), xor adds the cube's eo and
 /// Tinv's (by source position), a second lookup applies the position
 /// permutation Tinv.
 #[inline(always)]
@@ -107,10 +107,9 @@ pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         .xor(cube.edges.xor(V16::load(&line.source_flips.0)));
     let conj = classes.lookup(V16::load(&line.positions.0));
     // (Bytes 12..16 of `conj` are 0: their position index is out of range.)
-    let (e_slice, s_slice, flipped) = conj.bit_masks_764(conj);
-    let non_e = !e_slice & 0xFFF;
+    let (non_e, s_slice, flipped) = conj.bit_masks_764(conj);
     // SAFETY: a 12-bit pext with 8 mask bits is below 256, and `non_e` is
-    // below 4096.
+    // below 4096 (bytes 12..16 of `conj` are 0).
     let (msplit, eslot) = unsafe {
         (
             u64::from(*tabs.rank8.get_unchecked(pext12(s_slice, non_e) as usize)),
