@@ -1504,33 +1504,10 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // differently. The one test: +1.1% when added, part of
             // m4-micro's +7.7% at 48T.)
             if child_remaining.wrapping_sub(1) >= max_value {
-                let (moved, other) = (node.moved, node.other);
-                if child_remaining == 0 {
-                    // (Nodes with one move left always move the normal cube.
-                    // In QTM a half turn can also end a node with two left,
-                    // on either side: a half turn is its own inverse, so
-                    // `reconstruct` puts it where the two sides meet.)
-                    // SAFETY: `mv < 18` (and in the two calls below).
-                    if unsafe { moved.apply_move_unchecked(mv) }.is_solved() {
-                        self.pending_move = mv as u8;
-                        self.stats.nodes += nodes;
-                        return Step::Found;
-                    }
-                    continue;
+                if self.rare_child(mv, child_remaining) {
+                    self.stats.nodes += nodes;
+                    return Step::Found;
                 }
-                let (moved_child, other_child) = unsafe {
-                    (
-                        moved.apply_move_unchecked(mv),
-                        other.premove_inverse_unchecked(mv),
-                    )
-                };
-                let other_bound = if kind == 1 { other_side_bound } else { 0 };
-                if other_bound > child_remaining || moved_child.is_solved() {
-                    continue;
-                }
-                self.pending_move = mv as u8;
-                self.pending_face = face as u8;
-                self.push_child(moved_child, other_child, 0, other_bound);
                 depth = self.depth;
                 let top = unsafe { self.stack.get_unchecked(depth) };
                 (todo, lower_bound, remaining_depth) =
@@ -1619,6 +1596,43 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             solver.prefetch(index);
             return Step::Pending;
         }
+    }
+
+    /// The child of move `mv` of the top node when no lookup can prune it: it
+    /// is the last move of the target (`child_remaining` 0) or has more moves
+    /// left than any table value. Returns whether it is the solution (then
+    /// `pending_move` is its move); else pushes it if it has moves left and
+    /// may lead to one. Out of line: such children are few (the search's
+    /// first levels, and nodes next to a solution).
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
+    fn rare_child(&mut self, mv: usize, child_remaining: u8) -> bool {
+        debug_assert!(mv < 18);
+        // SAFETY: the depth is below MAXD (see `advance`).
+        let node = unsafe { self.stack.get_unchecked(self.depth) };
+        let (moved, other, other_side_bound) = (node.moved, node.other, node.other_side_bound);
+        // SAFETY: `mv < 18` (and in the call below).
+        let moved_child = unsafe { moved.apply_move_unchecked(mv) };
+        if child_remaining == 0 {
+            // (Nodes with one move left always move the normal cube. In QTM
+            // a half turn can also end a node with two left, on either side:
+            // a half turn is its own inverse, so `reconstruct` puts it where
+            // the two sides meet.)
+            let found = moved_child.is_solved();
+            if found {
+                self.pending_move = mv as u8;
+            }
+            return found;
+        }
+        let other_bound = if mv % 3 == 1 { other_side_bound } else { 0 };
+        if other_bound <= child_remaining && !moved_child.is_solved() {
+            let other_child = unsafe { other.premove_inverse_unchecked(mv) };
+            self.pending_move = mv as u8;
+            self.pending_face = mv as u8 / 3;
+            self.push_child(moved_child, other_child, 0, other_bound);
+        }
+        false
     }
 
     /// Record a value learned for a child on `face` of the top node.
