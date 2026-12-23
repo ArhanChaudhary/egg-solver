@@ -2,9 +2,10 @@
 //! Same semantics as `v16_scalar` (the reference; the tests run on both).
 
 use std::arch::aarch64::{
-    uint8x16_t, vaddq_u8, vaddv_u8, vandq_u8, vbicq_u8, vbslq_u8, vdupq_n_u8, veorq_u8,
-    vget_high_u8, vget_low_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminq_u8, vorrq_u8, vpaddq_u8,
-    vqtbl1q_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vsubq_u8, vtstq_u8,
+    uint8x16_t, uint8x16x2_t, vaddq_u8, vaddv_u8, vandq_u8, vbicq_u8, vbslq_u8, vdupq_n_u8,
+    veorq_u8, vget_high_u8, vget_low_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminq_u8, vorrq_u8,
+    vpaddq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vst1q_u8,
+    vsubq_u8, vtstq_u8,
 };
 
 /// 16 bytes in a NEON register.
@@ -54,6 +55,19 @@ impl V16 {
     #[must_use]
     pub fn lookup(self, indices: V16) -> V16 {
         V16(unsafe { vqtbl1q_u8(self.0, indices.0) })
+    }
+
+    /// Byte `i`: byte `j` of `self`, with bit 4 toggled if `flip`, for
+    /// `indices[i] = j | flip << 4` (unspecified for indices above 31): one
+    /// lookup in 32 bytes, the second half being `self` with bit 4 toggled.
+    #[inline(always)]
+    #[must_use]
+    pub fn lookup_flip(self, indices: V16) -> V16 {
+        // SAFETY: NEON is enabled (this backend).
+        unsafe {
+            let toggled = veorq_u8(self.0, vdupq_n_u8(0x10));
+            V16(vqtbl2q_u8(uint8x16x2_t(self.0, toggled), indices.0))
+        }
     }
 
     #[inline(always)]
