@@ -14,7 +14,9 @@ pub mod file;
 pub mod shm;
 pub use file::TableError;
 
-use crate::coord::{cocsep, h11_key, reduce_key, N_CLASSES, N_COCSEP, N_MSPLIT, N_SLOTS};
+use crate::coord::{
+    cocsep, cocsep_x3, h11_key, reduce_key, N_CLASSES, N_COCSEP, N_MSPLIT, N_SLOTS,
+};
 use crate::cubie::Move;
 use crate::metric::Metric;
 use crate::simd::Cube;
@@ -344,13 +346,16 @@ impl Cocsep {
         self.packed.ptr()
     }
 
-    /// Packed entry of cocsep coordinate `i` (see `packed_*`): a 4-byte
+    /// Packed entry of a cube's cocsep coordinate (see `packed_*`): a 4-byte
     /// unaligned load of 3 bytes and the next entry's first byte.
     #[must_use]
     #[inline(always)]
-    pub(crate) fn packed(&self, i: usize) -> u32 {
-        debug_assert!(i < N_COCSEP);
-        unsafe { self.packed.ptr().add(3 * i).cast::<u32>().read_unaligned() }
+    pub(crate) fn packed(&self, cube: Cube) -> u32 {
+        let offset = cocsep_x3(cube);
+        debug_assert!(offset < 3 * N_COCSEP);
+        // SAFETY: `offset` is 3 * a coordinate below `N_COCSEP`, and the
+        // packed table has 3 * N_COCSEP + 1 bytes.
+        unsafe { self.packed.ptr().add(offset).cast::<u32>().read_unaligned() }
     }
 
     /// Full h11 key of a cube (the reference path; the solver's hot path is
@@ -1628,7 +1633,7 @@ mod tests {
                 assert_eq!(entry_class(d0), entry_class(d1));
                 assert_eq!(entry_depth(d0), entry_depth(d1));
             }
-            let p = cs.packed(cocsep(c));
+            let p = cs.packed(c);
             assert_eq!(packed_class(p), entry_class(d0));
             assert_eq!(packed_sym_to_rep(p), entry_sym_to_rep(d0));
             assert_eq!(packed_depth(p), entry_depth(d0));
