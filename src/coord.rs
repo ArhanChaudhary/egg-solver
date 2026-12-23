@@ -382,8 +382,8 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
             options(pure, nomem, nostack, preserves_flags));
         let eo_bits = _mm256_movemask_epi8(_mm256_slli_epi16(conj, 3)).cast_unsigned();
         // The non-E positions (`e_mask` is within bits 16..28): the mask of
-        // the pext, and (shifted) the index of the complemented eslot
-        // table, which saves a copy of `e_mask`.
+        // the pext, and (shifted) the index of `eslot_below`, which saves a
+        // copy of `e_mask`.
         let non_e = e_mask ^ 0x0FFF_0000;
         // (64-bit pext: no zero extension of the index.)
         let msplit = u64::from(
@@ -391,7 +391,8 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
                 .rank8
                 .get_unchecked(_pext_u64(s_mask, u64::from(non_e)) as usize),
         );
-        let eslot = u64::from(*tabs.eslot_complement.get_unchecked((non_e >> 16) as usize));
+        let below = *tabs.eslot_below.get_unchecked((non_e >> 16) as usize);
+        let eslot = u64::from((non_e >> 19) - u32::from(below));
         (msplit, eo_bits, eslot)
     }
 }

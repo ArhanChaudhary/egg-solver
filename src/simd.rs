@@ -74,8 +74,10 @@ pub struct HotTables {
     pub co_low_x3: [u32; 256],
     pub co_high_x3: [u32; 64],
     pub tetrads_x3: [u8; 256],
-    /// `coord::ESLOT` indexed by the complement (in 12 bits) of the mask.
-    pub eslot_complement: [u16; 4096],
+    /// `coord::ESLOT` by the complement `n` (in 12 bits) of the mask, as
+    /// `n / 8 - eslot` (0..=124: the slots are nearly linear in the mask), in
+    /// bytes for half the cache lines.
+    pub eslot_below: [u8; 4096],
     /// `coord::RANK8`.
     pub rank8: [u8; 256],
     /// `pext` masks of `coord::cocsep` (read from memory: no 64-bit
@@ -109,6 +111,24 @@ const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
     result
 }
 
+/// `HotTables::eslot_below` (0 for masks that do not occur).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "at most 124 (no `try_from` in const fns)"
+)]
+const fn eslot_below() -> [u8; 4096] {
+    let mut result = [0u8; 4096];
+    let mut n = 0;
+    while n < 4096 {
+        let eslot = crate::coord::ESLOT_CONST[n ^ 0xFFF];
+        if eslot != 0xFFFF {
+            result[n] = (n / 8 - eslot as usize) as u8;
+        }
+        n += 1;
+    }
+    result
+}
+
 pub static HOT_TABLES: HotTables = HotTables {
     moves: MOVES,
     move_orients: MOVE_ORIENTS,
@@ -130,15 +150,7 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
-    eslot_complement: {
-        let mut result = [0u16; 4096];
-        let mut mask = 0;
-        while mask < 4096 {
-            result[mask] = crate::coord::ESLOT_CONST[mask ^ 0xFFF];
-            mask += 1;
-        }
-        result
-    },
+    eslot_below: eslot_below(),
     rank8: crate::coord::RANK8_CONST,
     co_pext_mask: 0x0060_6060_6060_6060,
     tetrad_pext_mask: 0x0404_0404_0404_0404,
