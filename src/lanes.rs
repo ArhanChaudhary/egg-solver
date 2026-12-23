@@ -1375,13 +1375,16 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// through to the stack): the exhaustion and pop branches, mispredicted
     /// often, then do not also wait for store forwarding (+2.7% at 48T,
     /// +1.8% at 1T when added, p5-sched).
+    ///
+    /// `learned`: the value just noted for a child of the top node (`note`),
+    /// or its `lower_bound + 1`.
     #[inline(always)]
     #[expect(
         clippy::too_many_lines,
         reason = "the search loop keeps its state in registers"
     )]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
-    fn advance(&mut self, solver: &Solver) -> Step {
+    fn advance(&mut self, solver: &Solver, mut learned: u8) -> Step {
         let max_value = if QTM {
             solver.max_value
         } else {
@@ -1413,7 +1416,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let mut live = 0;
             // (Back-jump: a bound above the moves left ends the node. Not
             // measured separately here; see `Solver::search`.)
-            let done = lower_bound > remaining_depth || {
+            // (`lower_bound > remaining_depth`, tested on the value just
+            // learned: the bound was at most the moves left before, or the
+            // node would have ended. The branch, often mispredicted, then
+            // does not wait for the bound's update.)
+            debug_assert_eq!(learned > remaining_depth + 1, lower_bound > remaining_depth);
+            let done = learned > remaining_depth + 1 || {
                 live = todo & !unsafe { self.stack.get_unchecked(depth) }.skip;
                 // One popcount for the skipped moves and the generated one,
                 // and one andn: fewer µops than a bzhi count, `nodes += 1`
@@ -1445,6 +1453,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     let top = unsafe { self.stack.get_unchecked(depth) };
                     (todo, lower_bound, remaining_depth) =
                         (top.todo, top.lower_bound, top.remaining_depth);
+                    learned = lower_bound + 1;
                     continue;
                 }
                 depth -= 1;
@@ -1456,6 +1465,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     keep = !qtm_siblings(usize::from(mv), lower_bound, parent.remaining_depth);
                     lower_bound =
                         max_child_bound_cost(parent.lower_bound, lower_bound, move_cost(true, mv));
+                    learned = lower_bound + 1;
                 } else {
                     // Sibling-face pruning on the child's bound (see
                     // `note_value`), with the face's mask by move (no
@@ -1468,6 +1478,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         face_keep,
                         !0,
                     );
+                    learned = lower_bound;
                     lower_bound = max_child_bound(parent.lower_bound, lower_bound);
                 }
                 parent.lower_bound = lower_bound;
@@ -1534,6 +1545,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 let top = unsafe { self.stack.get_unchecked(depth) };
                 (todo, lower_bound, remaining_depth) =
                     (top.todo, top.lower_bound, top.remaining_depth);
+                learned = lower_bound + 1;
                 continue;
             }
             let half = kind == 1;
@@ -1604,10 +1616,10 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 // SAFETY: as written above.
                 unsafe { std::hint::assert_unchecked(mv < 18 && face < 6) };
                 if mv.is_multiple_of(3) {
-                    self.note(mv, face, corner_bound);
+                    learned = self.note(mv, face, corner_bound);
                     self.skip_xprime(mv);
                 } else {
-                    self.note(mv, face, corner_bound.max(other_bound));
+                    learned = self.note(mv, face, corner_bound.max(other_bound));
                 }
                 let top = unsafe { self.stack.get_unchecked(depth) };
                 (todo, lower_bound) = (top.todo, top.lower_bound);
@@ -1660,13 +1672,18 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     }
 
     /// `note_value`, or `note_value_qtm` in QTM, for the child of move `mv`
-    /// on face `face`.
+    /// on face `face`. Returns what `advance` tests for the node's end: a
+    /// value above `remaining_depth + 1` if the node's bound is now above
+    /// `remaining_depth` (it was not before).
     #[inline(always)]
-    fn note(&mut self, mv: usize, face: usize, value: u8) {
+    fn note(&mut self, mv: usize, face: usize, value: u8) -> u8 {
         if QTM {
             self.note_value_qtm(mv, value);
+            // SAFETY: the depth is below MAXD (see `advance`).
+            unsafe { self.stack.get_unchecked(self.depth) }.lower_bound + 1
         } else {
             self.note_value(face, value);
+            value
         }
     }
 
@@ -1685,11 +1702,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         solver.value(self.pending_index, self.pending_corner_bound)
     }
 
-    /// Resolve the other side's lookup of an X child. Returns whether the
-    /// moved side's lookup is now pending (else the lane is to advance, which
-    /// sets the phase).
+    /// Resolve the other side's lookup of an X child. Returns `None` if the
+    /// moved side's lookup is now pending, else the value learned (`note`):
+    /// the lane is to `advance` with it, which sets the phase.
     #[inline(always)]
-    fn resolve_other(&mut self, other_bound: u8, solver: &Solver) -> bool {
+    fn resolve_other(&mut self, other_bound: u8, solver: &Solver) -> Option<u8> {
         // SAFETY: see `advance`. (A hint, not `get_unchecked` at the two
         // indexes below: the facts also reach the inlined `note_value` and
         // `skip_xprime`; with `get_unchecked` here the share loop had 39 more
@@ -1704,9 +1721,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let child_remaining = self.stack[self.depth].remaining_depth - 1;
         let face = self.pending_face as usize;
         if other_bound > child_remaining {
-            self.note(self.pending_move as usize, face, other_bound);
+            let learned = self.note(self.pending_move as usize, face, other_bound);
             self.skip_xprime(self.pending_move as usize);
-            return false;
+            return Some(learned);
         }
         // (The twin value is stored only once X passed: part of m6-micro's
         // resolve patch, +4.6% at 48T, +0.9% at 1T.)
@@ -1721,19 +1738,18 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_cube = moved_child;
         let (index, corner_bound) = solver.index(moved_child);
         if corner_bound > child_remaining {
-            self.note(
+            return Some(self.note(
                 self.pending_move as usize,
                 face,
                 corner_bound.max(other_bound),
-            );
-            return false;
+            ));
         }
         self.pending_other_bound = other_bound;
         self.pending_index = index;
         self.pending_corner_bound = corner_bound;
         solver.prefetch(index);
         self.phase = Phase::WaitMoved;
-        true
+        None
     }
 
     /// Resolve the moved side's lookup and advance the lane.
@@ -1754,7 +1770,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let child_remaining = unsafe { self.stack.get_unchecked(self.depth) }.remaining_depth
             - move_cost(QTM, self.pending_move);
         let face = self.pending_face as usize;
-        self.note(
+        let learned = self.note(
             self.pending_move as usize,
             face,
             moved_bound.max(other_bound),
@@ -1762,7 +1778,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // (Only a cube with bound 0 can be solved: part of m6-micro's resolve
         // patch.)
         if moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved()) {
-            return self.advance(solver);
+            return self.advance(solver, learned);
         }
         self.push_advance(moved_bound, other_bound, solver)
     }
@@ -1771,7 +1787,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// idle phase: part of p5-sched's +3.2% at 48T, +1.6% at 1T).
     #[inline(never)]
     fn advance_cold(&mut self, solver: &Solver) -> Step {
-        self.advance(solver)
+        // SAFETY: the depth is below MAXD (see `advance`).
+        let learned = unsafe { self.stack.get_unchecked(self.depth) }.lower_bound + 1;
+        self.advance(solver, learned)
     }
 
     /// Push the pending child and advance into it. Its first child is
@@ -2223,10 +2241,10 @@ pub fn run_lanes_metric<const QTM: bool>(
             let value = lane.pending_value(solver);
             let outcome = match lane.phase {
                 Phase::WaitOther => {
-                    if lane.resolve_other(value, solver) {
+                    let Some(learned) = lane.resolve_other(value, solver) else {
                         continue;
-                    }
-                    lane.advance(solver)
+                    };
+                    lane.advance(solver, learned)
                 }
                 Phase::WaitMoved => lane.resolve_moved(value, solver),
             };
