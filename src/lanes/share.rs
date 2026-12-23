@@ -1862,42 +1862,18 @@ fn count_kept(prefix: &mut [u8; 4], len: usize, moves: usize, filter: &SymFilter
 /// Sort `jobs` for iteration `target` with `bufs` (an LSD radix sort
 /// of the keys of `sort_key`, then a gather); returns the number of
 /// feasible jobs.
-#[expect(clippy::cast_possible_truncation, reason = "11-bit digits")]
 fn sort_serial(jobs: &mut Vec<Job>, bufs: &mut Bufs, target: u8) -> usize {
-    let n = jobs.len();
-    let (keys, keys_tmp) = (&mut bufs.keys, &mut bufs.keys_tmp);
-    keys.clear();
-    keys.extend((0..n).map(|i| sort_key(jobs, &[], false, target, i)));
-    keys_tmp.clear();
-    keys_tmp.resize(n, 0);
+    let keys = &mut bufs.keys;
     // (The indices, in the low bits, are in order.)
-    for (shift, bits) in [
-        (KEY_SHIFT, 11u32),
-        (KEY_SHIFT + 11, 11),
-        (KEY_SHIFT + 22, 11),
-    ] {
-        let mask = (1u64 << bits) - 1;
-        let mut counts = [0u32; 2048];
-        for &key in keys.iter() {
-            counts[((key >> shift) & mask) as usize] += 1;
-        }
-        if counts.iter().any(|&count| count as usize == n) {
-            continue; // all keys share this digit
-        }
-        let mut sum = 0;
-        for count in &mut counts {
-            (*count, sum) = (sum, sum + *count);
-        }
-        for &key in keys.iter() {
-            let digit = ((key >> shift) & mask) as usize;
-            keys_tmp[counts[digit] as usize] = key;
-            counts[digit] += 1;
-        }
-        std::mem::swap(keys, keys_tmp);
-    }
+    super::radix_sort::<KEY_SHIFT>(keys, &mut bufs.keys_tmp, jobs.len(), |i| {
+        sort_key(jobs, &[], false, target, i)
+    });
     bufs.out.clear();
-    bufs.out
-        .extend(keys.iter().map(|&key| jobs[key_index(key)]));
+    // SAFETY: the low bits of a key are the index of its job.
+    bufs.out.extend(keys.iter().map(|&key| {
+        debug_assert!(key_index(key) < jobs.len());
+        *unsafe { jobs.get_unchecked(key_index(key)) }
+    }));
     std::mem::swap(jobs, &mut bufs.out);
     keys.partition_point(|&key| key >> 63 == 0)
 }

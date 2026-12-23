@@ -201,6 +201,70 @@ fn job_key(job: &Job) -> u32 {
     (job.stat * job_weight(job)).to_bits()
 }
 
+/// Bits per digit of `radix_sort`, and its digits.
+const DIGIT_BITS: u32 = 11;
+const DIGITS: usize = 3;
+
+/// `keys` becomes `key(0..n)`, sorted stably by the bits from `SHIFT` on
+/// (at most 33: three digits). LSD radix sort, with `scratch` as the other
+/// buffer. The digits are all counted while the keys are made.
+#[inline(always)]
+#[expect(clippy::cast_possible_truncation, reason = "digits have 11 bits")]
+fn radix_sort<const SHIFT: u32>(
+    keys: &mut Vec<u64>,
+    scratch: &mut Vec<u64>,
+    n: usize,
+    key: impl Fn(usize) -> u64,
+) {
+    const VALUES: usize = 1 << DIGIT_BITS;
+    let digit =
+        |key: u64, pass: usize| (key >> (SHIFT + DIGIT_BITS * pass as u32)) as usize & (VALUES - 1);
+    keys.clear();
+    keys.reserve(n);
+    scratch.clear();
+    scratch.reserve(n);
+    if n == 0 {
+        return;
+    }
+    let mut counts = [[0u32; VALUES]; DIGITS];
+    let out = keys.as_mut_ptr();
+    for i in 0..n {
+        let key = key(i);
+        // SAFETY: `keys` has room for `n` keys, and a digit is below
+        // `VALUES`.
+        unsafe { out.add(i).write(key) };
+        for (pass, counts) in counts.iter_mut().enumerate() {
+            unsafe { *counts.get_unchecked_mut(digit(key, pass)) += 1 };
+        }
+    }
+    // SAFETY: the loop wrote `n` keys.
+    unsafe { keys.set_len(n) };
+    for (pass, counts) in counts.iter_mut().enumerate() {
+        // SAFETY: `n` is not 0; a digit is below `VALUES`.
+        let of_first = unsafe { *counts.get_unchecked(digit(*keys.get_unchecked(0), pass)) };
+        if of_first as usize == n {
+            continue; // all keys share this digit
+        }
+        let mut sum = 0;
+        for count in counts.iter_mut() {
+            (*count, sum) = (sum, sum + *count);
+        }
+        let to = scratch.as_mut_ptr();
+        for &key in keys.iter() {
+            // SAFETY: the counts are of the keys' digits: each position is
+            // below `n`, for which `scratch` has room, and taken once.
+            unsafe {
+                let position = counts.get_unchecked_mut(digit(key, pass));
+                to.add(*position as usize).write(key);
+                *position += 1;
+            }
+        }
+        // SAFETY: the loop wrote each of the `n` positions.
+        unsafe { scratch.set_len(n) };
+        std::mem::swap(keys, scratch);
+    }
+}
+
 /// Sort jobs by decreasing `stat * job_weight`, stably: the same order as
 /// a stable `sort_by` with `total_cmp`, since the keys are non-negative
 /// floats, whose bit patterns order like their values. LSD radix sort of
@@ -212,39 +276,12 @@ fn job_key(job: &Job) -> u32 {
     reason = "`usize` is 64 bits; the low half of a key is the job's index"
 )]
 fn sort_jobs(jobs: &mut Vec<Job>, out: &mut Vec<Job>) {
-    let n = jobs.len();
-    let mut keys: Vec<u64> = jobs
-        .iter()
-        .enumerate()
-        .map(|(i, j)| (u64::from(!job_key(j)) << 32) | i as u64)
-        .collect();
-    let mut scratch = vec![0u64; n];
-    for (shift, bits) in [(32u32, 11u32), (43, 11), (54, 10)] {
-        let mask = u64::MAX.unbounded_shr(64 - bits);
-        let mut counts = [0u32; 2048];
-        for &key in &keys {
-            // SAFETY: `mask` has at most 11 bits.
-            unsafe { *counts.get_unchecked_mut(((key >> shift) & mask) as usize) += 1 };
-        }
-        if counts.iter().any(|&count| count as usize == n) {
-            continue; // all keys share this digit
-        }
-        let mut sum = 0;
-        for count in &mut counts {
-            (*count, sum) = (sum, sum + *count);
-        }
-        for &key in &keys {
-            let digit = ((key >> shift) & mask) as usize;
-            // SAFETY: the counts are of the keys' digits: each position
-            // is below `n = scratch.len()` (and the digit below 2048).
-            unsafe {
-                let position = counts.get_unchecked_mut(digit);
-                *scratch.get_unchecked_mut(*position as usize) = key;
-                *position += 1;
-            }
-        }
-        std::mem::swap(&mut keys, &mut scratch);
-    }
+    let (mut keys, mut scratch) = (Vec::new(), Vec::new());
+    radix_sort::<32>(&mut keys, &mut scratch, jobs.len(), |i| {
+        // SAFETY: `i < jobs.len()`.
+        let job = unsafe { jobs.get_unchecked(i) };
+        (u64::from(!job_key(job)) << 32) | i as u64
+    });
     out.clear();
     // SAFETY: the low half of a key is the index of its job.
     out.extend(
