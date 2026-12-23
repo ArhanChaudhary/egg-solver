@@ -463,6 +463,74 @@ fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
         .unwrap_or(0)
 }
 
+/// `old` with the codes of the moves in `children` replaced by `new`'s (moves
+/// 0..16 in one blend, 16 and 17 apart).
+#[inline(always)]
+#[cfg_attr(
+    backend = "x86",
+    expect(
+        clippy::cast_ptr_alignment,
+        clippy::cast_possible_truncation,
+        reason = "unaligned accesses; moves 0..16"
+    )
+)]
+fn merge_codes(old: &[u8; 18], new: &[u8; 18], children: u32) -> [u8; 18] {
+    let mut merged = *new;
+    #[cfg(backend = "x86")]
+    // SAFETY: AVX2 is enabled, with `avx512` AVX-512BW and VL too; the
+    // accesses are of bytes 0..16 of the arrays.
+    unsafe {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+        let old = _mm_loadu_si128(old.as_ptr().cast::<__m128i>());
+        let new = _mm_loadu_si128(new.as_ptr().cast::<__m128i>());
+        #[cfg(avx512)]
+        let codes = std::arch::x86_64::_mm_mask_mov_epi8(old, children as u16, new);
+        #[cfg(not(avx512))]
+        let codes = {
+            use std::arch::x86_64::{
+                _mm_and_si128, _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_set1_epi16, _mm_set1_epi64x,
+                _mm_setr_epi8, _mm_shuffle_epi8,
+            };
+            // Byte m is all ones if move m is in `children`.
+            let bytes = _mm_shuffle_epi8(
+                _mm_set1_epi16(children as i16),
+                _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+            );
+            let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+            let child = _mm_cmpeq_epi8(_mm_and_si128(bytes, bits), bits);
+            _mm_blendv_epi8(old, new, child)
+        };
+        _mm_storeu_si128(merged.as_mut_ptr().cast::<__m128i>(), codes);
+    }
+    #[cfg(backend = "neon")]
+    // SAFETY: NEON is a target feature of every aarch64 target; the
+    // accesses are of bytes 0..16 of the arrays and of a constant.
+    unsafe {
+        use std::arch::aarch64::{vbslq_u8, vcombine_u8, vdup_n_u8, vld1q_u8, vst1q_u8, vtstq_u8};
+        const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        // Byte m is all ones if move m is in `children`.
+        let [low, high, _, _] = children.to_le_bytes();
+        let child = vtstq_u8(
+            vcombine_u8(vdup_n_u8(low), vdup_n_u8(high)),
+            vld1q_u8(BITS.as_ptr()),
+        );
+        let codes = vbslq_u8(child, vld1q_u8(new.as_ptr()), vld1q_u8(old.as_ptr()));
+        vst1q_u8(merged.as_mut_ptr(), codes);
+    }
+    #[cfg(not(any(backend = "x86", backend = "neon")))]
+    for mv in 0..16 {
+        if children >> mv & 1 == 0 {
+            merged[mv] = old[mv];
+        }
+    }
+    for mv in 16..18 {
+        if children >> mv & 1 == 0 {
+            merged[mv] = old[mv];
+        }
+    }
+    merged
+}
+
 /// Job statistic contribution of each lookup value h: 8^(16-h). Steeper
 /// than cube48opt's 2^(12-h) (-2.1% nodes, +2.8% at 48T when added,
 /// stat-weight).
@@ -1134,14 +1202,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
             } else {
                 let order = unsafe { self.run_state.child_orders.get_unchecked(job) };
-                let mut merged = order.codes;
-                for mv in 0..18 {
-                    if children >> mv & 1 != 0 {
-                        merged[mv] = codes[mv];
-                    }
-                }
                 ChildOrder {
-                    codes: merged,
+                    codes: merge_codes(&order.codes, &codes, children),
                     twin_values: root.twin_values,
                     done: tag | done_now(order, tag) | children,
                     _pad: 0,
@@ -2255,6 +2317,21 @@ pub fn run_lanes_metric<const QTM: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `merge_codes` takes the new codes of the children, and no others.
+    #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
+    fn merge_codes_takes_the_children() {
+        let old: [u8; 18] = std::array::from_fn(|mv| 200 + mv as u8);
+        let new: [u8; 18] = std::array::from_fn(|mv| 1 + mv as u8);
+        for children in 0..=ALL_MOVES {
+            let merged = merge_codes(&old, &new, children);
+            for mv in 0..18 {
+                let from = if children >> mv & 1 != 0 { &new } else { &old };
+                assert_eq!(merged[mv], from[mv], "{children:#x} {mv}");
+            }
+        }
+    }
 
     /// Drive the stream mode's runs (`start_iteration`'s parts, `setup_run`,
     /// `finish_run`) over random full-length jobs with simulated outcomes
