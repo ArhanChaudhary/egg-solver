@@ -24,7 +24,7 @@ target/release/gen 7 auto tables/h7
 target/release/gen check tables/h7
 ```
 
-`auto` chooses the program's recommended compression base. The base changes pruning bounds, not data capacity. Generate once and reuse the file. The `--parts N` option generates row ranges sequentially to reduce peak memory in depth-first generation; it does not apply to h11's BFS generation. Memory and disk preflight checks run before generation; on hugetlbfs the disk check counts free huge pages, and `--force` skips the checks.
+`auto` chooses the program's recommended compression base. The base changes pruning bounds, not data capacity. Generate once and reuse the file. The `--parts N` option generates row ranges sequentially to reduce peak memory in depth-first generation; it does not apply to h11's BFS generation. Each range is written while the next one is generated if there is enough free memory (about three ranges in all). Memory and disk preflight checks run before generation; on hugetlbfs the disk check counts free huge pages, and `--force` skips the checks.
 
 ## Solve scrambles
 
