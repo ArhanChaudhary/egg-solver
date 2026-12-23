@@ -1450,10 +1450,19 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 depth -= 1;
                 self.depth = depth;
                 let parent = unsafe { self.stack.get_unchecked_mut(depth) };
+                // (HTM: the parent has one move more left. No load: the next
+                // test, often mispredicted, waits for it.)
+                let parent_remaining = if QTM {
+                    parent.remaining_depth
+                } else {
+                    remaining_depth + 1
+                };
+                debug_assert_eq!(parent_remaining, parent.remaining_depth);
+                remaining_depth = parent_remaining;
                 let keep;
                 if QTM {
                     // (See `note_value_qtm`.)
-                    keep = !qtm_siblings(usize::from(mv), lower_bound, parent.remaining_depth);
+                    keep = !qtm_siblings(usize::from(mv), lower_bound, remaining_depth);
                     lower_bound =
                         max_child_bound_cost(parent.lower_bound, lower_bound, move_cost(true, mv));
                 } else {
@@ -1464,14 +1473,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     // SAFETY: moves are below 18.
                     let face_keep = unsafe { *HOT_TABLES.move_keep.get_unchecked(usize::from(mv)) };
                     keep = std::hint::select_unpredictable(
-                        lower_bound > parent.remaining_depth,
+                        lower_bound > remaining_depth,
                         face_keep,
                         !0,
                     );
                     lower_bound = max_child_bound(parent.lower_bound, lower_bound);
                 }
                 parent.lower_bound = lower_bound;
-                remaining_depth = parent.remaining_depth;
                 todo = parent.todo & keep;
                 parent.todo = todo;
                 continue;
