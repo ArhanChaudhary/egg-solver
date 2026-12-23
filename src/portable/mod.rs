@@ -362,16 +362,14 @@ const fn first_bytes(value: u8, n: usize) -> Aligned16 {
     Aligned16(result)
 }
 
-/// The orientation bits of each piece (twists in bits 5..7, flips in bit 4).
-static ORIENT_BITS: Halves = Halves {
-    corners: first_bytes(0x60, 8),
-    edges: first_bytes(0x10, 12),
-};
+/// The orientation bits of a piece (twist in bits 5..7, flip in bit 4). In
+/// every byte of a half, the unused ones too (their contents are
+/// unspecified): one immediate (`movi`), no load.
+const TWIST_BITS: u8 = 0x60;
+const FLIP_BIT: u8 = 0x10;
 /// The orientation that wraps to 0 (3 twists, 2 flips).
-static ORIENT_WRAP: Halves = Halves {
-    corners: first_bytes(0x60, 8),
-    edges: first_bytes(0x20, 12),
-};
+const TWIST_WRAP: u8 = 0x60;
+const FLIP_WRAP: u8 = 0x20;
 /// The bytes that hold pieces.
 static USED_BYTES: Halves = Halves {
     corners: first_bytes(0xFF, 8),
@@ -464,13 +462,12 @@ impl Cube {
     }
 
     /// Orientation fix-up after adding two orientations (mod 3 for twists,
-    /// mod 2 for flips): `min(x, x - ORIENT_WRAP)` per byte.
+    /// mod 2 for flips): `min(x, x - wrap)` per byte.
     #[inline(always)]
     fn wrap(corners: V16, edges: V16) -> Cube {
-        let wrap = ORIENT_WRAP.load();
         Cube {
-            corners: corners.min(corners.wrapping_sub(wrap.corners)),
-            edges: edges.min(edges.wrapping_sub(wrap.edges)),
+            corners: corners.min(corners.wrapping_sub(V16::splat(TWIST_WRAP))),
+            edges: edges.min(edges.wrapping_sub(V16::splat(FLIP_WRAP))),
         }
     }
 
@@ -478,15 +475,14 @@ impl Cube {
     #[inline(always)]
     #[must_use]
     pub fn compose(self, other: Cube) -> Cube {
-        let orient = ORIENT_BITS.load();
         let corners = self
             .corners
             .lookup(pieces(other.corners))
-            .wrapping_add(other.corners.and(orient.corners));
+            .wrapping_add(other.corners.and(V16::splat(TWIST_BITS)));
         let edges = self
             .edges
             .lookup(pieces(other.edges))
-            .wrapping_add(other.edges.and(orient.edges));
+            .wrapping_add(other.edges.and(V16::splat(FLIP_BIT)));
         Cube::wrap(corners, edges)
     }
 
@@ -547,7 +543,7 @@ impl Cube {
     #[inline(always)]
     #[must_use]
     pub fn negate_corner_orient(self) -> Cube {
-        let twist_bits = V16::load(&ORIENT_BITS.corners.0);
+        let twist_bits = V16::splat(TWIST_BITS);
         let twists = self.corners.and(twist_bits);
         let negated = twists.shl1().or(twists.shr1()).and(twist_bits);
         Cube {
@@ -573,23 +569,20 @@ impl Cube {
         for step in [None, None, None, None, None, Some(c3), None, Some(c)] {
             x = shuffle(x, step.unwrap_or(x));
         }
-        let (orient, used) = (ORIENT_BITS.load(), USED_BYTES.load());
+        let (twist_bits, flip_bit) = (V16::splat(TWIST_BITS), V16::splat(FLIP_BIT));
+        let used = USED_BYTES.load();
         let orients = Cube {
-            corners: c.corners.and(orient.corners),
-            edges: c.edges.and(orient.edges),
+            corners: c.corners.and(twist_bits),
+            edges: c.edges.and(flip_bit),
         };
         let orients = shuffle(orients, x);
         Cube {
             corners: x
                 .corners
-                .and_not(orient.corners)
+                .and_not(twist_bits)
                 .or(orients.corners)
                 .and(used.corners),
-            edges: x
-                .edges
-                .and_not(orient.edges)
-                .or(orients.edges)
-                .and(used.edges),
+            edges: x.edges.and_not(flip_bit).or(orients.edges).and(used.edges),
         }
         .negate_corner_orient()
     }
