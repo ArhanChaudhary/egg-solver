@@ -411,7 +411,9 @@ pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, row_mul: u64, eo_m
     let eo = u64::from(unsafe { _pext_u32(eo_bits, eo_mask) });
     #[cfg(not(backend = "x86"))]
     let eo = u64::from(pext_contiguous(eo_bits, eo_mask));
-    (row * row_mul) | (eo << 9) | eslot
+    // (The row is ready last: a sum, which LLVM cannot regroup with the `or`,
+    // so that only one operation follows the multiply.)
+    row * row_mul + ((eo << 9) | eslot)
 }
 
 /// hk index of class `class` and edge parts `(msplit, eo11, eslot)`; equals
