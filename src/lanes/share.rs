@@ -284,6 +284,9 @@ struct Bufs {
     keys_tmp: Vec<u64>,
     key_buckets: Vec<u8>,
     splitters: Vec<u64>,
+    /// Split iterations: the statistic code (`key_code`) of the first bucket
+    /// of rest runs.
+    first_code: usize,
     bucket_counts: Vec<u32>,
     bucket_starts: Vec<u32>,
     /// Split iterations: per job the root children of its rest run (all,
@@ -1928,7 +1931,8 @@ fn open_stage(pool: &Pool, ctx: &Arc<CubeCtx>, stage: usize, tasks: usize) {
 /// Set up the parallel sort of `inner.jobs`, the same order as
 /// `sort_jobs`: by `!job_key << 32 | index`. Keys are counted per chunk by
 /// their top bits (`ST_KEYS`), scattered to their buckets (`ST_SCATTER`),
-/// and runs of buckets are sorted and gathered (`ST_BUCKETS`).
+/// and runs of buckets are sorted and gathered (`ST_BUCKETS`). A split
+/// iteration's runs are only counted and scattered, by coarse buckets.
 fn start_sort(pool: &Pool, ctx: &Arc<CubeCtx>) {
     // SAFETY: the previous stage has ended. Do not take `inner` as a
     // reference argument: its function-entry borrow would remain protected
@@ -1998,13 +2002,17 @@ fn sort_setup(inner: &mut Inner) -> usize {
             sampled(x),
         )
     }));
-    sample.sort_unstable();
-    sample.dedup();
-    let len = sample.len();
-    for i in 1..NBUCKETS {
-        sample[i - 1] = sample[i * len / NBUCKETS];
+    if inner.split {
+        bufs.first_code = first_code(&sample);
+    } else {
+        sample.sort_unstable();
+        sample.dedup();
+        let len = sample.len();
+        for i in 1..NBUCKETS {
+            sample[i - 1] = sample[i * len / NBUCKETS];
+        }
+        sample.truncate(NBUCKETS - 1);
     }
-    sample.truncate(NBUCKETS - 1);
     bufs.splitters = sample;
     bufs.bucket_counts.clear();
     bufs.bucket_counts.resize(chunks * NBUCKETS, 0);
@@ -2035,6 +2043,44 @@ fn sort_setup(inner: &mut Inner) -> usize {
         bufs.runs_ptr = TaskPtr(inner.runs.as_mut_ptr());
     }
     chunks
+}
+
+/// The code of a sort key's statistic: 4 steps per octave, as `quantize`.
+#[inline(always)]
+#[expect(clippy::cast_possible_truncation, reason = "the statistic's bits")]
+fn key_code(key: u64) -> usize {
+    (!((key >> KEY_SHIFT) as u32) >> 21) as usize
+}
+
+/// The code of the first bucket of a split iteration's rest runs: the
+/// buckets reach 8 octaves up and down from the median of the statistics in
+/// `sample` that are not 0.
+fn first_code(sample: &[u64]) -> usize {
+    let mut histogram = [0u32; 1 << 11];
+    for &key in sample {
+        histogram[key_code(key)] += 1;
+    }
+    histogram[0] = 0;
+    let half = histogram.iter().sum::<u32>() / 2;
+    let mut seen = 0;
+    let median = histogram.iter().position(|&count| {
+        seen += count;
+        seen > half
+    });
+    median.unwrap_or(0) + NBUCKETS / 2
+}
+
+/// The bucket of the rest run of the job with sort key `key`: one per code,
+/// from `first_code` down, and the last one for the runs not claimed. (A
+/// step is 19% of a statistic, as `job_weight` is 22%: within a bucket the
+/// runs stay in job order.)
+#[inline(always)]
+fn rest_bucket(key: u64, first_code: usize) -> usize {
+    if key >> 63 != 0 {
+        NBUCKETS - 1
+    } else {
+        first_code.saturating_sub(key_code(key)).min(NBUCKETS - 2)
+    }
 }
 
 /// The lead code above which a split iteration's `n` jobs have a first-part
@@ -2173,8 +2219,12 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                     }
                     *bufs.rest_children_ptr.0.add(i) = rest;
                 }
-                let bucket = bufs.splitters.partition_point(|&s| s <= key);
-                *keys.add(i) = key;
+                let bucket = if inner.split {
+                    rest_bucket(key, bufs.first_code)
+                } else {
+                    *keys.add(i) = key;
+                    bufs.splitters.partition_point(|&s| s <= key)
+                };
                 *key_buckets.add(i) = bucket as u8;
                 counts[bucket] += 1;
             }
@@ -2195,19 +2245,19 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                 bufs.bucket_counts_ptr.0.add(task * NBUCKETS),
                 NBUCKETS,
             );
-            for i in lo..hi {
-                let pos = &mut positions[*key_buckets.add(i) as usize];
-                *keys_tmp.add(*pos as usize) = *keys.add(i);
-                *pos += 1;
-            }
             if inner.split {
-                // The first-part runs, at their positions (`sort_stage_done`).
+                // The runs, at their positions (`sort_stage_done`): job
+                // indices (the jobs stay in place) and root children.
+                let rest_runs = bufs.runs_ptr.0.add(bufs.first_runs);
                 let lead_positions = std::slice::from_raw_parts_mut(
                     bufs.lead_counts_ptr.0.add(task * LEAD_BUCKETS),
                     LEAD_BUCKETS,
                 );
                 for i in lo..hi {
                     let rest = *bufs.rest_children_ptr.0.add(i);
+                    let pos = &mut positions[*key_buckets.add(i) as usize];
+                    *rest_runs.add(*pos as usize) = i as u64 | u64::from(rest & ALL_MOVES) << 32;
+                    *pos += 1;
                     if rest == ALL_MOVES {
                         continue;
                     }
@@ -2216,6 +2266,12 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                     *bufs.runs_ptr.0.add(*pos as usize) = i as u64 | u64::from(group) << 32;
                     *pos += 1;
                 }
+                return;
+            }
+            for i in lo..hi {
+                let pos = &mut positions[*key_buckets.add(i) as usize];
+                *keys_tmp.add(*pos as usize) = *keys.add(i);
+                *pos += 1;
             }
         }
         _ => {
@@ -2225,16 +2281,6 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
             // (Keys are distinct: the index breaks ties, as in a stable
             // sort.)
             run.sort_unstable();
-            if inner.split {
-                // The rest runs: job indices (the jobs stay in place).
-                let runs = bufs.runs_ptr.0.add(bufs.first_runs + lo);
-                for (p, &key) in run.iter().enumerate() {
-                    let i = key_index(key);
-                    let children = *bufs.rest_children_ptr.0.add(i) & ALL_MOVES;
-                    *runs.add(p) = i as u64 | u64::from(children) << 32;
-                }
-                return;
-            }
             let out = bufs.out_ptr.0.add(lo);
             for (p, &key) in run.iter().enumerate() {
                 if let Some(&ahead) = run.get(p + 16) {
@@ -2279,20 +2325,17 @@ fn sort_stage_done(inner: &mut Inner, stage: usize) -> Option<(usize, usize)> {
             }
             Some((ST_SCATTER, chunks))
         }
-        ST_SCATTER => Some((ST_BUCKETS, NBUCKETS)),
+        // (A split iteration's runs are in place: no `ST_BUCKETS`.)
         _ if inner.split => {
-            let n = inner.jobs.len();
+            inner.sort_stages_ended[ST_BUCKETS - ST_KEYS] = Instant::now();
             inner.first_runs = u32::try_from(bufs.first_runs).unwrap_or(u32::MAX);
             // SAFETY: the tasks wrote the first-part runs and a rest run per
-            // job (and sorted `keys_tmp`).
-            unsafe {
-                inner.runs.set_len(bufs.first_runs + n);
-                inner.feasible = bufs.first_runs
-                    + std::slice::from_raw_parts(bufs.keys_tmp_ptr.0.cast_const(), n)
-                        .partition_point(|&k| k >> 63 == 0);
-            }
+            // job.
+            unsafe { inner.runs.set_len(bufs.first_runs + inner.jobs.len()) };
+            inner.feasible = bufs.first_runs + bufs.bucket_starts[NBUCKETS - 1] as usize;
             None
         }
+        ST_SCATTER => Some((ST_BUCKETS, NBUCKETS)),
         _ => {
             let n = inner.jobs.len();
             // SAFETY: the tasks wrote all of `out` (and sorted `keys_tmp`).
@@ -5148,7 +5191,7 @@ mod tests {
     /// A split iteration's staged sort: each job's root children run once,
     /// in its first-part run (a lead of the cube above the threshold: its
     /// group) or its rest run; the first-part runs by decreasing lead
-    /// bucket, ties in job order; the rest runs in the order of `sort_key`
+    /// bucket, ties in job order; the rest runs in that of `rest_bucket`
     /// (a job without children left has none).
     #[test]
     #[expect(clippy::cast_possible_truncation, reason = "jobs from random bits")]
@@ -5224,9 +5267,9 @@ mod tests {
         for (job, &mask) in covered.iter().enumerate() {
             assert_eq!(mask, moves_after(&inner.jobs[job]), "job {job}");
         }
-        // The rest runs: the jobs by `sort_key`, those without children
-        // left last (not claimed).
-        let mut want: Vec<(bool, u64, usize)> = (0..n)
+        // The rest runs: the jobs by the bucket of their `sort_key`, then in
+        // job order, those without children left last (not claimed).
+        let mut want: Vec<(usize, usize)> = (0..n)
             .map(|i| {
                 let has_first = lead_fields(inner.leads[i].load(Relaxed), tag)
                     .is_some_and(|(code, _)| code > threshold);
@@ -5236,7 +5279,9 @@ mod tests {
                     ALL_MOVES
                 };
                 let empty = moves_after(&inner.jobs[i]) & rest == 0;
-                (empty, sort_key(&inner.jobs, &inner.stats, true, 16, i), i)
+                let key = sort_key(&inner.jobs, &inner.stats, true, 16, i);
+                let key = key | u64::from(empty) << 63;
+                (rest_bucket(key, inner.b.first_code), i)
             })
             .collect();
         want.sort_unstable();
@@ -5244,8 +5289,9 @@ mod tests {
             .iter()
             .map(|&run| run_job(run) as usize)
             .collect();
-        assert!(got.iter().eq(want.iter().map(|w| &w.2)));
-        assert_eq!(inner.feasible, first + want.iter().filter(|w| !w.0).count());
+        assert!(got.iter().eq(want.iter().map(|w| &w.1)));
+        let claimed = want.iter().filter(|w| w.0 != NBUCKETS - 1).count();
+        assert_eq!(inner.feasible, first + claimed);
     }
 
     /// Thread `id` of `pool` with `nlanes` lanes, driven by hand (as
