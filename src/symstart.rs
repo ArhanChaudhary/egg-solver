@@ -166,27 +166,13 @@ impl SymFilter {
         if !self.is_active() {
             return true;
         }
+        // (Prefixes as numbers with a byte per move, first move highest: of
+        // one length, they compare as the sequences do.)
+        let key = moves.iter().fold(0, |key, &mv| (key << 8) | u32::from(mv));
         let conjugates = move_conjugates();
-        for &sym in &self.symmetries[..usize::from(self.n_symmetries)] {
-            let mut image = [0u8; 4];
-            for (image_move, &mv) in image.iter_mut().zip(moves) {
-                *image_move = conjugates[usize::from(sym)][usize::from(mv)];
-            }
-            let image = &mut image[..moves.len()];
-            // Canonical order of opposite-face pairs (no three consecutive
-            // moves share an axis in a canonical sequence, so pairs are
-            // disjoint: one pass).
-            for i in 1..image.len() {
-                let (first_face, second_face) = (image[i - 1] / 3, image[i] / 3);
-                if first_face / 2 == second_face / 2 && first_face > second_face {
-                    image.swap(i - 1, i);
-                }
-            }
-            if *image < *moves {
-                return false;
-            }
-        }
-        true
+        self.symmetries[..usize::from(self.n_symmetries)]
+            .iter()
+            .all(|&sym| canonical_image(&conjugates[usize::from(sym)], moves) >= key)
     }
 
     /// Keep only the smallest job (by `moves`) of each class of equivalent
@@ -222,6 +208,27 @@ impl SymFilter {
             keep
         });
     }
+}
+
+/// The image of `moves` (at most 4) under the move map `map`, in canonical
+/// order, as a number with a byte per move (first move highest).
+#[inline(always)]
+fn canonical_image(map: &[u8; 18], moves: &[u8]) -> u32 {
+    let mut image = 0u32;
+    // (An axis that no move has.)
+    let mut last = u32::from(u8::MAX);
+    for &mv in moves {
+        let next = u32::from(map[usize::from(mv)]);
+        // Opposite faces in canonical order. (No three consecutive moves
+        // share an axis in a canonical sequence, so pairs are disjoint.)
+        if next / 6 == last / 6 && next < last {
+            image = ((image & !0xff) << 8) | (next << 8) | last;
+        } else {
+            image = (image << 8) | next;
+            last = next;
+        }
+    }
+    image
 }
 
 /// `conjugates[t][m]`: the move `t m t⁻¹` (`Cube::transform` by `t` of
@@ -381,6 +388,32 @@ mod tests {
             }
         }
         assert_eq!(SymFilter::NONE.images(&[0, 3]), Vec::<Vec<u8>>::new());
+    }
+
+    /// `keep` drops exactly the prefixes with a smaller image in canonical
+    /// order.
+    #[test]
+    fn keep_compares_canonical_images() {
+        for scramble in ["U2 D2 R2 L2", "U", "U D R"] {
+            let x = cube(scramble);
+            let filter = SymFilter::new(x, x.inverse());
+            assert!(filter.is_active(), "{scramble}");
+            let mut level: Vec<Vec<u8>> = vec![vec![]];
+            for _ in 0..if cfg!(miri) { 2 } else { 4 } {
+                level = level
+                    .iter()
+                    .flat_map(|prefix| (0..18u8).map(move |mv| [prefix.as_slice(), &[mv]].concat()))
+                    .filter(|moves| crate::metric::simplify(moves) == *moves)
+                    .collect();
+                for moves in &level {
+                    let smallest = filter
+                        .images(moves)
+                        .iter()
+                        .all(|image| crate::metric::simplify(image) >= *moves);
+                    assert_eq!(filter.keep(moves), smallest, "{scramble}: {moves:?}");
+                }
+            }
+        }
     }
 
     /// Only an antisymmetry: no filter (no symmetry for `keep`, and `dedup`
