@@ -216,8 +216,8 @@ struct Inner {
     /// (`entry_job`), whose target is `phase_target`.
     phases: u32,
     phase_entries: u32,
-    /// The jobs are new (the cube's first build): sorted by their bounds.
-    sort_by_bounds: bool,
+    /// How the build orders the jobs.
+    order: JobOrder,
     /// The jobs record their leads (`lead_word`): the next iteration, on
     /// the same jobs, is split. `leads_target`: the last iteration that did.
     record_leads: bool,
@@ -629,6 +629,28 @@ impl PassState {
 // `inner` is only written by the builder while nobody else accesses it.
 unsafe impl Sync for CubeCtx {}
 
+/// How a build orders the jobs of its iteration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobOrder {
+    /// By their statistics in the last iteration.
+    Statistic,
+    /// By their bounds (`stats_from_bounds`): a cube's first jobs.
+    Bounds,
+    /// As the extension leaves them (`unsorted`).
+    Extension,
+}
+
+impl JobOrder {
+    /// The jobs of a cube's first build (`first`) have no statistics yet.
+    fn by_what_is_known(first: bool) -> JobOrder {
+        if first {
+            JobOrder::Bounds
+        } else {
+            JobOrder::Statistic
+        }
+    }
+}
+
 impl Inner {
     /// An iteration's buffers at full size, touched (`touched`).
     fn touched() -> Inner {
@@ -652,7 +674,7 @@ impl Inner {
             target,
             phases: 1,
             phase_entries: 0,
-            sort_by_bounds: false,
+            order: JobOrder::Statistic,
             record_leads: false,
             leads_target: 0,
             leads: Vec::new(),
@@ -1417,7 +1439,7 @@ fn build<const QTM: bool, const ALL: bool>(
     } else {
         plan_first_pass::<QTM>(inner, solver, pool.first_pass_span);
     }
-    inner.sort_by_bounds = first;
+    inner.order = JobOrder::by_what_is_known(first);
     // The stack depth stays below the target, at most `MAX_TARGET` (< `MAXD`; only
     // a first bound above it is lowered: nothing is found, `settle` gives up).
     inner.target = inner.target.min(max_target(QTM));
@@ -1442,7 +1464,9 @@ fn build<const QTM: bool, const ALL: bool>(
         !QTM && !ALL && job_len == MAX_JOB_LEN && parallel,
         !QTM && !ALL && from_atomics,
     );
-    if !first && !from_atomics {
+    if !QTM && !ALL && !first && parallel && unsorted(pool, solver, ctx, inner) {
+        inner.order = JobOrder::Extension;
+    } else if !first && !from_atomics {
         copy_stats(inner);
     }
     if len < job_len {
@@ -1498,12 +1522,12 @@ fn build<const QTM: bool, const ALL: bool>(
     }
     inner.extended = Instant::now();
     if inner.phases > 1 {
-        first_pass_order(inner);
+        extension_order(inner);
         finish_build(pool, ctx);
         return false;
     }
     if job_len > 0 && inner.jobs.len() >= SORT_MIN && parallel {
-        if inner.sort_by_bounds {
+        if inner.order == JobOrder::Bounds {
             stats_from_bounds(&mut inner.jobs);
         }
         inner.b = pool.take_bufs();
@@ -1511,7 +1535,7 @@ fn build<const QTM: bool, const ALL: bool>(
         start_sort(pool, ctx);
         return true;
     }
-    if inner.sort_by_bounds {
+    if inner.order == JobOrder::Bounds {
         stats_from_bounds(&mut inner.jobs);
     }
     // (Serial builds use this thread's buffers: those of the pool were last
@@ -1523,6 +1547,23 @@ fn build<const QTM: bool, const ALL: bool>(
     };
     finish_build(pool, ctx);
     false
+}
+
+/// The smallest k whose first iteration on 4-move jobs is run unsorted.
+const UNSORTED_MIN_K: u32 = 10;
+
+/// Whether the iteration of `inner`, which follows one on 3-move jobs, runs
+/// its jobs of `MAX_JOB_LEN` moves in the order of their extension. Known
+/// about them is only the statistic of their parents, and with a large table
+/// the search is so short that sorting them, while all threads wait, takes
+/// about as long. (Only where `build` extends them by one move in parallel.)
+fn unsorted(pool: &Pool, solver: &Solver, ctx: &CubeCtx, inner: &Inner) -> bool {
+    pool.few()
+        && solver.table.meta().k >= UNSORTED_MIN_K
+        && solver.job_len(inner.target) == MAX_JOB_LEN
+        && usize::from(inner.jobs[0].len) + 1 == MAX_JOB_LEN
+        && inner.jobs.len() >= EXT_MIN
+        && !ctx.sym_filter.dedups()
 }
 
 /// Make the iteration of `inner` (target `inner.target`) a cube's first
@@ -1644,13 +1685,14 @@ const FIRST_PASS_SPAN: u8 = 4;
 const MAX_PHASES: usize = 8;
 const _: () = assert!((FIRST_PASS_SPAN as usize) < MAX_PHASES);
 
-/// A first pass claims its jobs as the extension left them, all of them:
-/// the ones infeasible in a phase are skipped when taken (`Worker::take`).
+/// A first pass (and an `unsorted` iteration) claims its jobs as the
+/// extension left them, all of them: the ones infeasible in a phase are
+/// skipped when taken (`Worker::take`). Of a first pass:
 /// Sorting them by their bounds was a serial pass over 3240 jobs that other
 /// threads had just written, on every cube's first build. Without it:
 /// -1.9% -c 1 at 48T (7 paired holds), 15/16-move scrambles -16/-11%,
 /// depth-15/16 states -20/-28%; -c 0 and bench share neutral.
-fn first_pass_order(inner: &mut Inner) {
+fn extension_order(inner: &mut Inner) {
     inner.feasible = inner.jobs.len();
 }
 
@@ -2392,12 +2434,12 @@ fn build_task<const QTM: bool, const ALL: bool>(
                 unsafe { bufs.out.set_len(children) };
                 std::mem::swap(&mut inner.jobs, &mut bufs.out);
                 inner.extended = Instant::now();
-                if inner.phases > 1 {
-                    first_pass_order(inner);
+                if inner.phases > 1 || inner.order == JobOrder::Extension {
+                    extension_order(inner);
                     finish_build(pool, ctx);
                     return true;
                 }
-                if inner.sort_by_bounds {
+                if inner.order == JobOrder::Bounds {
                     stats_from_bounds(&mut inner.jobs);
                 }
                 if inner.jobs.len() >= SORT_MIN {
