@@ -171,6 +171,48 @@ struct Node {
     twin_values: [u8; 6],
 }
 
+impl Node {
+    /// `*self = *node`, for a `node` whose cubes are `Cube::select`s of
+    /// `cubes` by `in_order` (`moved` is `cubes[0]` if it is set, else
+    /// `cubes[1]`). The addresses are selected, not the cubes.
+    #[inline(always)]
+    fn store(&mut self, node: &Node, in_order: bool, cubes: [Cube; 2]) {
+        let Node {
+            moved: _,
+            other: _,
+            other_side_bound,
+            other_moves,
+            todo,
+            skip,
+            remaining_depth,
+            normal,
+            lower_bound,
+            mv,
+            mv_normal,
+            twin_values,
+        } = *node;
+        let (moved, other) = (&raw mut self.moved, &raw mut self.other);
+        let first = std::hint::select_unpredictable(in_order, moved, other);
+        let second = std::hint::select_unpredictable(in_order, other, moved);
+        // SAFETY: two different fields of `self`.
+        unsafe {
+            first.write(cubes[0]);
+            second.write(cubes[1]);
+        }
+        self.other_side_bound = other_side_bound;
+        self.other_moves = other_moves;
+        self.todo = todo;
+        self.skip = skip;
+        self.remaining_depth = remaining_depth;
+        self.normal = normal;
+        self.lower_bound = lower_bound;
+        self.mv = mv;
+        self.mv_normal = mv_normal;
+        self.twin_values = twin_values;
+        debug_assert!(self.moved == node.moved && self.other == node.other);
+    }
+}
+
 /// A move prefix searched as a unit (see `solver::Job`); the cubes are
 /// recomputed from the lane's root when the job runs (`job_cubes`), which
 /// keeps a job at 12 bytes (not measured separately).
@@ -1796,7 +1838,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 .other
                 .premove_inverse_unchecked(usize::from(self.pending_move))
         };
-        let mut node = self.child_node(self.pending_cube, other_child, moved_bound, other_bound);
+        let pushed = [self.pending_cube, other_child];
+        let (mut node, moved_side) =
+            self.child_node(pushed[0], pushed[1], moved_bound, other_bound);
         self.depth += 1;
         let todo = node.todo;
         let child_remaining = node.remaining_depth.wrapping_sub(1);
@@ -1809,7 +1853,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         };
         if todo == 0 || child_remaining.wrapping_sub(1) >= max_value {
             // SAFETY: the child's depth is at most the target, below MAXD.
-            unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+            unsafe { self.stack.get_unchecked_mut(self.depth) }.store(&node, moved_side, pushed);
             return self.advance_cold(solver);
         }
         // (Below 18: move masks are subsets of ALL_MOVES.)
@@ -1831,7 +1875,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_move = mv as u8;
         let (index, corner_bound) = solver.index(other_child);
         // SAFETY: as above.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
+        unsafe { self.stack.get_unchecked_mut(self.depth) }.store(&node, moved_side, pushed);
         if corner_bound > child_remaining {
             self.note(mv, face, corner_bound);
             self.skip_xprime(mv);
@@ -1856,18 +1900,30 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         moved_bound: u8,
         other_bound: u8,
     ) {
-        let child = self.child_node(moved_child, other_child, moved_bound, other_bound);
+        let (child, moved_side) =
+            self.child_node(moved_child, other_child, moved_bound, other_bound);
         self.depth += 1;
         // SAFETY: the child's depth is at most the target, below MAXD.
-        unsafe { *self.stack.get_unchecked_mut(self.depth) = child };
+        unsafe { self.stack.get_unchecked_mut(self.depth) }.store(
+            &child,
+            moved_side,
+            [moved_child, other_child],
+        );
     }
 
     /// The pending child as a node (see `push_child`): `make_node` of the
     /// child's normal and inverse cubes, worked out in terms of the moved
     /// and the other side (no branch or select on the node's side: +0.3% at
-    /// 1T, "neutral" per its merge, m6-micro).
+    /// 1T, "neutral" per its merge, m6-micro). Also whether the child's
+    /// children are generated on the moved side (`Node::store`).
     #[inline(always)]
-    fn child_node(&self, moved: Cube, other: Cube, moved_bound: u8, other_bound: u8) -> Node {
+    fn child_node(
+        &self,
+        moved: Cube,
+        other: Cube,
+        moved_bound: u8,
+        other_bound: u8,
+    ) -> (Node, bool) {
         // SAFETY: the depth is below MAXD (see `advance`).
         let parent = unsafe { self.stack.get_unchecked(self.depth) };
         let child_remaining = parent.remaining_depth - move_cost(QTM, self.pending_move);
@@ -1969,7 +2025,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 (child.other_side_bound, child.other_moves, child.todo)
             );
         }
-        child
+        (child, moved_side)
     }
 
     /// The solution, after `Step::Found`: the job's moves, the normal-side
