@@ -140,9 +140,11 @@ const fn sym_edge_line(sym: &SymEdge) -> SymEdgeLine {
 /// base register), as in `simd.rs` (same names, the move tables in halves).
 #[repr(C, align(64))]
 pub struct HotTables {
-    /// Each move's permutation as lookup indices, and its orientation part.
+    /// Each move's permutation as lookup indices, its orientation part, and
+    /// that part less `ORIENT_WRAP` (the two addends of `apply_move`).
     pub moves: [Halves; 18],
     pub move_orients: [Halves; 18],
+    pub move_orients_wrapped: [Halves; 18],
     /// Each move's inverse (the data of `premove_inverse`'s `compose`).
     pub inverse_moves: [Halves; 18],
     /// Each move as a cube (the operand of `child_lookup`'s `compose`).
@@ -202,6 +204,23 @@ const fn map_halves<const N: usize>(table: &[Aligned32; N], index: bool) -> [Hal
     result
 }
 
+/// `MOVE_ORIENTS` less `ORIENT_WRAP`, byte by byte (mod 256).
+const fn wrapped_orients() -> [Halves; 18] {
+    let mut result = map_halves(&MOVE_ORIENTS, false);
+    let mut mv = 0;
+    while mv < 18 {
+        let mut i = 0;
+        while i < 16 {
+            let orients = &mut result[mv];
+            orients.corners.0[i] = orients.corners.0[i].wrapping_sub(ORIENT_WRAP.corners.0[i]);
+            orients.edges.0[i] = orients.edges.0[i].wrapping_sub(ORIENT_WRAP.edges.0[i]);
+            i += 1;
+        }
+        mv += 1;
+    }
+    result
+}
+
 /// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
 const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
     let mut result = [0u32; N];
@@ -216,6 +235,7 @@ const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
 pub static HOT_TABLES: HotTables = HotTables {
     moves: map_halves(&MOVES, true),
     move_orients: map_halves(&MOVE_ORIENTS, false),
+    move_orients_wrapped: wrapped_orients(),
     inverse_moves: map_halves(&INVERSE_MOVES, false),
     move_cubes: map_halves(&MOVES, false),
     sym_edges: {
@@ -368,7 +388,7 @@ static ORIENT_BITS: Halves = Halves {
     edges: first_bytes(0x10, 12),
 };
 /// The orientation that wraps to 0 (3 twists, 2 flips).
-static ORIENT_WRAP: Halves = Halves {
+const ORIENT_WRAP: Halves = Halves {
     corners: first_bytes(0x60, 8),
     edges: first_bytes(0x20, 12),
 };
@@ -500,7 +520,9 @@ impl Cube {
     }
 
     /// `apply_move` without the bounds check of the move tables (as in
-    /// `simd.rs`).
+    /// `simd.rs`). The two candidates of `wrap`, with and without
+    /// `ORIENT_WRAP` subtracted, are two additions side by side: one step
+    /// less latency than `wrap`, for one more table load.
     ///
     /// # Safety
     /// `mv < 18`.
@@ -508,18 +530,23 @@ impl Cube {
     #[must_use]
     pub unsafe fn apply_move_unchecked(self, mv: usize) -> Cube {
         // SAFETY: `mv < 18` (the caller's contract).
-        let (perm, orient) = unsafe {
+        let (perm, orient, wrapped) = unsafe {
             (
-                HOT_TABLES.moves.get_unchecked(mv),
-                HOT_TABLES.move_orients.get_unchecked(mv),
+                HOT_TABLES.moves.get_unchecked(mv).load(),
+                HOT_TABLES.move_orients.get_unchecked(mv).load(),
+                HOT_TABLES.move_orients_wrapped.get_unchecked(mv).load(),
             )
         };
-        let corners = self.corners.lookup(V16::load(&perm.corners.0));
-        let edges = self.edges.lookup(V16::load(&perm.edges.0));
-        Cube::wrap(
-            corners.wrapping_add(V16::load(&orient.corners.0)),
-            edges.wrapping_add(V16::load(&orient.edges.0)),
-        )
+        let corners = self.corners.lookup(perm.corners);
+        let edges = self.edges.lookup(perm.edges);
+        Cube {
+            corners: corners
+                .wrapping_add(orient.corners)
+                .min(corners.wrapping_add(wrapped.corners)),
+            edges: edges
+                .wrapping_add(orient.edges)
+                .min(edges.wrapping_add(wrapped.edges)),
+        }
     }
 
     /// Given the inverse of a cube `c`, the inverse of `c` then `mv`.
