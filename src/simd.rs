@@ -416,9 +416,17 @@ impl Cube {
         }
     }
 
+    /// The corners decide nearly always, in a general register; the whole
+    /// cube only for solved corners.
     #[inline(always)]
     #[must_use]
     pub fn is_solved(self) -> bool {
+        self.corners_u64() == 0x0706_0504_0302_0100 && self.is_solved_full()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_solved_full(self) -> bool {
         self.equals(Cube::solved())
     }
 
