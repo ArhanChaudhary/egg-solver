@@ -3306,6 +3306,16 @@ where
                 }
             }
         }
+        self.refill_shared(li)
+    }
+
+    /// Give lane `li` work that no joined cube has: a fresh cube, another
+    /// thread's cube or part of a busy lane's job. (Out of line: `restart`
+    /// runs at every job's end and rarely comes here, and the start of a
+    /// cube needs a large frame and vector constants.)
+    #[cold]
+    #[inline(never)]
+    fn refill_shared(&mut self, li: usize) -> bool {
         self.counts[C_REFILL] += 1;
         let ok = self.fresh(li) || self.open_cube(li) || self.split(li);
         self.counts[C_REFILL_FAIL] += u64::from(!ok);
