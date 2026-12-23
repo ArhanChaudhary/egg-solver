@@ -185,14 +185,29 @@ struct Job {
     stat: f32,
 }
 
-/// Face weight compensating for D/L/B prefixes having fewer continuations.
+/// Face weight compensating for D/L/B prefixes having fewer continuations:
+/// by the job's last move. (Values from 18 on are not moves; no bounds check.)
+static WEIGHT_BY_MOVE: [f32; 32] = {
+    let mut weights = [47525.0; 32];
+    let mut mv = 0;
+    while mv < 32 {
+        if (mv / 3) % 2 == 1 {
+            weights[mv] = 58206.0;
+        }
+        mv += 1;
+    }
+    weights
+};
+
+/// The weight of `job` (`WEIGHT_BY_MOVE`).
 #[inline(always)]
 fn job_weight(job: &Job) -> f32 {
     // (branchless: the face parity is unpredictable, part of m2-jobs' +4.3%
     // at 48T; the last move's index masked to the array, which leaves the 1
     // to 4 moves of a weighed job as they are: no bounds check per job of a
     // sort, part of m8's unsafe pass)
-    [47525.0, 58206.0][((job.moves[(job.len as usize).wrapping_sub(1) & 3] / 3) % 2) as usize]
+    let last = job.moves[usize::from(job.len).wrapping_sub(1) & 3];
+    WEIGHT_BY_MOVE[usize::from(last & 31)]
 }
 
 /// The bits of `stat * job_weight` (`sort_jobs` sorts by decreasing key).
