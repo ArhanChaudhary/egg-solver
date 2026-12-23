@@ -405,13 +405,27 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
 #[must_use]
 #[inline(always)]
 pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, row_mul: u64, eo_mask: u32) -> u64 {
+    index_sym_shifted::<0>(cube, sym, class, row_mul, eo_mask)
+}
+
+/// `index_sym(..) << SHIFT`, for `row_mul` = `1 << (k + 9 + SHIFT)`. (The
+/// shift costs no instruction: each part is shifted into place anyway.)
+#[must_use]
+#[inline(always)]
+pub(crate) fn index_sym_shifted<const SHIFT: u32>(
+    cube: Cube,
+    sym: usize,
+    class: usize,
+    row_mul: u64,
+    eo_mask: u32,
+) -> u64 {
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
     let row = class as u64 * N_MSPLIT as u64 + msplit;
     #[cfg(backend = "x86")]
     let eo = u64::from(unsafe { _pext_u32(eo_bits, eo_mask) });
     #[cfg(not(backend = "x86"))]
     let eo = u64::from(pext_contiguous(eo_bits, eo_mask));
-    (row * row_mul) | (eo << 9) | eslot
+    (row * row_mul) | (eo << (9 + SHIFT)) | (eslot << SHIFT)
 }
 
 /// hk index of class `class` and edge parts `(msplit, eo11, eslot)`; equals

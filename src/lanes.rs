@@ -578,7 +578,7 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// `pending_move / 3`, kept (no division per resolve: +1.2% when added,
     /// part of m4-micro's +7.7% at 48T).
     pending_face: u8,
-    /// Table index and corner bound of the pending lookup.
+    /// `Solver::index` of the pending lookup: its entry and corner bound.
     pending_index: u64,
     pending_corner_bound: u8,
     /// The pending child's other-side bound, once known.
