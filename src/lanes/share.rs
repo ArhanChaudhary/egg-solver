@@ -1741,8 +1741,149 @@ fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
     lead_word(tag, code, with_twins(group) & children)
 }
 
-/// `lead_of` without AVX-512.
-#[cfg(not(avx512))]
+/// `lead_of` with AVX2: two vectors of 8 and one of the last 2 moves.
+#[cfg(all(backend = "x86", not(avx512)))]
+fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
+    use std::arch::x86_64::{
+        __m256, __m256i, _mm256_and_ps, _mm256_and_si256, _mm256_castps256_ps128,
+        _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_cmpeq_epi32, _mm256_extractf128_ps,
+        _mm256_loadu_ps, _mm256_max_ps, _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_epi32,
+        _mm256_set1_ps, _mm256_setr_epi32, _mm256_setr_ps, _mm_and_ps, _mm_and_si128,
+        _mm_castsi128_ps, _mm_cmp_ps, _mm_cmpeq_epi32, _mm_cvtss_f32, _mm_max_ps, _mm_max_ss,
+        _mm_movehdup_ps, _mm_movehl_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set1_epi32, _mm_set1_ps,
+        _mm_setr_epi32, _mm_setr_ps, _CMP_GE_OQ,
+    };
+    const ODD: f32 = ODD_FACE;
+    let bits = children.cast_signed();
+    // The statistics from move `from` on, weighted, and 0 where the bit of
+    // `select` is not in `children`.
+    // SAFETY (this block and the next): AVX2 is a target feature of this
+    // backend; the loads read moves 0..8 and 8..16.
+    let weigh = |from: usize, weights: __m256, select: __m256i| unsafe {
+        let stats = _mm256_loadu_ps(child_stats.as_ptr().add(from));
+        let chosen = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32(bits), select), select);
+        _mm256_and_ps(_mm256_mul_ps(stats, weights), _mm256_castsi256_ps(chosen))
+    };
+    let (low, middle, high, best) = unsafe {
+        let low = weigh(
+            0,
+            _mm256_setr_ps(1.0, 1.0, 1.0, ODD, ODD, ODD, 1.0, 1.0),
+            _mm256_setr_epi32(1, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7),
+        );
+        let middle = weigh(
+            8,
+            _mm256_setr_ps(1.0, ODD, ODD, ODD, 1.0, 1.0, 1.0, ODD),
+            _mm256_setr_epi32(
+                1 << 8,
+                1 << 9,
+                1 << 10,
+                1 << 11,
+                1 << 12,
+                1 << 13,
+                1 << 14,
+                1 << 15,
+            ),
+        );
+        // (Moves 16 and 17 are on face 5; the upper half is 0.)
+        let last = _mm_setr_ps(child_stats[16], child_stats[17], 0.0, 0.0);
+        let select = _mm_setr_epi32(1 << 16, 1 << 17, 0, 0);
+        let chosen = _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(bits), select), select);
+        let high = _mm_and_ps(_mm_mul_ps(last, _mm_set1_ps(ODD)), _mm_castsi128_ps(chosen));
+        let best = _mm256_max_ps(low, middle);
+        let best = _mm_max_ps(
+            _mm256_castps256_ps128(best),
+            _mm256_extractf128_ps::<1>(best),
+        );
+        let best = _mm_max_ps(best, high);
+        let best = _mm_max_ps(best, _mm_movehl_ps(best, best));
+        let best = _mm_max_ss(best, _mm_movehdup_ps(best));
+        (low, middle, high, _mm_cvtss_f32(best))
+    };
+    let code = super::quantize(best);
+    if code == 0 {
+        return 0;
+    }
+    // (Above 0, as `code` is: the moves not in `children` are below it.)
+    let floor = best * LEAD_SHARE;
+    // SAFETY: as above.
+    let group = unsafe {
+        let wide_floor = _mm256_set1_ps(floor);
+        let low = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(low, wide_floor));
+        let middle = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(middle, wide_floor));
+        let high = _mm_movemask_ps(_mm_cmp_ps::<_CMP_GE_OQ>(high, _mm_set1_ps(floor)));
+        (low | middle << 8 | high << 16).cast_unsigned()
+    };
+    lead_word(tag, code, with_twins(group) & children)
+}
+
+/// `lead_of` with NEON: four vectors of 4 and one of the last 2 moves.
+#[cfg(all(backend = "neon", not(miri)))]
+fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
+    use std::arch::aarch64::{
+        float32x4_t, uint32x4_t, vaddvq_u32, vandq_u32, vcgeq_f32, vcombine_f32, vdup_n_f32,
+        vdupq_n_f32, vdupq_n_u32, vld1_f32, vld1q_f32, vld1q_u32, vmaxq_f32, vmaxvq_f32, vmulq_f32,
+        vorrq_u32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vtstq_u32,
+    };
+    const ODD: f32 = ODD_FACE;
+    // By vector: the weights, and the bits of the moves.
+    static WEIGHTS: [[f32; 4]; 5] = [
+        [1.0, 1.0, 1.0, ODD],
+        [ODD, ODD, 1.0, 1.0],
+        [1.0, ODD, ODD, ODD],
+        [1.0, 1.0, 1.0, ODD],
+        [ODD, ODD, 1.0, 1.0],
+    ];
+    static MOVES: [[u32; 4]; 5] = [
+        [1, 1 << 1, 1 << 2, 1 << 3],
+        [1 << 4, 1 << 5, 1 << 6, 1 << 7],
+        [1 << 8, 1 << 9, 1 << 10, 1 << 11],
+        [1 << 12, 1 << 13, 1 << 14, 1 << 15],
+        [1 << 16, 1 << 17, 0, 0],
+    ];
+    // Vector `i` of statistics, weighted, and 0 where the move is not in
+    // `children`.
+    // SAFETY (this block and the next two): NEON is a target feature of
+    // this backend; the loads read 4 elements of an array of 4, moves 0..16
+    // and 16..18.
+    let weigh = |i: usize, stats: float32x4_t| unsafe {
+        let chosen = vtstq_u32(vdupq_n_u32(children), vld1q_u32(MOVES[i].as_ptr()));
+        let weighted = vmulq_f32(stats, vld1q_f32(WEIGHTS[i].as_ptr()));
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(weighted), chosen))
+    };
+    let (w0, w1, w2, w3, w4, best) = unsafe {
+        let stats = child_stats.as_ptr();
+        let w0 = weigh(0, vld1q_f32(stats));
+        let w1 = weigh(1, vld1q_f32(stats.add(4)));
+        let w2 = weigh(2, vld1q_f32(stats.add(8)));
+        let w3 = weigh(3, vld1q_f32(stats.add(12)));
+        let w4 = weigh(4, vcombine_f32(vld1_f32(stats.add(16)), vdup_n_f32(0.0)));
+        let best = vmaxq_f32(vmaxq_f32(w0, w1), vmaxq_f32(w2, w3));
+        (w0, w1, w2, w3, w4, vmaxvq_f32(vmaxq_f32(best, w4)))
+    };
+    let code = super::quantize(best);
+    if code == 0 {
+        return 0;
+    }
+    // (Above 0, as `code` is: the moves not in `children` are below it.)
+    let floor = best * LEAD_SHARE;
+    // SAFETY: as above.
+    let group = unsafe {
+        let above = |i: usize, weighted: float32x4_t| -> uint32x4_t {
+            vandq_u32(
+                vcgeq_f32(weighted, vdupq_n_f32(floor)),
+                vld1q_u32(MOVES[i].as_ptr()),
+            )
+        };
+        let low = vorrq_u32(above(0, w0), above(1, w1));
+        let high = vorrq_u32(above(2, w2), above(3, w3));
+        // (Every bit is in one lane only: the sum is their union.)
+        vaddvq_u32(vorrq_u32(vorrq_u32(low, high), above(4, w4)))
+    };
+    lead_word(tag, code, with_twins(group) & children)
+}
+
+/// `lead_of` without vectors.
+#[cfg(not(any(backend = "x86", all(backend = "neon", not(miri)))))]
 fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
     let weighted: [f32; 18] = std::array::from_fn(|mv| {
         let weight = if mv / 3 % 2 == 1 { ODD_FACE } else { 1.0 };
