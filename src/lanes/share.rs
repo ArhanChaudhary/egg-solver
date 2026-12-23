@@ -2701,7 +2701,10 @@ impl Worker<'_, '_, false> {
     /// `round_loop` in HTM, alone in its section (see `crate::hot`).
     #[inline(never)]
     #[cfg_attr(
-        all(target_arch = "x86_64", target_os = "linux"),
+        all(
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_os = "linux"
+        ),
         unsafe(link_section = ".text.hot_share")
     )]
     fn rounds(&mut self, solver: &Solver, stop: &AtomicBool, round: &mut u32) -> bool {
