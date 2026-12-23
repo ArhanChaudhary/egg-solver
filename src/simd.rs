@@ -13,6 +13,8 @@
 use crate::cubie::{CubieCube, Move};
 #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
 use std::arch::x86_64::_mm256_mask_blend_epi8;
+#[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+use std::arch::x86_64::_mm256_set1_epi32;
 use std::arch::x86_64::{
     __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
     _mm256_castsi256_si128, _mm256_load_si256, _mm256_min_epu8, _mm256_or_si256, _mm256_set1_epi8,
@@ -454,8 +456,8 @@ impl Cube {
     }
 
     /// `select` by a mask that is all ones (`if_set`) or all zeros
-    /// (`if_clear`). With AVX-512 the mask, e.g. loaded from a table, is the
-    /// blend's mask register as is (no mask computation).
+    /// (`if_clear`): as is, e.g. loaded from a table, it is the blend's mask
+    /// register (AVX-512) or, broadcast, its mask vector (AVX2).
     #[must_use]
     #[inline(always)]
     pub(crate) fn select_mask(mask: u32, if_set: Cube, if_clear: Cube) -> Cube {
@@ -465,7 +467,11 @@ impl Cube {
             Cube(_mm256_mask_blend_epi8(mask, if_clear.0, if_set.0))
         }
         #[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
-        Cube::select(mask != 0, if_set, if_clear)
+        // SAFETY: AVX2 is enabled (the x86 backend requires it).
+        unsafe {
+            let bytes = _mm256_set1_epi32(mask.cast_signed());
+            Cube(_mm256_blendv_epi8(if_clear.0, if_set.0, bytes))
+        }
     }
 
     /// The cube that move `mv`'s child looks up first, for a node with cubes
