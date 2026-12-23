@@ -1433,15 +1433,15 @@ fn build<const QTM: bool, const ALL: bool>(
     // Sorted by the statistics as they are (not copied to the jobs first)?
     // (The serial copy took ~90 us per build; part of l6-share-a's -38.8% -c 1
     // latency at 48T, not measured alone.)
-    let from_atomics =
-        !first && len >= job_len && job_len > 0 && parallel && inner.jobs.len() >= SORT_MIN;
+    let same_jobs = !first && len >= job_len && job_len > 0 && inner.jobs.len() >= SORT_MIN;
     // (No leads and no split iterations in QTM: see the module docs.)
     plan_leads(
         inner,
         first,
-        !QTM && !ALL && job_len == MAX_JOB_LEN && parallel,
-        !QTM && !ALL && from_atomics,
+        !QTM && !ALL && job_len == MAX_JOB_LEN,
+        !QTM && !ALL && same_jobs,
     );
+    let from_atomics = same_jobs && (parallel || inner.split);
     if !first && !from_atomics {
         copy_stats(inner);
     }
@@ -1510,6 +1510,12 @@ fn build<const QTM: bool, const ALL: bool>(
         inner.b.stats_from_atomics = from_atomics;
         start_sort(pool, ctx);
         return true;
+    }
+    if inner.split {
+        // (With this thread's buffers, as below.)
+        sort_alone(inner, own_bufs);
+        finish_build(pool, ctx);
+        return false;
     }
     if inner.sort_by_bounds {
         stats_from_bounds(&mut inner.jobs);
@@ -1937,6 +1943,27 @@ fn start_sort(pool: &Pool, ctx: &Arc<CubeCtx>) {
     open_stage(pool, ctx, ST_KEYS, chunks);
 }
 
+/// The sort of `start_sort` by this thread alone, with its buffers `bufs`: a
+/// split iteration built while no thread waits for work.
+fn sort_alone(inner: &mut Inner, bufs: &mut Bufs) {
+    std::mem::swap(&mut inner.b, bufs);
+    inner.b.stats_from_atomics = true;
+    let mut tasks = sort_setup(inner);
+    let mut stage = ST_KEYS;
+    loop {
+        for task in 0..tasks {
+            // SAFETY: the tasks run one after the other, after `sort_setup`
+            // and the stages before.
+            unsafe { sort_task(inner, stage, task) };
+        }
+        match sort_stage_done(inner, stage) {
+            Some(next) => (stage, tasks) = next,
+            None => break,
+        }
+    }
+    std::mem::swap(&mut inner.b, bufs);
+}
+
 /// Sort key of job `i` in iteration `target` (with the statistic from `stats` if
 /// `from_atomics`), in increasing order: the jobs whose bounds exceed the
 /// iteration (they would be skipped) last, then by decreasing `job_key`
@@ -2108,19 +2135,19 @@ fn run_children(run: u64) -> u32 {
 }
 
 /// Whether the new iteration of `inner` (the cube's first if `first`)
-/// records its jobs' leads (`record`: its jobs have their full length, and
-/// it is built in stages), and whether it is split (`sorted_in_stages`: its
-/// jobs are those of the last iteration, which recorded them). With h11: T = 17 records, T = 18 (the
+/// records its jobs' leads (`record`: its jobs have their full length), and
+/// whether it is split (`same_jobs`: its jobs are those of the last
+/// iteration, which recorded them). With h11: T = 17 records, T = 18 (the
 /// last iteration for 95% of the random states that reach it) is split and
 /// records, T = 19 is split, and so on.
 // Split iterations (c11): -2.9% -c 1 at 48T (7 paired holds, nodes -6.8%;
 // -c 0, bench share and the short sets neutral; 1T neutral).
-fn plan_leads(inner: &mut Inner, first: bool, record: bool, sorted_in_stages: bool) {
+fn plan_leads(inner: &mut Inner, first: bool, record: bool, same_jobs: bool) {
     if first {
         inner.leads_target = 0;
     }
     let has_leads = !inner.leads.is_empty();
-    inner.split = sorted_in_stages && has_leads && inner.leads_target + 1 == inner.target;
+    inner.split = same_jobs && has_leads && inner.leads_target + 1 == inner.target;
     inner.read_tag = lead_tag(inner.tag_base, inner.leads_target);
     inner.record_leads = !first && record && has_leads && inner.phases == 1;
     if inner.record_leads {
@@ -3216,7 +3243,7 @@ where
         loc.iteration_jobs += 1;
         // The job's statistic is the sum of its per-child statistics, as stream
         // mode records them for c7's child ordering (part of c7-childsplit: -6..-8%
-        // nodes in stream mode; share mode keeps whole-job order, not measured here).
+        // nodes in stream mode; share mode orders by them through the leads).
         let inner = loc.ctx.inner();
         let phases = inner.phases;
         if stat && inner.record_leads && sl.lead_children != 0 && sl.lane.stack[0].normal {
