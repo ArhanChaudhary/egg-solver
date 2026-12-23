@@ -390,13 +390,60 @@ fn sum18(stats: &[f32; 18]) -> f32 {
 /// `sum18` without AVX-512: the additions of `_mm512_reduce_add_ps`
 /// (halves, then quarters, ...) in its order, so the same sum to the bit
 /// (job statistics order the search: node counts stay identical).
-#[cfg(not(avx512))]
+#[cfg(all(backend = "x86", not(avx512)))]
 #[inline(always)]
 fn sum18(stats: &[f32; 18]) -> f32 {
+    // SAFETY: AVX is enabled (the x86 backend); the loads are of
+    // `stats[0..8]`, `stats[8..16]`.
+    let low = unsafe {
+        use std::arch::x86_64::{
+            _mm256_add_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_loadu_ps,
+            _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehdup_ps, _mm_movehl_ps,
+        };
+        let stats = stats.as_ptr();
+        let eighths = _mm256_add_ps(_mm256_loadu_ps(stats), _mm256_loadu_ps(stats.add(8)));
+        let quarters = _mm_add_ps(
+            _mm256_castps256_ps128(eighths),
+            _mm256_extractf128_ps::<1>(eighths),
+        );
+        let halves = _mm_add_ps(quarters, _mm_movehl_ps(quarters, quarters));
+        _mm_cvtss_f32(_mm_add_ss(halves, _mm_movehdup_ps(halves)))
+    };
+    low + (stats[16] + stats[17])
+}
+
+/// `sum18` with NEON: the same additions.
+#[cfg(backend = "neon")]
+#[inline(always)]
+fn sum18(stats: &[f32; 18]) -> f32 {
+    // SAFETY: NEON is a target feature of every aarch64 target; the loads
+    // are of `stats[4 * i..4 * i + 4]` for i below 4, and `stats[16..18]`.
+    unsafe {
+        use std::arch::aarch64::{
+            vadd_f32, vaddq_f32, vget_high_f32, vget_low_f32, vld1_f32, vld1q_f32, vpadds_f32,
+        };
+        let stats = stats.as_ptr();
+        let quarter = |i: usize| vld1q_f32(stats.add(4 * i));
+        let quarters = vaddq_f32(
+            vaddq_f32(quarter(0), quarter(2)),
+            vaddq_f32(quarter(1), quarter(3)),
+        );
+        let halves = vadd_f32(vget_low_f32(quarters), vget_high_f32(quarters));
+        vpadds_f32(halves) + vpadds_f32(vld1_f32(stats.add(16)))
+    }
+}
+
+/// `sum18` without SIMD: the same additions.
+#[cfg(any(test, not(any(backend = "x86", backend = "neon"))))]
+#[inline(always)]
+fn sum18_scalar(stats: &[f32; 18]) -> f32 {
     let eighths: [f32; 8] = std::array::from_fn(|i| stats[i] + stats[i + 8]);
     let quarters: [f32; 4] = std::array::from_fn(|i| eighths[i] + eighths[i + 4]);
     (quarters[0] + quarters[2]) + (quarters[1] + quarters[3]) + (stats[16] + stats[17])
 }
+
+#[cfg(not(any(backend = "x86", backend = "neon")))]
+use sum18_scalar as sum18;
 
 /// Bit mask of the moves m with `codes[m] > threshold` (moves 0..16 in one
 /// SSE compare, 16 and 17 apart).
@@ -2432,6 +2479,27 @@ mod tests {
             sort_jobs(&mut got, &mut Vec::new());
             let id = |j: &Job| (j.moves, j.normal_bound, j.stat.to_bits());
             assert!(got.iter().map(id).eq(want.iter().map(id)), "n = {n}");
+        }
+    }
+
+    /// `sum18` is the scalar sum to the bit.
+    #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "random bits")]
+    fn sum18_matches_scalar() {
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..1000 {
+            let stats: [f32; 18] = std::array::from_fn(|_| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                // 0, or 1 to 2 times a power of two up to 2^40.
+                if random.is_multiple_of(5) {
+                    return 0.0;
+                }
+                let exponent = 127 + (random >> 8) as u32 % 41;
+                f32::from_bits(exponent << 23 | (random >> 32) as u32 >> 9)
+            });
+            assert_eq!(sum18(&stats).to_bits(), sum18_scalar(&stats).to_bits());
         }
     }
 }
