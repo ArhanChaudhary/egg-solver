@@ -2,9 +2,10 @@
 //! Same semantics as `v16_scalar` (the reference; the tests run on both).
 
 use std::arch::aarch64::{
-    uint8x16_t, vaddq_u8, vaddv_u8, vandq_u8, vbicq_u8, vbslq_u8, vdupq_n_u8, veorq_u8,
-    vget_high_u8, vget_low_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminq_u8, vorrq_u8, vpaddq_u8,
-    vqtbl1q_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vst1q_u8, vsubq_u8, vtstq_u8,
+    uint8x16_t, uint8x16x2_t, vaddq_u8, vaddv_u8, vandq_u8, vbicq_u8, vbslq_u8, vdupq_n_u8,
+    veorq_u8, vget_high_u8, vget_low_u8, vgetq_lane_u64, vld1q_u8, vmaxvq_u8, vminq_u8, vorrq_u8,
+    vpaddq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_u8, vsliq_n_u8,
+    vst1q_u8, vsubq_u8, vtstq_u8,
 };
 
 /// 16 bytes in a NEON register.
@@ -97,6 +98,24 @@ impl V16 {
     #[must_use]
     pub fn and_not(self, other: V16) -> V16 {
         V16(unsafe { vbicq_u8(self.0, other.0) })
+    }
+
+    /// The bytes of corners as 5-bit indices: the piece in bits 0..3, the
+    /// twist (bits 5..7) in bits 3..5 (bits 3..5 of `self` are ignored).
+    #[inline(always)]
+    #[must_use]
+    pub fn corner_keys(self) -> V16 {
+        // SAFETY: NEON is enabled (this backend).
+        V16(unsafe { vsliq_n_u8::<3>(self.0, vshrq_n_u8::<5>(self.0)) })
+    }
+
+    /// Each byte's entry in the 32 bytes `low`, `high`; 0 for a byte above
+    /// 31 (`tbl` of two registers).
+    #[inline(always)]
+    #[must_use]
+    pub fn index_into(self, low: V16, high: V16) -> V16 {
+        // SAFETY: NEON is enabled (this backend).
+        V16(unsafe { vqtbl2q_u8(uint8x16x2_t(low.0, high.0), self.0) })
     }
 
     /// Each byte shifted left by one bit.
