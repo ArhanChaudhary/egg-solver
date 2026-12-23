@@ -2650,8 +2650,14 @@ fn prefetch<T>(x: &T, write: bool) {
 #[inline(always)]
 unsafe fn joined(locals: &mut [Option<Local>], slot: usize) -> &mut Local {
     debug_assert!(matches!(locals.get(slot), Some(Some(_))));
+    // (Matched, not `as_mut().unwrap_unchecked()`: LLVM forms the optional
+    // pointer as a select first and does not fold it.)
     // SAFETY: the caller's contract.
-    unsafe { locals.get_unchecked_mut(slot).as_mut().unwrap_unchecked() }
+    match unsafe { locals.get_unchecked_mut(slot) } {
+        Some(local) => local,
+        // SAFETY: as above.
+        None => unsafe { std::hint::unreachable_unchecked() },
+    }
 }
 
 /// `joined`, shared.
@@ -2662,7 +2668,11 @@ unsafe fn joined(locals: &mut [Option<Local>], slot: usize) -> &mut Local {
 unsafe fn joined_ref(locals: &[Option<Local>], slot: usize) -> &Local {
     debug_assert!(matches!(locals.get(slot), Some(Some(_))));
     // SAFETY: the caller's contract.
-    unsafe { locals.get_unchecked(slot).as_ref().unwrap_unchecked() }
+    match unsafe { locals.get_unchecked(slot) } {
+        Some(local) => local,
+        // SAFETY: as above.
+        None => unsafe { std::hint::unreachable_unchecked() },
+    }
 }
 
 /// Round `round` is at or after round `other` (wrapping).
