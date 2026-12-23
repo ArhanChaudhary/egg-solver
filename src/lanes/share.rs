@@ -2674,24 +2674,19 @@ fn after(round: u32, other: u32) -> bool {
 /// `current_face` of the child in progress (an X' child relies on the
 /// other-side value noted by its X sibling) and never all of them.
 fn split_moves(todo: u32, current_face: u8) -> Option<u32> {
-    let mut faces = 0u32;
-    for f in 0..6 {
-        if todo & (7 << (3 * f)) != 0 {
-            faces |= 1 << f;
-        }
+    // The faces with moves left, each as its X move's bit.
+    const X_MOVES: u32 = 0b001_001_001_001_001_001;
+    let faces = (todo | todo >> 1 | todo >> 2) & X_MOVES;
+    let mut give = faces & !(1 << (3 * u32::from(current_face)));
+    // Keep the highest `faces / 2` of the others: drop the lowest ones, at
+    // most 3 (of 6 or 5 faces).
+    let drop = give.count_ones() - faces.count_ones() / 2;
+    for dropped in 0..3 {
+        // (Selects: how many faces are left is unpredictable.)
+        give = std::hint::select_unpredictable(dropped < drop, give & give.wrapping_sub(1), give);
     }
-    let mut left = faces.count_ones() / 2;
-    let mut give = 0;
-    for f in (0..6u8).rev() {
-        if left == 0 {
-            break;
-        }
-        if faces & (1 << f) != 0 && f != current_face {
-            give |= todo & (7 << (3 * f));
-            left -= 1;
-        }
-    }
-    (give != 0).then_some(give)
+    let moves = todo & (give * 7);
+    (moves != 0).then_some(moves)
 }
 
 // `Worker::rounds`'s section (see `crate::hot`).
@@ -5425,6 +5420,30 @@ mod tests {
         // The lane finds a solution (whatever its moves are here).
         worker.found(0);
         assert!(!ctx.done.load(Relaxed), "a longer solution was reported");
+    }
+
+    /// `split_moves` gives away the upper half of the faces but the current
+    /// one, for every set of faces.
+    #[test]
+    fn split_moves_gives_the_upper_faces() {
+        let mut rng = crate::cubie::Rng(17);
+        for faces in 0..64u32 {
+            for current in 0..6u8 {
+                let present = |f: u8| faces >> f & 1 != 0;
+                // (1 to 3 moves of each face)
+                let todo = (0..6u8)
+                    .filter(|&f| present(f))
+                    .map(|f| (1 + u32::try_from(rng.below(7)).unwrap()) << (3 * f))
+                    .fold(0, |todo, moves| todo | moves);
+                let want = (0..6u8)
+                    .rev()
+                    .filter(|&f| present(f) && f != current)
+                    .take(faces.count_ones() as usize / 2)
+                    .fold(0, |give, f| give | (todo & 7 << (3 * f)));
+                let got = split_moves(todo, current).unwrap_or(0);
+                assert_eq!(got, want, "{todo:#o} without face {current}");
+            }
+        }
     }
 
     /// The staged sort (its tasks run in any order within a stage) gives
