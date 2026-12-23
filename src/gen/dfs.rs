@@ -127,14 +127,15 @@ fn entry(corners: &Cocsep, c: Cube) -> u64 {
 }
 
 /// The sorted union of the sorted, duplicate-free `parts`, without the
-/// entries that `older` says belong to an earlier level: a merge of the
-/// parts, reported as a progress step (`name`) of one unit per entry read.
+/// entries that `older` says belong to an earlier level (asked once per
+/// entry, in increasing order): a merge of the parts, reported as a progress
+/// step (`name`) of one unit per entry read.
 /// (It took the place of sorting the concatenated parts and then removing
 /// the old entries, which reported nothing for seconds on the last levels
 /// of the quarter-turn prefix in a browser.)
 fn merge_new(
     parts: &[Vec<u64>],
-    older: impl Fn(&u64) -> bool,
+    mut older: impl FnMut(u64) -> bool,
     name: std::fmt::Arguments<'_>,
 ) -> Vec<u64> {
     use std::cmp::Reverse;
@@ -158,7 +159,7 @@ fn merge_new(
         }
         if last != Some(e) {
             last = Some(e);
-            if !older(&e) {
+            if !older(e) {
                 out.push(e);
             }
         }
@@ -215,13 +216,26 @@ impl Prefix {
                 out.dedup();
                 out
             })?;
-            // Neighbours of depth d - 1 are at depth d - 2, d - 1 or d.
-            let older = |e: &u64| {
-                let lower = usize::from(d.saturating_sub(2));
-                levels
-                    .iter()
-                    .skip(lower)
-                    .any(|l| l.binary_search(e).is_ok())
+            // Neighbours of depth d - 1 are at depth d - 2, d - 1 or d. (The
+            // entries asked for increase: what is left of each level from
+            // the last one on.)
+            let mut ahead: Vec<&[u64]> = levels
+                .iter()
+                .skip(usize::from(d.saturating_sub(2)))
+                .map(Vec::as_slice)
+                .collect();
+            let older = move |e: u64| {
+                let mut found = false;
+                for level in &mut ahead {
+                    while let [first, rest @ ..] = *level {
+                        if *first >= e {
+                            break;
+                        }
+                        *level = rest;
+                    }
+                    found |= level.first() == Some(&e);
+                }
+                found
             };
             let next = merge_new(&parts, older, format_args!("prefix merge {d} of {depth}"));
             if verbose {
