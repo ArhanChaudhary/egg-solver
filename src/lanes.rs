@@ -185,6 +185,30 @@ struct Job {
     stat: f32,
 }
 
+/// A lookup of `Lane::extend_jobs`: the table entry, and which bytes of the
+/// new jobs get its value (the bound of a job, twice the same if it is not
+/// shared with a sibling).
+#[derive(Clone, Copy, Default)]
+struct PendingBound {
+    slots: [usize; 2],
+    index: u64,
+    corner_bound: u8,
+}
+
+impl PendingBound {
+    /// # Safety
+    /// The slots are bounds of initialized jobs from `jobs` on, which nothing
+    /// else refers to.
+    #[inline(always)]
+    unsafe fn resolve(self, solver: &Solver, jobs: *mut Job) {
+        let value = solver.value(self.index, self.corner_bound);
+        for slot in self.slots {
+            // SAFETY: the caller's contract.
+            unsafe { jobs.cast::<u8>().add(slot).write(value) };
+        }
+    }
+}
+
 /// Face weight compensating for D/L/B prefixes having fewer continuations.
 #[inline(always)]
 fn job_weight(job: &Job) -> f32 {
@@ -745,13 +769,14 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// bounds.
     fn extend_jobs(&mut self, solver: &Solver) {
         // Bounds of the new jobs: lookups are prefetched and resolved LAG
-        // lookups later (`pending` is a ring of (bound slot, index, corner
-        // bound); slot 2i is job i's normal bound, 2i + 1 its inverse one).
-        // Only X children need an inverse lookup: X2 keeps the parent's
-        // inverse coset (`inverse_bound` is inherited by the copy) and X'
-        // shares the X sibling's (see `Node::twin_values`). (Part of
-        // m2-jobs' +4.3% at 48T when added.)
+        // lookups later (`pending` is a ring). Only X children need an
+        // inverse lookup: X2 keeps the parent's inverse coset
+        // (`inverse_bound` is inherited by the copy) and X' shares the X
+        // sibling's (see `Node::twin_values`). (Part of m2-jobs' +4.3% at
+        // 48T when added.)
         const LAG: usize = 48;
+        const NORMAL: usize = std::mem::offset_of!(Job, normal_bound);
+        const INVERSE: usize = std::mem::offset_of!(Job, inverse_bound);
         // Symmetric start (`symstart`): children equivalent to earlier ones
         // are left out (x-h48's symmetric test positions in stream mode, 8
         // threads: -96.6% nodes, 28.9x solves/s). (With a filter, an X'
@@ -759,19 +784,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // own inverse bound.)
         let filter = self.run_state.sym_filter;
         let filtered = filter.is_active();
+        // From an X child to its X' sibling (faces are whole).
+        let to_twin = if filtered { 0 } else { 2 * size_of::<Job>() };
         let mut extended = std::mem::take(&mut self.jobs_tmp);
         extended.clear();
         extended.reserve(self.jobs.len() * 15);
-        let mut pending = [(0usize, 0u64, 0u8); 64];
+        let mut pending = [PendingBound::default(); 64];
         let (mut head, mut tail) = (0, 0);
-        let resolve = |extended: &mut Vec<Job>, (slot, index, corner_bound): (usize, u64, u8)| {
-            let value = solver.value(index, corner_bound);
-            if slot.is_multiple_of(2) {
-                extended[slot / 2].normal_bound = value;
-            } else {
-                extended[slot / 2].inverse_bound = value;
-            }
-        };
         for job in &self.jobs {
             let (cube, inverse) = self.job_cubes(job);
             let mut todo = if job.len == 0 {
@@ -779,43 +798,61 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             } else {
                 ALLOWED_AFTER[(job.moves[job.len as usize - 1] / 3) as usize]
             };
+            // (A job to extend has at most 3 moves.)
+            let len = usize::from(job.len) & 3;
+            let mut position = extended.len();
+            extended.reserve(todo.count_ones() as usize);
+            let base = extended.as_mut_ptr();
             while let Some(mv) = Move::lowest(todo) {
                 todo ^= todo.isolate_lowest_one();
-                let mut child = *job;
-                child.moves[child.len as usize] = mv as u8;
-                child.len += 1;
-                child.cost += move_cost(QTM, mv as u8);
-                if filtered && !filter.keep(&child.moves[..usize::from(child.len)]) {
+                // (Made in its place: a copy on the stack, written by the
+                // byte, would have to be read back whole.)
+                // SAFETY: there is room for a child per move of this parent.
+                let child = unsafe {
+                    base.add(position).write(*job);
+                    &mut *base.add(position)
+                };
+                child.moves[len] = mv as u8;
+                child.len = job.len + 1;
+                child.cost = job.cost + move_cost(QTM, mv as u8);
+                if filtered && !filter.keep(&child.moves[..=len]) {
                     continue;
                 }
-                let position = extended.len();
-                extended.push(child);
+                let at = position * size_of::<Job>();
+                position += 1;
                 let (index, corner_bound) = solver.index(cube.apply_move(mv));
                 solver.prefetch(index);
-                pending[head % 64] = (2 * position, index, corner_bound);
+                pending[head % 64] = PendingBound {
+                    slots: [at + NORMAL; 2],
+                    index,
+                    corner_bound,
+                };
                 head += 1;
                 if mv.index().is_multiple_of(3) || filtered {
                     let (index, corner_bound) = solver.index(inverse.premove_inverse(mv));
                     solver.prefetch(index);
-                    pending[head % 64] = (2 * position + 1, index, corner_bound);
+                    pending[head % 64] = PendingBound {
+                        slots: [at + INVERSE, at + INVERSE + to_twin],
+                        index,
+                        corner_bound,
+                    };
                     head += 1;
                 }
                 while head - tail > LAG {
-                    resolve(&mut extended, pending[tail % 64]);
+                    // SAFETY: the slots are of jobs written above: an X'
+                    // child comes two lookups after its X sibling's.
+                    unsafe { pending[tail % 64].resolve(solver, base) };
                     tail += 1;
                 }
             }
+            // SAFETY: the jobs up to `position` are written.
+            unsafe { extended.set_len(position) };
         }
+        let base = extended.as_mut_ptr();
         while tail < head {
-            resolve(&mut extended, pending[tail % 64]);
+            // SAFETY: the slots are of jobs of `extended`.
+            unsafe { pending[tail % 64].resolve(solver, base) };
             tail += 1;
-        }
-        // X' follows its X sibling two places earlier (faces are whole).
-        for i in 0..if filtered { 0 } else { extended.len() } {
-            let job = &extended[i];
-            if job.moves[job.len as usize - 1] % 3 == 2 {
-                extended[i].inverse_bound = extended[i - 2].inverse_bound;
-            }
         }
         if filtered {
             filter.dedup(
@@ -2396,6 +2433,46 @@ mod tests {
             assert_eq!(codes[mv], want, "move {mv}");
         }
         assert!(codes[0] > 0 && codes[16] == UNSEEN_CODE + 1 && codes[7] == 0);
+    }
+
+    /// The jobs that `extend_jobs` makes have the bounds of their cubes, also
+    /// where a lookup is shared, with and without a symmetric start.
+    #[test]
+    fn extended_jobs_have_their_bounds() {
+        let corners = crate::tables::Cocsep::truncated(4);
+        let table = crate::tables::H48Table::zeroed(0, 2);
+        let solver = Solver::new(&corners, &table);
+        let bound = |cube| {
+            let (index, corner_bound) = solver.index(cube);
+            solver.value(index, corner_bound)
+        };
+        let random = CubieCube::random(&mut crate::cubie::Rng(41));
+        let turned = CubieCube::SOLVED.apply_moves(&[Move::U as u8]).unwrap();
+        for (state, symmetric) in [(random, false), (turned, true)] {
+            let mut lane = Lane::<false>::new();
+            lane.root = Cube::from_cubie(&state);
+            lane.root_inverse = lane.root.inverse();
+            lane.run_state.sym_filter = SymFilter::new(lane.root, lane.root_inverse);
+            assert_eq!(lane.run_state.sym_filter.is_active(), symmetric);
+            lane.jobs = vec![Job {
+                moves: [0; 4],
+                len: 0,
+                cost: 0,
+                normal_bound: 0,
+                inverse_bound: bound(lane.root_inverse),
+                stat: 0.0,
+            }];
+            for len in 1..=2 {
+                lane.extend_jobs(&solver);
+                assert!(symmetric || lane.jobs.len() == [18, 243][len - 1]);
+                for job in &lane.jobs {
+                    assert_eq!(usize::from(job.len), len);
+                    let (cube, inverse) = lane.job_cubes(job);
+                    assert_eq!(job.normal_bound, bound(cube), "{:?}", job.moves);
+                    assert_eq!(job.inverse_bound, bound(inverse), "{:?}", job.moves);
+                }
+            }
+        }
     }
 
     #[test]
