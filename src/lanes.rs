@@ -504,17 +504,19 @@ pub(crate) const STAT_PAIRS: [f32; 256] = {
     pairs
 };
 
-/// Which lookup of the pending child a lane waits for. (Encoded so that the
-/// phase of a new lookup is the `other_first` flag: +1.7% when added, part
-/// of m4-micro's +7.7% at 48T.)
+/// Which lookup of the pending child a lane waits for. (Set without a branch
+/// on the move kind: +1.7% when added, part of m4-micro's +7.7% at 48T.)
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 enum Phase {
     /// Waiting for the lookup of the moved side.
-    WaitMoved = 0,
+    WaitMoved,
     /// Waiting for the lookup of the non-moved side.
-    WaitOther = 1,
+    WaitOther,
 }
+
+/// `Lane::pending_other_bound` while the other side's lookup is in flight
+/// (`Phase::WaitOther`). Bounds are below 16: bit 7 tells the phase.
+const OTHER_PENDING: u8 = 0xFF;
 
 /// Stream mode's run state of a lane (see `Lane::start_iteration`).
 struct RunState {
@@ -569,7 +571,6 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// The path: `stack[0]` is the job root, `stack[depth]` the top node.
     stack: [Node; MAXD],
     depth: usize,
-    phase: Phase,
     /// The pending child of the top node (its lookup is in flight): its
     /// cube on the side looked up first (the other side for an X move, else
     /// the moved side; the other cube is computed only if needed) and move.
@@ -581,7 +582,8 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// Table index and corner bound of the pending lookup.
     pending_index: u64,
     pending_corner_bound: u8,
-    /// The pending child's other-side bound, once known.
+    /// The pending child's other-side bound, or `OTHER_PENDING` while that
+    /// is what the lookup is for (see `phase`).
     pending_other_bound: u8,
     /// Statistic of the last finished job (`Lane::shared` lanes).
     job_stat: f32,
@@ -659,7 +661,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             target: 0,
             stack: [node; MAXD],
             depth: 0,
-            phase: Phase::WaitMoved,
             pending_cube: Cube::solved(),
             pending_move: 0,
             pending_face: 0,
@@ -1574,6 +1575,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // The select: part of m3-hht's +3.5% at 48T.)
             let other_bound = std::hint::select_unpredictable(half, other_side_bound, twin);
             debug_assert!(other_first || other_bound <= child_remaining);
+            let other_bound =
+                std::hint::select_unpredictable(other_first, OTHER_PENDING, other_bound);
             // The pending child's fields and the node count are written
             // before the index, so that they are not live across it (the
             // hot loop is short of registers); a child pruned by its corner
@@ -1582,11 +1585,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // SAFETY: `mv < 18` (the same table byte as `face`).
             self.pending_face = unsafe { *HOT_TABLES.move_face.get_unchecked(mv) };
             self.pending_other_bound = other_bound;
-            self.phase = if other_first {
-                Phase::WaitOther
-            } else {
-                Phase::WaitMoved
-            };
             self.stats.nodes += nodes;
             nodes = 0;
             let (index, corner_bound) = solver.index(looked_up);
@@ -1678,6 +1676,16 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         unsafe { self.stack.get_unchecked_mut(self.depth) }.skip |= 4 << mv;
     }
 
+    /// Which lookup is pending.
+    #[inline(always)]
+    fn phase(&self) -> Phase {
+        if self.pending_other_bound >= 0x80 {
+            Phase::WaitOther
+        } else {
+            Phase::WaitMoved
+        }
+    }
+
     /// The pending lookup's value. Loaded before the phase dispatch, whose
     /// mispredicts then do not delay it (part of m3-hht's +3.5% at 48T).
     #[inline(always)]
@@ -1732,7 +1740,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_index = index;
         self.pending_corner_bound = corner_bound;
         solver.prefetch(index);
-        self.phase = Phase::WaitMoved;
         true
     }
 
@@ -1841,7 +1848,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.pending_index = index;
         self.pending_corner_bound = corner_bound;
         solver.prefetch(index);
-        self.phase = Phase::WaitOther;
+        self.pending_other_bound = OTHER_PENDING;
         Step::Pending
     }
 
@@ -2221,7 +2228,7 @@ pub fn run_lanes_metric<const QTM: bool>(
         // SAFETY: `n_active <= lanes.len()`.
         for lane in unsafe { lanes.get_unchecked_mut(..n_active) } {
             let value = lane.pending_value(solver);
-            let outcome = match lane.phase {
+            let outcome = match lane.phase() {
                 Phase::WaitOther => {
                     if lane.resolve_other(value, solver) {
                         continue;
