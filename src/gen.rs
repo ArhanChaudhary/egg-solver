@@ -119,6 +119,190 @@ fn lower_derived(words: &[AtomicU64], index: u64, code: u64, depth: u64) {
     lower_group_min(words, w, depth);
 }
 
+/// `entry_low_bits` of the words of a row (word 0 has a group minimum in its
+/// lowest 4 bits, as every second word; slot 511 is not an entry).
+const EVEN_WORD: u64 = 0x5555_5555_5555_5550;
+const ODD_WORD: u64 = 0x5555_5555_5555_5555;
+const LAST_WORD: u64 = 0x1555_5555_5555_5555;
+
+/// Whether a row has an entry of code `CODE`: 1 (frontier) or 3 (unvisited).
+/// (The loads are in `asm!`: other threads may lower codes meanwhile, which
+/// is a race for a vector load of the compiler's. Each byte, and so each
+/// code, is loaded whole.)
+#[cfg(all(backend = "neon", not(miri)))]
+#[inline(always)]
+fn row_has<const CODE: u64>(row: &[AtomicU64; WORDS_PER_ROW]) -> bool {
+    use std::arch::aarch64::{
+        uint64x2_t, vandq_u64, vbicq_u64, vld1q_u64, vmaxvq_u32, vorrq_u64, vreinterpretq_u32_u64,
+        vshrq_n_u64,
+    };
+    let (x0, x1, x2, x3, x4, x5, x6, x7): (
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+        uint64x2_t,
+    );
+    // SAFETY: reads the 128 bytes of `row`; NEON is a target feature of this
+    // backend.
+    unsafe {
+        std::arch::asm!(
+            "ldp {x0:q}, {x1:q}, [{row}]",
+            "ldp {x2:q}, {x3:q}, [{row}, #32]",
+            "ldp {x4:q}, {x5:q}, [{row}, #64]",
+            "ldp {x6:q}, {x7:q}, [{row}, #96]",
+            row = in(reg) row.as_ptr(),
+            x0 = out(vreg) x0,
+            x1 = out(vreg) x1,
+            x2 = out(vreg) x2,
+            x3 = out(vreg) x3,
+            x4 = out(vreg) x4,
+            x5 = out(vreg) x5,
+            x6 = out(vreg) x6,
+            x7 = out(vreg) x7,
+            options(nostack, preserves_flags, readonly),
+        );
+        let found = |x: uint64x2_t| {
+            let high = vshrq_n_u64::<1>(x);
+            if CODE == 1 {
+                vbicq_u64(x, high)
+            } else {
+                vandq_u64(x, high)
+            }
+        };
+        let either = |a, b| vorrq_u64(found(a), found(b));
+        let low = vorrq_u64(either(x0, x1), either(x2, x3));
+        let high = vorrq_u64(either(x4, x5), found(x6));
+        let most = vandq_u64(
+            vorrq_u64(low, high),
+            vld1q_u64([EVEN_WORD, ODD_WORD].as_ptr()),
+        );
+        let last = vandq_u64(found(x7), vld1q_u64([EVEN_WORD, LAST_WORD].as_ptr()));
+        vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(most, last))) != 0
+    }
+}
+
+/// `row_has` with AVX-512.
+#[cfg(all(avx512, not(miri)))]
+#[inline(always)]
+fn row_has<const CODE: u64>(row: &[AtomicU64; WORDS_PER_ROW]) -> bool {
+    use std::arch::x86_64::{
+        __m512i, _mm512_and_si512, _mm512_andnot_si512, _mm512_or_si512, _mm512_setr_epi64,
+        _mm512_srli_epi64, _mm512_test_epi64_mask,
+    };
+    const EVEN: i64 = EVEN_WORD.cast_signed();
+    const ODD: i64 = ODD_WORD.cast_signed();
+    const LAST: i64 = LAST_WORD.cast_signed();
+    let (low, high): (__m512i, __m512i);
+    // SAFETY: reads the 128 bytes of `row`; AVX-512 is a target feature
+    // (`cfg(avx512)`).
+    unsafe {
+        std::arch::asm!(
+            "vmovdqu64 {low}, zmmword ptr [{row}]",
+            "vmovdqu64 {high}, zmmword ptr [{row} + 64]",
+            row = in(reg) row.as_ptr(),
+            low = out(zmm_reg) low,
+            high = out(zmm_reg) high,
+            options(nostack, preserves_flags, readonly),
+        );
+        let found = |x: __m512i| {
+            let upper = _mm512_srli_epi64::<1>(x);
+            if CODE == 1 {
+                _mm512_andnot_si512(upper, x)
+            } else {
+                _mm512_and_si512(upper, x)
+            }
+        };
+        let entries = _mm512_setr_epi64(EVEN, ODD, EVEN, ODD, EVEN, ODD, EVEN, ODD);
+        let last_entries = _mm512_setr_epi64(EVEN, ODD, EVEN, ODD, EVEN, ODD, EVEN, LAST);
+        let all = _mm512_or_si512(
+            _mm512_and_si512(found(low), entries),
+            _mm512_and_si512(found(high), last_entries),
+        );
+        _mm512_test_epi64_mask(all, all) != 0
+    }
+}
+
+/// `row_has` with AVX2.
+#[cfg(all(backend = "x86", not(avx512), not(miri)))]
+#[inline(always)]
+fn row_has<const CODE: u64>(row: &[AtomicU64; WORDS_PER_ROW]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_or_si256, _mm256_setr_epi64x,
+        _mm256_srli_epi64, _mm256_testz_si256,
+    };
+    const EVEN: i64 = EVEN_WORD.cast_signed();
+    const ODD: i64 = ODD_WORD.cast_signed();
+    const LAST: i64 = LAST_WORD.cast_signed();
+    let (x0, x1, x2, x3): (__m256i, __m256i, __m256i, __m256i);
+    // SAFETY: reads the 128 bytes of `row`; AVX2 is a target feature of this
+    // backend.
+    unsafe {
+        std::arch::asm!(
+            "vmovdqu {x0}, ymmword ptr [{row}]",
+            "vmovdqu {x1}, ymmword ptr [{row} + 32]",
+            "vmovdqu {x2}, ymmword ptr [{row} + 64]",
+            "vmovdqu {x3}, ymmword ptr [{row} + 96]",
+            row = in(reg) row.as_ptr(),
+            x0 = out(ymm_reg) x0,
+            x1 = out(ymm_reg) x1,
+            x2 = out(ymm_reg) x2,
+            x3 = out(ymm_reg) x3,
+            options(nostack, preserves_flags, readonly),
+        );
+        let found = |x: __m256i| {
+            let upper = _mm256_srli_epi64::<1>(x);
+            if CODE == 1 {
+                _mm256_andnot_si256(upper, x)
+            } else {
+                _mm256_and_si256(upper, x)
+            }
+        };
+        let most = _mm256_or_si256(_mm256_or_si256(found(x0), found(x1)), found(x2));
+        let all = _mm256_or_si256(
+            _mm256_and_si256(most, _mm256_setr_epi64x(EVEN, ODD, EVEN, ODD)),
+            _mm256_and_si256(found(x3), _mm256_setr_epi64x(EVEN, ODD, EVEN, LAST)),
+        );
+        _mm256_testz_si256(all, all) == 0
+    }
+}
+
+/// `row_has` without vectors.
+#[cfg(any(miri, not(any(backend = "x86", backend = "neon"))))]
+#[inline(always)]
+fn row_has<const CODE: u64>(row: &[AtomicU64; WORDS_PER_ROW]) -> bool {
+    let entries = |w: usize| match w {
+        15 => LAST_WORD,
+        _ if w % 2 == 0 => EVEN_WORD,
+        _ => ODD_WORD,
+    };
+    let found = row.iter().enumerate().fold(0, |found, (w, word)| {
+        let bits = word.load(Relaxed);
+        let high = if CODE == 1 { !(bits >> 1) } else { bits >> 1 };
+        found | (bits & high & entries(w))
+    });
+    found != 0
+}
+
+/// The words `first..end` (whole rows) and their indices, without the rows
+/// that have no entry of code `CODE` (`row_has`).
+#[inline(always)]
+fn words_with<const CODE: u64>(
+    words: &[AtomicU64],
+    first: usize,
+    end: usize,
+) -> impl Iterator<Item = (u64, &AtomicU64)> {
+    let rows = words[first..end].as_chunks::<WORDS_PER_ROW>().0;
+    (first as u64..)
+        .step_by(WORDS_PER_ROW)
+        .zip(rows)
+        .filter(|(_, row)| row_has::<CODE>(row))
+        .flat_map(|(w, row)| (w..).zip(row))
+}
+
 impl Generator<'_> {
     /// Call `f` with the index of `cube` and all indices equivalent to it by
     /// the self-symmetries of its corner class (the same coset, stored once
@@ -287,7 +471,7 @@ impl Generator<'_> {
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
     /// words `first..end` as new (code 2).
     fn expand_forward(&self, words: &[AtomicU64], first: usize, end: usize) {
-        for (w, word) in (first as u64..).zip(&words[first..end]) {
+        for (w, word) in words_with::<1>(words, first, end) {
             let bits = word.load(Relaxed);
             let mask = entry_low_bits(w);
             let lo = bits & mask;
@@ -334,7 +518,7 @@ impl Generator<'_> {
                 }
             }
         };
-        for (w, word) in (first as u64..).zip(&words[first..end]) {
+        for (w, word) in words_with::<3>(words, first, end) {
             let bits = word.load(Relaxed);
             let mut unvisited = bits & (bits >> 1) & entry_low_bits(w); // code 3
             while unvisited != 0 {
@@ -410,4 +594,28 @@ fn table_words(k: u32) -> Result<usize, TableError> {
 #[inline(always)]
 fn reduce_index(index: u64, k: u32, dk: u32) -> u64 {
     ((index >> (k - dk)) & !0x1FF) | (index & 0x1FF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `row_has` finds a code in every entry's slot, and nowhere else.
+    #[test]
+    fn row_has_finds_entries_only() {
+        for background in [0, 2 * ODD_WORD] {
+            for slot in 0..512u64 {
+                for code in 0..4 {
+                    let row: [AtomicU64; WORDS_PER_ROW] =
+                        std::array::from_fn(|_| AtomicU64::new(background));
+                    let (w, shift) = entry_position(slot);
+                    let bits = background & !(3 << shift) | code << shift;
+                    row[w].store(bits, Relaxed);
+                    let is_entry = entry_low_bits(w as u64) >> shift & 1 != 0;
+                    assert_eq!(row_has::<1>(&row), is_entry && code == 1, "{slot} {code}");
+                    assert_eq!(row_has::<3>(&row), is_entry && code == 3, "{slot} {code}");
+                }
+            }
+        }
+    }
 }
