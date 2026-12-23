@@ -343,23 +343,134 @@ fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
         let code = _mm_mask_mov_epi8(code, !seen & children_low, unseen);
         _mm_storeu_si128(codes.as_mut_ptr().cast::<__m128i>(), code);
     }
-    // (moves 16 and 17 are on face 5)
     for mv in 16..18 {
-        let code = quantize(stats[mv]);
-        let code = if code == 0 && children >> mv & 1 != 0 {
-            UNSEEN_CODE
-        } else {
-            code
-        };
-        codes[mv] = code.saturating_add(u8::from(code != 0));
+        codes[mv] = quantize_face5(stats[mv], children >> mv & 1 != 0);
     }
     codes
 }
 
-/// `quantize18` without AVX-512 (the same codes).
-#[cfg(not(avx512))]
+/// The code of `quantize18` for moves 16 and 17 (on face 5).
+#[cfg(any(backend = "x86", backend = "neon"))]
+#[inline(always)]
+fn quantize_face5(stat: f32, child: bool) -> u8 {
+    let code = quantize(stat);
+    let code = if code == 0 && child {
+        UNSEEN_CODE
+    } else {
+        code
+    };
+    code.saturating_add(u8::from(code != 0))
+}
+
+/// `quantize18` with AVX2 (the same codes).
+#[cfg(all(backend = "x86", not(avx512)))]
+#[inline(always)]
+#[expect(clippy::cast_ptr_alignment, reason = "unaligned store")]
+fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
+    let mut codes = [0u8; 18];
+    // SAFETY: AVX2 is enabled (the x86 backend); the loads are of
+    // `stats[0..8]` and `stats[8..16]`, the store to `codes[0..16]`.
+    unsafe {
+        use std::arch::x86_64::{
+            __m128i, _mm256_castps_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
+            _mm256_loadu_ps, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+            _mm256_srli_epi32, _mm256_sub_epi32, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128,
+            _mm_blendv_epi8, _mm_cmpeq_epi8, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi64x,
+            _mm_set1_epi8, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
+        };
+        let steps = |first: usize| {
+            _mm256_sub_epi32(
+                _mm256_srli_epi32::<21>(_mm256_castps_si256(_mm256_loadu_ps(
+                    stats.as_ptr().add(first),
+                ))),
+                _mm256_set1_epi32(127 * 4),
+            )
+        };
+        // (Both packs saturate at 0, the second at 255; the first
+        // interleaves the 128-bit halves.)
+        let code =
+            _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(steps(0), steps(8)));
+        let code = _mm_packus_epi16(
+            _mm256_castsi256_si128(code),
+            _mm256_extracti128_si256::<1>(code),
+        );
+        let odd_faces = _mm_setr_epi8(0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1);
+        // Byte m is all ones if move m is in `children`.
+        #[expect(clippy::cast_possible_truncation, reason = "moves 0..16")]
+        let bytes = _mm_shuffle_epi8(
+            _mm_set1_epi16(children as i16),
+            _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+        );
+        let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+        let child = _mm_cmpeq_epi8(_mm_and_si128(bytes, bits), bits);
+        let unseen = _mm_add_epi8(_mm_set1_epi8(UNSEEN_CODE.cast_signed()), odd_faces);
+        let code = _mm_blendv_epi8(
+            _mm_adds_epu8(code, odd_faces),
+            _mm_and_si128(child, unseen),
+            _mm_cmpeq_epi8(code, _mm_setzero_si128()),
+        );
+        _mm_storeu_si128(codes.as_mut_ptr().cast::<__m128i>(), code);
+    }
+    for mv in 16..18 {
+        codes[mv] = quantize_face5(stats[mv], children >> mv & 1 != 0);
+    }
+    codes
+}
+
+/// `quantize18` with NEON (the same codes).
+#[cfg(backend = "neon")]
 #[inline(always)]
 fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
+    const ODD_FACES: [u8; 16] = [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1];
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let mut codes = [0u8; 18];
+    // SAFETY: NEON is a target feature of every aarch64 target; the loads
+    // are of `stats[4 * i..4 * i + 4]` for i below 4 and of the constants,
+    // the store to `codes[0..16]`.
+    unsafe {
+        use std::arch::aarch64::{
+            vaddq_u8, vandq_u8, vbslq_u8, vcombine_u8, vdup_n_u8, vdupq_n_u32, vdupq_n_u8,
+            vld1q_f32, vld1q_u8, vqaddq_u8, vqmovn_high_u16, vqmovn_high_u32, vqmovn_u16,
+            vqmovn_u32, vqsubq_u32, vreinterpretq_u32_f32, vshrq_n_u32, vst1q_u8, vtstq_u8,
+        };
+        let steps = |i: usize| {
+            vqsubq_u32(
+                vshrq_n_u32::<21>(vreinterpretq_u32_f32(vld1q_f32(stats.as_ptr().add(4 * i)))),
+                vdupq_n_u32(127 * 4),
+            )
+        };
+        let code = vqmovn_high_u16(
+            vqmovn_u16(vqmovn_high_u32(vqmovn_u32(steps(0)), steps(1))),
+            vqmovn_high_u32(vqmovn_u32(steps(2)), steps(3)),
+        );
+        let odd_faces = vld1q_u8(ODD_FACES.as_ptr());
+        // Byte m is all ones if move m is in `children`.
+        let [low, high, _, _] = children.to_le_bytes();
+        let child = vtstq_u8(
+            vcombine_u8(vdup_n_u8(low), vdup_n_u8(high)),
+            vld1q_u8(BITS.as_ptr()),
+        );
+        let unseen = vaddq_u8(vdupq_n_u8(UNSEEN_CODE), odd_faces);
+        let code = vbslq_u8(
+            vtstq_u8(code, code),
+            vqaddq_u8(code, odd_faces),
+            vandq_u8(child, unseen),
+        );
+        vst1q_u8(codes.as_mut_ptr(), code);
+    }
+    for mv in 16..18 {
+        codes[mv] = quantize_face5(stats[mv], children >> mv & 1 != 0);
+    }
+    codes
+}
+
+#[cfg(not(any(backend = "x86", backend = "neon")))]
+use quantize18_scalar as quantize18;
+
+/// `quantize18` without SIMD (the same codes).
+#[cfg(any(test, not(any(backend = "x86", backend = "neon"))))]
+#[inline(always)]
+fn quantize18_scalar(stats: &[f32; 18], children: u32) -> [u8; 18] {
     std::array::from_fn(|mv| {
         let code = quantize(stats[mv]);
         let code = if code == 0 && children >> mv & 1 != 0 {
@@ -2396,6 +2507,35 @@ mod tests {
             assert_eq!(codes[mv], want, "move {mv}");
         }
         assert!(codes[0] > 0 && codes[16] == UNSEEN_CODE + 1 && codes[7] == 0);
+    }
+
+    /// `quantize18` gives the scalar codes: statistics of 0, below 1, and up
+    /// to above the largest code.
+    #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "random bits")]
+    fn quantize18_matches_scalar() {
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for _ in 0..10_000 {
+            let stats: [f32; 18] = std::array::from_fn(|_| {
+                let bits = next();
+                if bits.is_multiple_of(4) {
+                    return 0.0;
+                }
+                let exponent = 120 + (bits >> 8) as u32 % 80;
+                f32::from_bits(exponent << 23 | (bits >> 32) as u32 >> 9)
+            });
+            let children = next() as u32 & ALL_MOVES;
+            assert_eq!(
+                quantize18(&stats, children),
+                quantize18_scalar(&stats, children)
+            );
+        }
     }
 
     #[test]
