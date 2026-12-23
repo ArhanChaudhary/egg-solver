@@ -677,8 +677,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// The cube and inverse after a job's moves.
     #[inline(always)]
     fn job_cubes(&self, job: &Job) -> (Cube, Cube) {
-        let mut cube = self.root;
-        let mut inverse = self.root_inverse;
+        Self::job_cubes_from(self.root, self.root_inverse, job)
+    }
+
+    /// `job_cubes` of the cube `cube` with the inverse `inverse`.
+    #[inline(always)]
+    fn job_cubes_from(mut cube: Cube, mut inverse: Cube, job: &Job) -> (Cube, Cube) {
         for i in 0..job.len as usize {
             let mv = job.moves[i & 3] as usize;
             // SAFETY: job moves are moves (below 18).
@@ -1270,7 +1274,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     }
 
     /// Set up the root node of the next feasible job starting at `job_pos`.
-    /// Returns false if the iteration is exhausted.
+    /// Returns false if the iteration is exhausted. (Out of line: it runs once
+    /// per job.)
+    #[inline(never)]
     fn setup_job(&mut self) -> bool {
         while self.job_pos < self.jobs.len() {
             // SAFETY: `job_pos < jobs.len()`.
@@ -1361,6 +1367,62 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             return true;
         }
         false
+    }
+
+    /// `setup_job` for a `shared` lane, whose one job is given: set up the
+    /// root node of `job` of the cube `root` for solution length `target`.
+    /// Returns false, with the lane as it was, if the job is infeasible.
+    /// (`job` is read where it is and copied to the lane's slot whole:
+    /// reading it back from the slot would wait for the stores.)
+    ///
+    /// # Safety
+    /// `jobs` is not empty.
+    #[inline(always)]
+    unsafe fn setup_shared(
+        &mut self,
+        job: &Job,
+        root: Cube,
+        root_inverse: Cube,
+        target: u8,
+    ) -> bool {
+        debug_assert!(self.shared && self.run_state.current_job == 0 && !self.run_state.full);
+        // (At least 0: a job is no longer than its iteration's target.)
+        let remaining_depth = target - if QTM { job.cost } else { job.len };
+        if job.normal_bound.max(job.inverse_bound) > remaining_depth
+            || (QTM && usize::from(remaining_depth) >= MAXD)
+        {
+            return false;
+        }
+        let (cube, inverse) = Self::job_cubes_from(root, root_inverse, job);
+        if job.len > 0 && cube.is_solved() {
+            return false;
+        }
+        let mut normal_moves = moves_after(job);
+        let mut inverse_moves = ALL_MOVES;
+        if tight::<QTM>(job.inverse_bound, remaining_depth) {
+            normal_moves &= QUARTER_TURNS;
+        }
+        if tight::<QTM>(job.normal_bound, remaining_depth) {
+            inverse_moves &= QUARTER_TURNS;
+        }
+        // SAFETY: the caller's contract; the slot is not one of the cube's
+        // jobs (`job` is a shared reference, `self` an exclusive one).
+        unsafe { std::ptr::copy_nonoverlapping(job, self.jobs.as_mut_ptr(), 1) };
+        self.target = target;
+        self.child_stats = [0.0; 18];
+        self.depth = 0;
+        self.stack[0] = make_node(
+            cube,
+            inverse,
+            job.normal_bound,
+            job.inverse_bound,
+            normal_moves,
+            inverse_moves,
+            remaining_depth,
+            0,
+            true,
+        );
+        true
     }
 
     /// Advance until a lookup is pending or a solution is found.

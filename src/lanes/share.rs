@@ -3404,7 +3404,7 @@ where
             // (at most `feasible.max(1)` per phase, and there is at least one
             // job).
             debug_assert!((job as usize) < inner.jobs.len());
-            let job_entry = *unsafe { inner.jobs.get_unchecked(job as usize) };
+            let job_entry = unsafe { inner.jobs.get_unchecked(job as usize) };
             // (A first pass's entries that are infeasible in their phase are
             // skipped before the job's cubes are made, and those as long as
             // a solution found are of no use.)
@@ -3415,31 +3415,25 @@ where
             // SAFETY: `li < lanes.len()` (see `restart`).
             let sl = unsafe { self.lanes.get_unchecked_mut(li) };
             let lane = &mut sl.lane;
-            if !skip {
-                lane.root = ctx.root;
-                lane.root_inverse = ctx.root_inverse;
-                lane.target = target;
-                // SAFETY: a shared lane has its one job slot (`SharedLane::new`).
-                *unsafe { lane.jobs.get_unchecked_mut(0) } = job_entry;
-                lane.job_pos = 0;
-                if lane.setup_job() {
-                    // (The jobs and statistics were fetched when claimed.)
-                    self.counts[C_JOBS] += 1;
-                    sl.slot = slot;
-                    sl.job = job;
-                    sl.split = false;
-                    sl.phase = phase;
-                    sl.nodes_at_start = lane.stats.nodes;
-                    sl.lookups_at_start = lane.stats.lookups;
-                    if inner.split || inner.record_leads {
-                        lead_run(sl, inner, entry, children);
-                    }
-                    if self.pool.trace {
-                        sl.started = Instant::now();
-                        sl.entry = entry;
-                    }
-                    return true;
+            // SAFETY: a shared lane has its one job slot (`SharedLane::new`).
+            if !skip && unsafe { lane.setup_shared(job_entry, ctx.root, ctx.root_inverse, target) }
+            {
+                // (The jobs and statistics were fetched when claimed.)
+                self.counts[C_JOBS] += 1;
+                sl.slot = slot;
+                sl.job = job;
+                sl.split = false;
+                sl.phase = phase;
+                sl.nodes_at_start = lane.stats.nodes;
+                sl.lookups_at_start = lane.stats.lookups;
+                if inner.split || inner.record_leads {
+                    lead_run(sl, inner, entry, children);
                 }
+                if self.pool.trace {
+                    sl.started = Instant::now();
+                    sl.entry = entry;
+                }
+                return true;
             }
             // infeasible (statistic 0, as in stream mode)
             loc.pending -= 1;
@@ -3949,10 +3943,7 @@ where
         let lane = &mut sl.lane;
         // (A shared lane has its one job slot: `SharedLane::new`.)
         unsafe { *lane.jobs.get_unchecked_mut(0) = *inner.jobs.get_unchecked(job as usize) };
-        lane.job_pos = 0;
         lane.target = phase_target::<QTM>(inner, phase);
-        lane.root = ctx.root;
-        lane.root_inverse = ctx.root_inverse;
         lane.child_stats = [0.0; 18];
         sl.slot = slot;
         sl.job = job;
@@ -4049,10 +4040,7 @@ where
         to.lane.child_stats = [0.0; 18];
         // SAFETY: a shared lane has its one job slot (`SharedLane::new`).
         unsafe { *to.lane.jobs.get_unchecked_mut(0) = *from.lane.jobs.get_unchecked(0) };
-        to.lane.job_pos = 0;
         to.lane.target = from.lane.target;
-        to.lane.root = from.lane.root;
-        to.lane.root_inverse = from.lane.root_inverse;
         to.slot = from.slot;
         to.job = from.job;
         to.entry = from.entry;
