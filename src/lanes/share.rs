@@ -284,6 +284,7 @@ struct Bufs {
     keys_tmp: Vec<u64>,
     key_buckets: Vec<u8>,
     splitters: Vec<u64>,
+    splitter_tree: SplitterTree,
     bucket_counts: Vec<u32>,
     bucket_starts: Vec<u32>,
     /// Split iterations: per job the root children of its rest run (all,
@@ -301,6 +302,88 @@ struct Bufs {
     rest_children_ptr: TaskPtr<u32>,
     lead_counts_ptr: TaskPtr<u32>,
     runs_ptr: TaskPtr<u64>,
+}
+
+/// The splitters of a parallel sort (`NBUCKETS - 1`, increasing), laid out
+/// for `bucket`: as an implicit binary tree, where the children of node `i`
+/// are `2 * i` and `2 * i + 1` (node 0 is not used); with AVX-512 in
+/// `NBUCKETS / 8` groups of 8.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct SplitterTree {
+    /// The largest splitter of each group (the last group's is `u64::MAX`,
+    /// above every key).
+    #[cfg(avx512)]
+    groups: [u64; NBUCKETS / 8],
+    nodes: [u64; NBUCKETS],
+}
+
+const _: () = assert!(NBUCKETS == 64);
+
+impl Default for SplitterTree {
+    fn default() -> Self {
+        SplitterTree::new(&[])
+    }
+}
+
+impl SplitterTree {
+    /// (Missing splitters are `u64::MAX`: their buckets are empty.)
+    #[cfg(avx512)]
+    fn new(splitters: &[u64]) -> Self {
+        let nodes: [u64; NBUCKETS] =
+            std::array::from_fn(|i| splitters.get(i).copied().unwrap_or(u64::MAX));
+        SplitterTree {
+            groups: std::array::from_fn(|group| nodes[8 * group + 7]),
+            nodes,
+        }
+    }
+
+    /// (Missing splitters are `u64::MAX`: their buckets are empty.)
+    #[cfg(not(avx512))]
+    fn new(splitters: &[u64]) -> Self {
+        let mut nodes = [u64::MAX; NBUCKETS];
+        for (i, node) in nodes.iter_mut().enumerate().skip(1) {
+            // (Node `i` is number `i - 2^level` of its level, whose nodes
+            // are evenly spaced in order of size.)
+            let level = i.ilog2();
+            let rank = ((2 * (i - (1 << level)) + 1) << (NBUCKETS.ilog2() - 1 - level)) - 1;
+            *node = splitters.get(rank).copied().unwrap_or(u64::MAX);
+        }
+        SplitterTree { nodes }
+    }
+
+    /// The number of splitters that are at most `key` (which is below
+    /// `u64::MAX`): its bucket.
+    #[cfg(avx512)]
+    #[inline(always)]
+    fn bucket(&self, key: u64) -> usize {
+        use std::arch::x86_64::{_mm512_cmple_epu64_mask, _mm512_loadu_epi64, _mm512_set1_epi64};
+        // SAFETY: AVX-512 is a target feature (`cfg(avx512)`); the loads
+        // read `groups` and group `group` of `nodes`, which is below 8 as
+        // the last group's splitter is above the key.
+        unsafe {
+            let key = _mm512_set1_epi64(key.cast_signed());
+            let groups = _mm512_loadu_epi64(self.groups.as_ptr().cast());
+            let group = _mm512_cmple_epu64_mask(groups, key).count_ones() as usize;
+            debug_assert!(group < NBUCKETS / 8);
+            let splitters = _mm512_loadu_epi64(self.nodes.as_ptr().add(8 * group).cast());
+            8 * group + _mm512_cmple_epu64_mask(splitters, key).count_ones() as usize
+        }
+    }
+
+    /// The number of splitters that are at most `key`: its bucket.
+    #[cfg(not(avx512))]
+    #[inline(always)]
+    fn bucket(&self, key: u64) -> usize {
+        let mut node = 1;
+        for _ in 0..NBUCKETS.ilog2() {
+            // SAFETY: before step `k` (from 0), `node < 2^(k + 1)`, at most
+            // `NBUCKETS`.
+            node = 2 * node + usize::from(unsafe { *self.nodes.get_unchecked(node) } <= key);
+        }
+        // (`node - NBUCKETS`, in a form that shows it is below `NBUCKETS`.)
+        node % NBUCKETS
+    }
 }
 
 /// The start of a build buffer that the tasks of a stage write at once, each
@@ -2005,6 +2088,7 @@ fn sort_setup(inner: &mut Inner) -> usize {
         sample[i - 1] = sample[i * len / NBUCKETS];
     }
     sample.truncate(NBUCKETS - 1);
+    bufs.splitter_tree = SplitterTree::new(&sample);
     bufs.splitters = sample;
     bufs.bucket_counts.clear();
     bufs.bucket_counts.resize(chunks * NBUCKETS, 0);
@@ -2173,7 +2257,7 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
                     }
                     *bufs.rest_children_ptr.0.add(i) = rest;
                 }
-                let bucket = bufs.splitters.partition_point(|&s| s <= key);
+                let bucket = bufs.splitter_tree.bucket(key);
                 *keys.add(i) = key;
                 *key_buckets.add(i) = bucket as u8;
                 counts[bucket] += 1;
@@ -5425,6 +5509,29 @@ mod tests {
         // The lane finds a solution (whatever its moves are here).
         worker.found(0);
         assert!(!ctx.done.load(Relaxed), "a longer solution was reported");
+    }
+
+    /// `SplitterTree::bucket` counts the splitters up to a key, also with
+    /// fewer than `NBUCKETS - 1` of them.
+    #[test]
+    fn splitter_tree_matches_partition_point() {
+        let mut rng = crate::cubie::Rng(3);
+        for n in [0, 1, 5, 40, NBUCKETS - 1] {
+            let mut splitters: Vec<u64> = (0..n).map(|_| rng.next_u64() >> 1).collect();
+            splitters.sort_unstable();
+            let tree = SplitterTree::new(&splitters);
+            let near = splitters
+                .iter()
+                .flat_map(|&s| [s.saturating_sub(1), s, s + 1]);
+            let random = (0..200).map(|_| rng.next_u64() >> 1);
+            for key in near.chain(random).chain([0, u64::MAX - 1]) {
+                assert_eq!(
+                    tree.bucket(key),
+                    splitters.partition_point(|&s| s <= key),
+                    "{n} splitters, key {key}"
+                );
+            }
+        }
     }
 
     /// The staged sort (its tasks run in any order within a stage) gives
