@@ -541,8 +541,9 @@ pub enum LoadMode {
     Auto,
     /// Map the file read-only (shared with other processes using it).
     Map,
-    /// Copy the file into anonymous memory (transparent huge pages where
-    /// available), then drop it from the page cache.
+    /// Copy the file into anonymous memory (pages of the hugetlb pool if it
+    /// has room, else transparent huge pages where available), then drop it
+    /// from the page cache.
     Copy,
     /// Attach the table's shared memory segment, made from the file first if
     /// there is none (Linux; see `tables::shm`). `Auto` also uses a segment

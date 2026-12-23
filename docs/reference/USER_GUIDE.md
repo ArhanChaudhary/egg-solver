@@ -229,7 +229,7 @@ A table has pruning data and a 4 KiB metadata trailer containing k, base, distri
 
 | Load mode | Storage used during search | Notes |
 |---|---|---|
-| `--load copy` | Private RAM populated before searching | Does not keep reading the original file for lookups; still requires enough physical RAM |
+| `--load copy` | Private RAM populated before searching, on pages of the kernel's hugetlb pool if enough are free | Does not keep reading the original file for lookups; still requires enough physical RAM |
 | `--load map` | Read-only file mapping | Resident hugetlbfs data is RAM-backed; an ordinary file mapping can fault pages from disk |
 | `--load shm` / `--shm` | Linux System V shared-memory segment | Reuse an existing segment or create one from the file |
 | `--load auto` | Existing matching shared segment; otherwise the platform default | On Linux: map RAM-backed files, copy ordinary files; otherwise follow the platform default |
