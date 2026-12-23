@@ -460,6 +460,28 @@ impl<'a> Solver<'a> {
         }
     }
 
+    /// `value` in 32 bits, for a corner bound extended to 32 bits: every
+    /// operation is on whole registers, so the result needs no extension
+    /// before it is compared (AArch64 has no 8-bit arithmetic).
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
+    pub(crate) fn value_wide(&self, index: u64, corner_bound: u32) -> u32 {
+        // SAFETY: as in `value`.
+        let (code, group_min) = unsafe {
+            let words = self.table_ptr.cast::<u64>();
+            let w = (index >> 5) as usize;
+            let word = *words.add(w);
+            let group_min = *words.add(w & !1) & 15;
+            (((word >> ((index & 31) * 2)) & 3) as u32, group_min as u32)
+        };
+        if code == 0 {
+            group_min.max(corner_bound)
+        } else {
+            u32::from(self.base) + code
+        }
+    }
+
     /// Prefetch table entry `index` (`H48Table::prefetch`).
     #[inline(always)]
     pub(crate) fn prefetch(&self, index: u64) {
