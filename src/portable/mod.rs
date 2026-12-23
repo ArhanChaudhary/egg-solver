@@ -367,11 +367,8 @@ static ORIENT_BITS: Halves = Halves {
     corners: first_bytes(0x60, 8),
     edges: first_bytes(0x10, 12),
 };
-/// The orientation that wraps to 0 (3 twists, 2 flips).
-static ORIENT_WRAP: Halves = Halves {
-    corners: first_bytes(0x60, 8),
-    edges: first_bytes(0x20, 12),
-};
+/// The twist that wraps to 0 (3 twists).
+static TWIST_WRAP: Aligned16 = first_bytes(0x60, 8);
 /// The bytes that hold pieces.
 static USED_BYTES: Halves = Halves {
     corners: first_bytes(0xFF, 8),
@@ -463,14 +460,17 @@ impl Cube {
         cube
     }
 
-    /// Orientation fix-up after adding two orientations (mod 3 for twists,
-    /// mod 2 for flips): `min(x, x - ORIENT_WRAP)` per byte.
+    /// Pieces moved by a second cube, with its orientations (`orients`: the
+    /// orientation bits only) added: twists mod 3 by `min(x, x -
+    /// TWIST_WRAP)` per byte, flips mod 2 by an xor. (x86 wraps both by the
+    /// min, in one register.)
     #[inline(always)]
-    fn wrap(corners: V16, edges: V16) -> Cube {
-        let wrap = ORIENT_WRAP.load();
+    fn add_orients(moved: Cube, orients: Cube) -> Cube {
+        let twisted = moved.corners.wrapping_add(orients.corners);
+        let wrapped = twisted.wrapping_sub(V16::load(&TWIST_WRAP.0));
         Cube {
-            corners: corners.min(corners.wrapping_sub(wrap.corners)),
-            edges: edges.min(edges.wrapping_sub(wrap.edges)),
+            corners: twisted.min(wrapped),
+            edges: moved.edges.xor(orients.edges),
         }
     }
 
@@ -479,15 +479,15 @@ impl Cube {
     #[must_use]
     pub fn compose(self, other: Cube) -> Cube {
         let orient = ORIENT_BITS.load();
-        let corners = self
-            .corners
-            .lookup(pieces(other.corners))
-            .wrapping_add(other.corners.and(orient.corners));
-        let edges = self
-            .edges
-            .lookup(pieces(other.edges))
-            .wrapping_add(other.edges.and(orient.edges));
-        Cube::wrap(corners, edges)
+        let moved = Cube {
+            corners: self.corners.lookup(pieces(other.corners)),
+            edges: self.edges.lookup(pieces(other.edges)),
+        };
+        let orients = Cube {
+            corners: other.corners.and(orient.corners),
+            edges: other.edges.and(orient.edges),
+        };
+        Cube::add_orients(moved, orients)
     }
 
     /// The cube after move `mv`: `compose` with the move's lookup indices
@@ -514,12 +514,11 @@ impl Cube {
                 HOT_TABLES.move_orients.get_unchecked(mv),
             )
         };
-        let corners = self.corners.lookup(V16::load(&perm.corners.0));
-        let edges = self.edges.lookup(V16::load(&perm.edges.0));
-        Cube::wrap(
-            corners.wrapping_add(V16::load(&orient.corners.0)),
-            edges.wrapping_add(V16::load(&orient.edges.0)),
-        )
+        let moved = Cube {
+            corners: self.corners.lookup(V16::load(&perm.corners.0)),
+            edges: self.edges.lookup(V16::load(&perm.edges.0)),
+        };
+        Cube::add_orients(moved, orient.load())
     }
 
     /// Given the inverse of a cube `c`, the inverse of `c` then `mv`.
