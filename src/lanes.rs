@@ -1375,13 +1375,17 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// through to the stack): the exhaustion and pop branches, mispredicted
     /// often, then do not also wait for store forwarding (+2.7% at 48T,
     /// +1.8% at 1T when added, p5-sched).
+    ///
+    /// `any`: the top node's children may be of the rare kinds that need no
+    /// lookup. (False after a visit: its child had one, and in HTM a node's
+    /// children all have as many moves left.)
     #[inline(always)]
     #[expect(
         clippy::too_many_lines,
         reason = "the search loop keeps its state in registers"
     )]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
-    fn advance(&mut self, solver: &Solver) -> Step {
+    fn advance_from(&mut self, solver: &Solver, any: bool) -> Step {
         let max_value = if QTM {
             solver.max_value
         } else {
@@ -1400,6 +1404,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let top = unsafe { self.stack.get_unchecked(depth) };
             (top.todo, top.lower_bound, top.remaining_depth)
         };
+        // Whether the children of a node with `remaining` moves left are of
+        // the rare kinds (HTM; in QTM it depends on the child as well): they
+        // have no move left (wraps), or more than `max_value`, where no lookup
+        // can prune.
+        let is_rare = |remaining: u8| remaining.wrapping_sub(2) >= max_value;
+        let mut rare = !QTM && any && is_rare(remaining_depth);
         // Nodes generated (added to `stats` on return; part of p5-sched's
         // +3.2% at 48T, +1.6% at 1T).
         let mut nodes = 0;
@@ -1445,6 +1455,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     let top = unsafe { self.stack.get_unchecked(depth) };
                     (todo, lower_bound, remaining_depth) =
                         (top.todo, top.lower_bound, top.remaining_depth);
+                    rare = !QTM && is_rare(remaining_depth);
                     continue;
                 }
                 depth -= 1;
@@ -1472,6 +1483,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
                 parent.lower_bound = lower_bound;
                 remaining_depth = parent.remaining_depth;
+                rare = !QTM && is_rare(remaining_depth);
                 todo = parent.todo & keep;
                 parent.todo = todo;
                 continue;
@@ -1502,8 +1514,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // (`!(1..=max_value).contains(&child_remaining)` is the same
             // test, but LLVM then allocates the loop's registers
             // differently. The one test: +1.1% when added, part of
-            // m4-micro's +7.7% at 48T.)
-            if child_remaining.wrapping_sub(1) >= max_value {
+            // m4-micro's +7.7% at 48T.) In HTM made once per node (`rare`).
+            debug_assert!(QTM || rare == (child_remaining.wrapping_sub(1) >= max_value));
+            if rare || (QTM && child_remaining.wrapping_sub(1) >= max_value) {
                 if child_remaining == 0 {
                     // (Nodes with one move left always move the normal cube.
                     // In QTM a half turn can also end a node with two left,
@@ -1534,6 +1547,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 let top = unsafe { self.stack.get_unchecked(depth) };
                 (todo, lower_bound, remaining_depth) =
                     (top.todo, top.lower_bound, top.remaining_depth);
+                rare = !QTM && is_rare(remaining_depth);
                 continue;
             }
             let half = kind == 1;
@@ -1767,11 +1781,18 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.push_advance(moved_bound, other_bound, solver)
     }
 
-    /// `advance` out of line, for rare paths (and a lane's first lookup; no
+    /// `advance_from` after a visit that resolved a lookup of a child of the
+    /// top node.
+    #[inline(always)]
+    fn advance(&mut self, solver: &Solver) -> Step {
+        self.advance_from(solver, false)
+    }
+
+    /// `advance_from` out of line, for rare paths (and a lane's first lookup; no
     /// idle phase: part of p5-sched's +3.2% at 48T, +1.6% at 1T).
     #[inline(never)]
     fn advance_cold(&mut self, solver: &Solver) -> Step {
-        self.advance(solver)
+        self.advance_from(solver, true)
     }
 
     /// Push the pending child and advance into it. Its first child is
