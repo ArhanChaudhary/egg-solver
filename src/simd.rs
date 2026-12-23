@@ -228,6 +228,32 @@ static CORNER_ORIENT_BITS: Aligned32 = from_words([0x6060_6060_6060_6060, 0, 0, 
 static SOLVED_BYTES: Aligned32 =
     from_words([0x0706_0504_0302_0100, 0, 0x0706_0504_0302_0100, 0x0B0A_0908]);
 
+/// `p`, as a value the compiler knows nothing about: LLVM would turn a load
+/// from a selected address into two loads and a select of the vectors.
+#[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+#[inline(always)]
+#[cfg_attr(
+    not(miri),
+    expect(
+        clippy::pointers_in_nomem_asm_block,
+        reason = "the block has no instructions"
+    )
+)]
+fn opaque(p: *const Cube) -> *const Cube {
+    let result: *const Cube;
+    #[cfg(miri)]
+    {
+        result = p;
+    }
+    #[cfg(not(miri))]
+    // SAFETY: no instructions: the register keeps its value.
+    unsafe {
+        std::arch::asm!("/* {p} */", p = inlateout(reg) p => result,
+            options(pure, nomem, nostack, preserves_flags));
+    }
+    result
+}
+
 impl Cube {
     #[inline(always)]
     #[must_use]
@@ -491,6 +517,36 @@ impl Cube {
         left.compose(right)
     }
 
+    /// `child_lookup` of the cubes at `moved` and `other`, for an X move if
+    /// `x_move`. With AVX-512 the operands are blended by a mask register;
+    /// with AVX2 they are chosen by address, two `cmov`s instead of four
+    /// loads, a mask broadcast and two `vpblendvb`.
+    ///
+    /// # Safety
+    /// `mv < 18`, and `x_move` is `mv % 3 == 0`.
+    #[must_use]
+    #[inline(always)]
+    pub unsafe fn child_lookup_at(moved: &Cube, other: &Cube, mv: usize, x_move: bool) -> Cube {
+        #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+        // SAFETY: `mv < 18` (the caller's contract).
+        unsafe {
+            debug_assert_eq!(x_move, *HOT_TABLES.x_move_mask.get_unchecked(mv) != 0);
+            let x_move_mask = *HOT_TABLES.x_move_mask.get_unchecked(mv);
+            Cube::child_lookup(*moved, *other, mv, x_move_mask)
+        }
+        #[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+        // SAFETY: `mv < 18` (the caller's contract), and every operand is 32
+        // bytes aligned to 32.
+        unsafe {
+            let inverse_move = HOT_TABLES.inverse_moves.as_ptr().add(mv).cast::<Cube>();
+            let move_cube = HOT_TABLES.moves.as_ptr().add(mv).cast::<Cube>();
+            let (moved, other) = (std::ptr::from_ref(moved), std::ptr::from_ref(other));
+            let left = std::hint::select_unpredictable(x_move, inverse_move, moved);
+            let right = std::hint::select_unpredictable(x_move, other, move_cube);
+            (*opaque(left)).compose(*opaque(right))
+        }
+    }
+
     /// Low 64 bits: the 8 corner bytes.
     #[inline(always)]
     #[must_use]
@@ -541,6 +597,12 @@ mod tests {
                 assert_eq!(lookup(sa, inverse_b, 0), sa.apply_move(m));
                 assert_eq!(lookup(sa, inverse_b, !0), inverse_b.premove_inverse(m));
                 assert_eq!(lookup(inverse_a, sb, !0), sb.premove_inverse(m));
+                let x_move = mv.is_multiple_of(3);
+                assert_eq!(
+                    // SAFETY: `mv < 18`.
+                    unsafe { Cube::child_lookup_at(&sa, &inverse_b, mv, x_move) },
+                    lookup(sa, inverse_b, if x_move { !0 } else { 0 })
+                );
                 // SAFETY: `mv < 18`.
                 unsafe {
                     assert_eq!(sa.apply_move_unchecked(mv), sa.apply_move(m));

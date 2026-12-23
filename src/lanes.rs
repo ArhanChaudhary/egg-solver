@@ -1496,7 +1496,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // move left, `tight`.)
             let child_remaining = remaining_depth - 1 - u8::from(QTM && kind == 1);
             // (No sibling-face check: such faces were removed from `todo`.)
-            let (moved, other, other_side_bound) = (node.moved, node.other, node.other_side_bound);
+            let other_side_bound = node.other_side_bound;
             // One test for the rare kinds: `child_remaining == 0` (wraps)
             // or `child_remaining > max_value`, where no lookup can prune.
             // (`!(1..=max_value).contains(&child_remaining)` is the same
@@ -1504,6 +1504,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // differently. The one test: +1.1% when added, part of
             // m4-micro's +7.7% at 48T.)
             if child_remaining.wrapping_sub(1) >= max_value {
+                let (moved, other) = (node.moved, node.other);
                 if child_remaining == 0 {
                     // (Nodes with one move left always move the normal cube.
                     // In QTM a half turn can also end a node with two left,
@@ -1546,10 +1547,10 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // Only the cube looked up first: most X children are pruned by
             // it (part of m7's µop stack: +1.5% at 1T averaged over code
             // offsets, even at 48T).
-            // SAFETY: `mv < 18`.
+            // SAFETY: `mv < 18`, and `kind` is `mv % 3`.
             let looked_up = unsafe {
-                let x_move_mask = *HOT_TABLES.x_move_mask.get_unchecked(mv);
-                Cube::child_lookup(moved, other, mv, x_move_mask)
+                let top = self.stack.get_unchecked(depth);
+                Cube::child_lookup_at(&top.moved, &top.other, mv, kind == 0)
             };
             self.pending_cube = looked_up;
             self.pending_move = mv as u8;
