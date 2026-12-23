@@ -352,7 +352,7 @@ impl Run<'_, '_> {
     /// Mark the hk entries of the coset of leaf `c`.
     #[inline(always)]
     fn mark_leaf(&self, c: Cube, marker: &mut Marker) {
-        let d = self.corners.packed(cocsep(c));
+        let d = self.corners.packed(c);
         let class = packed_class(d);
         if !self.classes.contains(&class) {
             return;

@@ -419,7 +419,7 @@ impl<'a> Solver<'a> {
     /// (table index, corner lower bound) of a cube.
     #[inline(always)]
     pub(crate) fn index(&self, cube: Cube) -> (u64, u8) {
-        // `self.corners.packed(cocsep(cube))`
+        // `self.corners.packed(cube)`
         // SAFETY: `cocsep_x3` is 3 * a coordinate below `N_COCSEP`, and the
         // packed table has 3 * N_COCSEP + 1 bytes (4-byte reads).
         let packed = unsafe {
