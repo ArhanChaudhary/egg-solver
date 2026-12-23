@@ -467,27 +467,33 @@ impl Cube {
     /// mod 2 for flips): `min(x, x - ORIENT_WRAP)` per byte.
     #[inline(always)]
     fn wrap(corners: V16, edges: V16) -> Cube {
-        let wrap = ORIENT_WRAP.load();
+        let wrap = V16::load(&ORIENT_WRAP.edges.0);
         Cube {
-            corners: corners.min(corners.wrapping_sub(wrap.corners)),
-            edges: edges.min(edges.wrapping_sub(wrap.edges)),
+            corners: Cube::wrap_twists(corners),
+            edges: edges.min(edges.wrapping_sub(wrap)),
         }
     }
 
-    /// "self then other".
+    /// `wrap` of the corners.
+    #[inline(always)]
+    fn wrap_twists(corners: V16) -> V16 {
+        corners.min(corners.wrapping_sub(V16::load(&ORIENT_WRAP.corners.0)))
+    }
+
+    /// "self then other". (An edge byte is a 5-bit index, piece and flip,
+    /// into the edges and the flipped edges.)
     #[inline(always)]
     #[must_use]
     pub fn compose(self, other: Cube) -> Cube {
-        let orient = ORIENT_BITS.load();
+        let twist_bits = V16::load(&ORIENT_BITS.corners.0);
         let corners = self
             .corners
             .lookup(pieces(other.corners))
-            .wrapping_add(other.corners.and(orient.corners));
-        let edges = self
-            .edges
-            .lookup(pieces(other.edges))
-            .wrapping_add(other.edges.and(orient.edges));
-        Cube::wrap(corners, edges)
+            .wrapping_add(other.corners.and(twist_bits));
+        Cube {
+            corners: Cube::wrap_twists(corners),
+            edges: self.edges.lookup_flip(other.edges),
+        }
     }
 
     /// The cube after move `mv`: `compose` with the move's lookup indices
@@ -723,6 +729,7 @@ mod tests {
             if round % 2 == 0 {
                 indices = indices.map(|x| x & 15);
             }
+            let edges = random().map(|x| x & 31);
             let (va, vb, vi) = (V16::load(&a), V16::load(&b), V16::load(&indices));
             let (sa, sb, si) = (Scalar::load(&a), Scalar::load(&b), Scalar::load(&indices));
             let pairs = [
@@ -749,6 +756,10 @@ mod tests {
                     Scalar::select_bytes(0, sa, sb),
                 ),
                 (V16::splat(a[0]), Scalar::splat(a[0])),
+                (
+                    va.lookup_flip(V16::load(&edges)),
+                    sa.lookup_flip(Scalar::load(&edges)),
+                ),
             ];
             for (simd, scalar) in pairs {
                 assert_eq!(simd.to_array(), scalar.to_array());

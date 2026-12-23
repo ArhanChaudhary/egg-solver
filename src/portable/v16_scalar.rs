@@ -42,6 +42,15 @@ impl V16 {
             .map(|j| self.0.get(usize::from(j)).copied().unwrap_or(0)))
     }
 
+    /// Byte `i`: byte `j` of `self`, with bit 4 toggled if `flip`, for
+    /// `indices[i] = j | flip << 4` (unspecified for indices above 31).
+    #[inline(always)]
+    #[must_use]
+    pub fn lookup_flip(self, indices: V16) -> V16 {
+        self.lookup(indices.and(V16::splat(0x0F)))
+            .xor(indices.and(V16::splat(0x10)))
+    }
+
     #[inline(always)]
     #[must_use]
     pub fn wrapping_add(self, other: V16) -> V16 {
