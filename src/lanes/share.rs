@@ -275,6 +275,9 @@ struct Bufs {
     pooled: bool,
     /// Moves added by the parallel extension.
     extension_moves: usize,
+    /// The parallel extension takes the parents' statistics from
+    /// `Inner::stats`.
+    extension_stats: bool,
     /// The sort keys take the statistics from `Inner::stats` (the jobs are
     /// those of the last iteration).
     stats_from_atomics: bool,
@@ -1116,6 +1119,7 @@ impl<'a> Pool<'a> {
     fn take_bufs(&self) -> Bufs {
         let mut bufs = self.bufs.lock().pop().unwrap_or_else(Bufs::sized);
         bufs.pooled = true;
+        bufs.extension_stats = false;
         bufs.stats_from_atomics = false;
         bufs
     }
@@ -1442,7 +1446,23 @@ fn build<const QTM: bool, const ALL: bool>(
         !QTM && !ALL && job_len == MAX_JOB_LEN && parallel,
         !QTM && !ALL && from_atomics,
     );
-    if !first && !from_atomics {
+    // Moves left to add, in parallel. (Also for a first pass, and with a
+    // symmetric-start filter that only `keep`s: the tasks then count the
+    // kept children. On x-h48's 7 test positions with only a symmetry:
+    // -9.9% -c 1 at 48T against extending them serially, median of 4
+    // paired rounds of 70 cubes. Not with a filter that dedups, whose
+    // classes span the tasks; such cubes, like the superflip, keep few
+    // jobs.)
+    let extends_in_tasks = |n: usize, moves: usize| {
+        parallel
+            && !ctx.sym_filter.dedups()
+            && (moves == 1 && n >= EXT_MIN || moves == 2 && n >= EXT_MIN2)
+    };
+    // (The tasks then read their parents' statistics themselves: all threads
+    // wait for this one.)
+    let stats_in_tasks =
+        !first && len < job_len && extends_in_tasks(inner.jobs.len(), job_len - len);
+    if !first && !from_atomics && !stats_in_tasks {
         copy_stats(inner);
     }
     if len < job_len {
@@ -1452,19 +1472,9 @@ fn build<const QTM: bool, const ALL: bool>(
         scratch.run_state.sym_filter = ctx.sym_filter;
         std::mem::swap(&mut scratch.jobs, &mut inner.jobs);
         std::mem::swap(&mut scratch.jobs_tmp, &mut own_bufs.out);
-        // Moves left to add, in parallel. (Also for a first pass, and with a
-        // symmetric-start filter that only `keep`s: the tasks then count the
-        // kept children. On x-h48's 7 test positions with only a symmetry:
-        // -9.9% -c 1 at 48T against extending them serially, median of 4
-        // paired rounds of 70 cubes. Not with a filter that dedups, whose
-        // classes span the tasks; such cubes, like the superflip, keep few
-        // jobs.)
-        let parallel_extension = parallel && !ctx.sym_filter.dedups();
         let moves = loop {
             let (n, moves) = (scratch.jobs.len(), job_len - scratch.jobs[0].len as usize);
-            if moves == 0
-                || parallel_extension && (moves == 1 && n >= EXT_MIN || moves == 2 && n >= EXT_MIN2)
-            {
+            if moves == 0 || extends_in_tasks(n, moves) {
                 break moves;
             }
             scratch.extend_jobs(solver);
@@ -1479,6 +1489,7 @@ fn build<const QTM: bool, const ALL: bool>(
             // serial `extend_jobs`.
             let bufs = &mut inner.b;
             bufs.extension_moves = moves;
+            bufs.extension_stats = stats_in_tasks;
             bufs.child_offsets.clear();
             let mut offset = 0u32;
             let chunk = if moves == 1 { EXT_CHUNK } else { 1 };
@@ -2353,6 +2364,11 @@ fn build_task<const QTM: bool, const ALL: bool>(
                 scratch.run_state.sym_filter = ctx.sym_filter;
                 scratch.jobs.clear();
                 scratch.jobs.extend_from_slice(&inner.jobs[lo..hi]);
+                if inner.b.extension_stats {
+                    for (job, stat) in scratch.jobs.iter_mut().zip(inner.stats.iter().skip(lo)) {
+                        job.stat = f32::from_bits(stat.load(Relaxed));
+                    }
+                }
                 for _ in 0..inner.b.extension_moves {
                     scratch.extend_jobs(solver);
                 }
