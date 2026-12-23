@@ -216,8 +216,8 @@ struct Inner {
     /// (`entry_job`), whose target is `phase_target`.
     phases: u32,
     phase_entries: u32,
-    /// The jobs are new (the cube's first build): sorted by their bounds.
-    sort_by_bounds: bool,
+    /// How the build orders the jobs.
+    order: JobOrder,
     /// The jobs record their leads (`lead_word`): the next iteration, on
     /// the same jobs, is split. `leads_target`: the last iteration that did.
     record_leads: bool,
@@ -629,6 +629,28 @@ impl PassState {
 // `inner` is only written by the builder while nobody else accesses it.
 unsafe impl Sync for CubeCtx {}
 
+/// How a build orders the jobs of its iteration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobOrder {
+    /// By their statistics in the last iteration.
+    Statistic,
+    /// By their bounds (`stats_from_bounds`): a cube's first jobs.
+    Bounds,
+    /// As the extension leaves them (its parents were sorted: `sort_parents`).
+    Extension,
+}
+
+impl JobOrder {
+    /// The jobs of a cube's first build (`first`) have no statistics yet.
+    fn by_what_is_known(first: bool) -> JobOrder {
+        if first {
+            JobOrder::Bounds
+        } else {
+            JobOrder::Statistic
+        }
+    }
+}
+
 impl Inner {
     /// An iteration's buffers at full size, touched (`touched`).
     fn touched() -> Inner {
@@ -652,7 +674,7 @@ impl Inner {
             target,
             phases: 1,
             phase_entries: 0,
-            sort_by_bounds: false,
+            order: JobOrder::Statistic,
             record_leads: false,
             leads_target: 0,
             leads: Vec::new(),
@@ -1417,7 +1439,7 @@ fn build<const QTM: bool, const ALL: bool>(
     } else {
         plan_first_pass::<QTM>(inner, solver, pool.first_pass_span);
     }
-    inner.sort_by_bounds = first;
+    inner.order = JobOrder::by_what_is_known(first);
     // The stack depth stays below the target, at most `MAX_TARGET` (< `MAXD`; only
     // a first bound above it is lowered: nothing is found, `settle` gives up).
     inner.target = inner.target.min(max_target(QTM));
@@ -1442,7 +1464,11 @@ fn build<const QTM: bool, const ALL: bool>(
         !QTM && !ALL && job_len == MAX_JOB_LEN && parallel,
         !QTM && !ALL && from_atomics,
     );
-    if !first && !from_atomics {
+    // (Not in QTM, whose new jobs can be infeasible.)
+    if !QTM && !ALL && !first && len + 1 == job_len && !ctx.sym_filter.dedups() {
+        inner.order = JobOrder::Extension;
+        sort_parents(inner, &mut own_bufs.out);
+    } else if !first && !from_atomics {
         copy_stats(inner);
     }
     if len < job_len {
@@ -1497,13 +1523,13 @@ fn build<const QTM: bool, const ALL: bool>(
         }
     }
     inner.extended = Instant::now();
-    if inner.phases > 1 {
-        first_pass_order(inner);
+    if inner.phases > 1 || inner.order == JobOrder::Extension {
+        extension_order(inner);
         finish_build(pool, ctx);
         return false;
     }
     if job_len > 0 && inner.jobs.len() >= SORT_MIN && parallel {
-        if inner.sort_by_bounds {
+        if inner.order == JobOrder::Bounds {
             stats_from_bounds(&mut inner.jobs);
         }
         inner.b = pool.take_bufs();
@@ -1511,7 +1537,7 @@ fn build<const QTM: bool, const ALL: bool>(
         start_sort(pool, ctx);
         return true;
     }
-    if inner.sort_by_bounds {
+    if inner.order == JobOrder::Bounds {
         stats_from_bounds(&mut inner.jobs);
     }
     // (Serial builds use this thread's buffers: those of the pool were last
@@ -1635,6 +1661,42 @@ fn copy_stats(inner: &mut Inner) {
     }
 }
 
+/// Sort the jobs of the last iteration by decreasing statistic (to an eighth
+/// of it: one counting pass by the leading bits), before they are extended by
+/// one move. Their children can only be sorted by the parent's statistic and
+/// the small `job_weight`: they are then nearly in the order that a sort of
+/// their own, 13 times as many, would give.
+fn sort_parents(inner: &mut Inner, sorted: &mut Vec<Job>) {
+    /// The exponent and 3 bits of the mantissa of a statistic (not negative).
+    const DIGITS: usize = 1 << 11;
+    let digit = |bits: u32| DIGITS - 1 - ((bits >> 20) as usize & (DIGITS - 1));
+    let (jobs, stats) = (&inner.jobs, &inner.stats);
+    let mut positions = [0u32; DIGITS];
+    for (i, stat) in stats.iter().enumerate() {
+        // (Written by other threads, as in `copy_stats`.)
+        if i % 16 == 0 {
+            prefetch(&stats[(i + 512).min(stats.len() - 1)], false);
+        }
+        positions[digit(stat.load(Relaxed))] += 1;
+    }
+    let mut sum = 0;
+    for position in &mut positions {
+        (*position, sum) = (sum, sum + *position);
+    }
+    sorted.clear();
+    sorted.resize(jobs.len(), EMPTY_JOB);
+    for (job, stat) in jobs.iter().zip(stats) {
+        let bits = stat.load(Relaxed);
+        let position = &mut positions[digit(bits)];
+        sorted[*position as usize] = Job {
+            stat: f32::from_bits(bits),
+            ..*job
+        };
+        *position += 1;
+    }
+    std::mem::swap(&mut inner.jobs, sorted);
+}
+
 /// Job length of a cube's first pass (`build`), and the most iterations
 /// below its target it stands for: from the targets 12 and 13 of random
 /// states (h11), the pass is for the iterations up to 16.
@@ -1644,13 +1706,14 @@ const FIRST_PASS_SPAN: u8 = 4;
 const MAX_PHASES: usize = 8;
 const _: () = assert!((FIRST_PASS_SPAN as usize) < MAX_PHASES);
 
-/// A first pass claims its jobs as the extension left them, all of them:
-/// the ones infeasible in a phase are skipped when taken (`Worker::take`).
+/// A first pass, and an iteration whose parents were sorted, claims its jobs
+/// as the extension left them, all of them: the ones infeasible in a phase
+/// are skipped when taken (`Worker::take`). Of a first pass:
 /// Sorting them by their bounds was a serial pass over 3240 jobs that other
 /// threads had just written, on every cube's first build. Without it:
 /// -1.9% -c 1 at 48T (7 paired holds), 15/16-move scrambles -16/-11%,
 /// depth-15/16 states -20/-28%; -c 0 and bench share neutral.
-fn first_pass_order(inner: &mut Inner) {
+fn extension_order(inner: &mut Inner) {
     inner.feasible = inner.jobs.len();
 }
 
@@ -2392,12 +2455,12 @@ fn build_task<const QTM: bool, const ALL: bool>(
                 unsafe { bufs.out.set_len(children) };
                 std::mem::swap(&mut inner.jobs, &mut bufs.out);
                 inner.extended = Instant::now();
-                if inner.phases > 1 {
-                    first_pass_order(inner);
+                if inner.phases > 1 || inner.order == JobOrder::Extension {
+                    extension_order(inner);
                     finish_build(pool, ctx);
                     return true;
                 }
-                if inner.sort_by_bounds {
+                if inner.order == JobOrder::Bounds {
                     stats_from_bounds(&mut inner.jobs);
                 }
                 if inner.jobs.len() >= SORT_MIN {
@@ -5425,6 +5488,44 @@ mod tests {
         // The lane finds a solution (whatever its moves are here).
         worker.found(0);
         assert!(!ctx.done.load(Relaxed), "a longer solution was reported");
+    }
+
+    /// `sort_parents` keeps every job, gives each its statistic, and orders
+    /// them by it but for differences of less than an eighth.
+    #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "small numbers")]
+    fn sort_parents_orders_by_statistic() {
+        let mut rng = crate::cubie::Rng(29);
+        let n = 3240u16;
+        let jobs: Vec<Job> = (0..n)
+            .map(|i| Job {
+                moves: [(i >> 8) as u8, i as u8, 0, 0],
+                len: 3,
+                cost: 3,
+                normal_bound: 0,
+                inverse_bound: 0,
+                stat: 0.0,
+            })
+            .collect();
+        let stats: Vec<f32> = (0..n)
+            .map(|_| {
+                let r = rng.next_u64();
+                f32::from((r >> 32) as u16) * f32::from(r as u8 % 4)
+            })
+            .collect();
+        let mut inner = Inner::new(jobs, 16);
+        inner.stats = stats.iter().map(|s| AtomicU32::new(s.to_bits())).collect();
+        sort_parents(&mut inner, &mut Vec::new());
+        let number = |job: &Job| usize::from(job.moves[0]) << 8 | usize::from(job.moves[1]);
+        let mut seen = vec![false; usize::from(n)];
+        for job in &inner.jobs {
+            assert!(!std::mem::replace(&mut seen[number(job)], true));
+            assert_eq!(job.stat.to_bits(), stats[number(job)].to_bits());
+        }
+        assert_eq!(inner.jobs.len(), seen.len());
+        for pair in inner.jobs.windows(2) {
+            assert!(pair[0].stat >= pair[1].stat * (8.0 / 9.0));
+        }
     }
 
     /// The staged sort (its tasks run in any order within a stage) gives
