@@ -181,6 +181,8 @@ pub struct HotTables {
     pub move_keep: [u32; 18],
     /// `Cube::child_lookup` masks by move: all ones for X moves, else 0.
     pub x_move_mask: [u32; 18],
+    /// `solver::ALLOWED_COUNTED`.
+    pub allowed_counted: [[u32; 2]; 6],
 }
 
 /// Each of `N` constants as halves (`index`: as lookup indices).
@@ -296,6 +298,7 @@ pub static HOT_TABLES: HotTables = HotTables {
     },
     stat_pairs: crate::lanes::STAT_PAIRS,
     allowed_after: crate::solver::ALLOWED_AFTER_CONST,
+    allowed_counted: crate::solver::ALLOWED_COUNTED,
     face_keep: {
         let mut result = [0u32; 6];
         let mut face = 0;

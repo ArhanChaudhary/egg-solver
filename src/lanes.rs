@@ -48,7 +48,7 @@ use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::move_cost;
 use crate::simd::{Cube, HOT_TABLES};
 use crate::solver::{
-    Solver, Stats, ALLOWED_AFTER, ALL_MOVES, MAX_TARGET, MAX_TARGET_QTM, QUARTER_TURNS,
+    counted, Solver, Stats, ALLOWED_AFTER, ALL_MOVES, MAX_TARGET, MAX_TARGET_QTM, QUARTER_TURNS,
 };
 use crate::symstart::SymFilter;
 
@@ -143,8 +143,9 @@ struct Node {
     other: Cube,
     /// Lower bound of the other side (`other`).
     other_side_bound: u8,
-    /// Allowed moves on the other side.
-    other_moves: u32,
+    /// Allowed moves on the other side, and the quarter turns among them,
+    /// each with its number (`solver::counted`).
+    other_moves: [u32; 2],
     /// Moves still to try on the chosen side. Faces whose bound exceeds
     /// the remaining depth are removed eagerly (sibling-face pruning).
     todo: u32,
@@ -626,7 +627,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             moved: Cube::solved(),
             other: Cube::solved(),
             other_side_bound: 0,
-            other_moves: 0,
+            other_moves: [0; 2],
             todo: 0,
             skip: 0,
             remaining_depth: 0,
@@ -1255,7 +1256,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 moved: cube,
                 other: inverse,
                 other_side_bound: job.inverse_bound,
-                other_moves: ALL_MOVES,
+                other_moves: counted_pair(ALL_MOVES),
                 todo: allowed & children,
                 skip: 0,
                 remaining_depth,
@@ -1331,7 +1332,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     moved: cube,
                     other: inverse,
                     other_side_bound: job.inverse_bound,
-                    other_moves: inverse_moves,
+                    other_moves: counted_pair(inverse_moves),
                     todo: if remaining_depth == 1 {
                         normal_moves & inverse_moves
                     } else {
@@ -1872,40 +1873,47 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let parent = unsafe { self.stack.get_unchecked(self.depth) };
         let child_remaining = parent.remaining_depth - move_cost(QTM, self.pending_move);
         let parent_normal = parent.normal;
-        // Allowed moves on the moved side and on the other side.
+        // Allowed moves on the moved side and on the other side, or only the
+        // quarter turns among them, with their numbers.
         // SAFETY: the pending face is below 6.
-        let mut moved_moves = unsafe {
+        let [moved_all, moved_quarter] = unsafe {
             *HOT_TABLES
-                .allowed_after
+                .allowed_counted
                 .get_unchecked(self.pending_face as usize)
         };
-        let mut other_side_moves = parent.other_moves;
-        if tight::<QTM>(other_bound, child_remaining) {
-            moved_moves &= QUARTER_TURNS;
-        }
-        if tight::<QTM>(moved_bound, child_remaining) {
-            other_side_moves &= QUARTER_TURNS;
-        }
+        let [other_all, other_quarter] = parent.other_moves;
+        let moved_moves = std::hint::select_unpredictable(
+            tight::<QTM>(other_bound, child_remaining),
+            moved_quarter,
+            moved_all,
+        );
+        let other_side_moves = std::hint::select_unpredictable(
+            tight::<QTM>(moved_bound, child_remaining),
+            other_quarter,
+            other_all,
+        );
         // Whether the child generates its children on the moved side, as
         // `make_node` chooses (fewer moves; ties go to the normal cube; with
         // one move left the normal cube, with the moves allowed on both
         // sides). (`+ parent_normal` turns `<` into `<=` when the moved side
         // is the normal one: the tie rule.)
         let (moved_side, todo) = if child_remaining == 1 {
-            (parent_normal, moved_moves & other_side_moves)
+            (parent_normal, moved_moves & other_side_moves & ALL_MOVES)
         } else {
             let moved_has_fewer =
-                moved_moves.count_ones() < other_side_moves.count_ones() + u32::from(parent_normal);
-            (
-                moved_has_fewer,
-                std::hint::select_unpredictable(moved_has_fewer, moved_moves, other_side_moves),
-            )
+                moved_moves >> 24 < (other_side_moves >> 24) + u32::from(parent_normal);
+            let todo =
+                std::hint::select_unpredictable(moved_has_fewer, moved_moves, other_side_moves);
+            (moved_has_fewer, todo & ALL_MOVES)
         };
         let child = Node {
             moved: Cube::select(moved_side, moved, other),
             other: Cube::select(moved_side, other, moved),
             other_side_bound: std::hint::select_unpredictable(moved_side, other_bound, moved_bound),
-            other_moves: std::hint::select_unpredictable(moved_side, other_side_moves, moved_moves),
+            other_moves: [
+                std::hint::select_unpredictable(moved_side, other_side_moves, moved_moves),
+                std::hint::select_unpredictable(moved_side, other_quarter, moved_quarter),
+            ],
             todo,
             skip: 0,
             remaining_depth: child_remaining,
@@ -1926,7 +1934,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         moved_bound,
                         other_bound,
                         allowed,
-                        parent.other_moves,
+                        parent.other_moves[0] & ALL_MOVES,
                     )
                 } else {
                     (
@@ -1934,7 +1942,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         moved,
                         other_bound,
                         moved_bound,
-                        parent.other_moves,
+                        parent.other_moves[0] & ALL_MOVES,
                         allowed,
                     )
                 };
@@ -2051,7 +2059,11 @@ fn make_node(
         moved: Cube::select(normal, cube, inverse),
         other: Cube::select(normal, inverse, cube),
         other_side_bound: std::hint::select_unpredictable(normal, inverse_bound, normal_bound),
-        other_moves: std::hint::select_unpredictable(normal, inverse_moves, normal_moves),
+        other_moves: counted_pair(std::hint::select_unpredictable(
+            normal,
+            inverse_moves,
+            normal_moves,
+        )),
         todo,
         skip: 0,
         remaining_depth,
@@ -2061,6 +2073,12 @@ fn make_node(
         mv_normal,
         twin_values: [0xFF; 6],
     }
+}
+
+/// `Node::other_moves` for a node with `moves` allowed on the other side.
+#[inline(always)]
+const fn counted_pair(moves: u32) -> [u32; 2] {
+    [counted(moves), counted(moves & QUARTER_TURNS)]
 }
 
 /// The moves allowed at a job's root by its last move.

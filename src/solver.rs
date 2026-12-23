@@ -73,6 +73,26 @@ pub(crate) const ALLOWED_AFTER_CONST: [u32; 6] = allowed_after_table();
 /// Moves allowed after a move on each face (see `allowed_after_table`).
 pub static ALLOWED_AFTER: [u32; 6] = ALLOWED_AFTER_CONST;
 
+/// `moves` with their number in the top byte, so that comparing two sides'
+/// numbers of moves takes two shifts.
+#[inline(always)]
+pub(crate) const fn counted(moves: u32) -> u32 {
+    moves | moves.count_ones() << 24
+}
+
+/// `counted` moves allowed after a move on each face: all of them
+/// (`ALLOWED_AFTER`), and the quarter turns among them.
+pub(crate) const ALLOWED_COUNTED: [[u32; 2]; 6] = {
+    let mut table = [[0; 2]; 6];
+    let mut face = 0;
+    while face < 6 {
+        let moves = ALLOWED_AFTER_CONST[face];
+        table[face] = [counted(moves), counted(moves & QUARTER_TURNS)];
+        face += 1;
+    }
+    table
+};
+
 /// The tables of a search, and the hot path's lookups.
 ///
 /// ```compile_fail,E0616
