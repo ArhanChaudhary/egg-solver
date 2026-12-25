@@ -259,22 +259,26 @@ pub fn cocsep(cube: Cube) -> usize {
     }
 }
 
-/// `3 * cocsep(cube)` (the byte offset of its packed entry), from tables
-/// scaled by 3 (no multiply on the index path; part of m6-micro's index
-/// patch: +0.7% at 1T, -0.4% at 48T).
+/// Two parts of `3 * cocsep(cube)` (the byte offset of its packed entry),
+/// that of the orientations and that of the tetrads, from tables scaled by 3
+/// (no multiply on the index path; part of m6-micro's index patch: +0.7% at
+/// 1T, -0.4% at 48T). (Not summed: one can join the table's address
+/// meanwhile, and the load adds the other.)
 #[must_use]
 #[inline(always)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "hot path: `usize` is 64 bits and the pext results are below 2^14"
 )]
-pub fn cocsep_x3(cube: Cube) -> usize {
+pub fn cocsep_x3(cube: Cube) -> (usize, usize) {
     let (co_fields, tetrads) = corner_fields(cube);
+    // SAFETY: the fields index tables of all their values (8, 6 and 8 bits).
     unsafe {
         let tabs = &crate::simd::HOT_TABLES;
-        (*tabs.co_low_x3.get_unchecked((co_fields & 0xFF) as usize)
-            + *tabs.co_high_x3.get_unchecked((co_fields >> 8) as usize)
-            + u32::from(*tabs.tetrads_x3.get_unchecked(tetrads as usize))) as usize
+        let orientations = *tabs.co_low_x3.get_unchecked((co_fields & 0xFF) as usize)
+            + *tabs.co_high_x3.get_unchecked((co_fields >> 8) as usize);
+        let tetrads = *tabs.tetrads_x3.get_unchecked(tetrads as usize);
+        (orientations as usize, usize::from(tetrads))
     }
 }
 
@@ -525,7 +529,8 @@ mod tests {
         let mut rng = Rng(17);
         for _ in 0..2000 {
             let c = Cube::from_cubie(&CubieCube::random(&mut rng));
-            assert_eq!(cocsep_x3(c), 3 * cocsep(c));
+            let (orientations, tetrads) = cocsep_x3(c);
+            assert_eq!(orientations + tetrads, 3 * cocsep(c));
         }
     }
 
