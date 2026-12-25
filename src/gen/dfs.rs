@@ -7,7 +7,7 @@
 //! `base + 2` instead:
 //!
 //! 1. a BFS over h11 entries, kept in sorted vectors, up to `prefix_depth`
-//!    (8: 7.4M entries, ~60 MB);
+//!    (8: 7.4M entries, ~60 MB; 7 for bases below 9: 0.6M);
 //! 2. for each further depth `L`, one depth-first pass from every entry at
 //!    `prefix_depth` (one per self-symmetry orbit: symmetric entries are the
 //!    same coset) over the canonical move sequences of length
@@ -58,12 +58,16 @@ use hashbrown::HashSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-/// Depth of the BFS prefix (see the module docs). Deeper costs memory (depth
-/// 9 has 86M entries), shallower costs more redundant DFS paths.
+/// Largest depth of the BFS prefix (see the module docs). Deeper costs memory
+/// (depth 9 has 86M entries), shallower costs more redundant DFS paths.
 pub const PREFIX_DEPTH: u8 = 8;
 /// `PREFIX_DEPTH` of QTM tables (QTM depth 10 has about as many entries as
 /// HTM depth 8).
 pub const PREFIX_DEPTH_QTM: u8 = 10;
+/// Fewest moves that the last pass walks from each root. A root costs its
+/// place in the prefix and 18 lookups per pass, as much as 50-300 leaves:
+/// little next to the ~2400 leaves of three moves, but not the ~180 of two.
+const LAST_PASS_MOVES: u8 = 3;
 
 /// Settings of a generation run.
 #[derive(Clone, Debug)]
@@ -80,7 +84,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The default prefix depth of `metric` for `base`: at most `base + 2`.
+    /// The default prefix depth of `metric` for `base`: `LAST_PASS_MOVES`
+    /// below the last pass (`base + 2`) or less, but at least 1.
     #[must_use]
     pub fn default_prefix_depth(metric: Metric, base: u8) -> u8 {
         let depth = if metric.is_qtm() {
@@ -88,7 +93,8 @@ impl Settings {
         } else {
             PREFIX_DEPTH
         };
-        depth.min(base.saturating_add(2))
+        let deepest = base.saturating_add(2).saturating_sub(LAST_PASS_MOVES);
+        depth.min(deepest.max(1))
     }
 }
 
