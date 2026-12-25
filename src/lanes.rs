@@ -604,7 +604,13 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// terms in the child's subtree), by `stack[1].mv`: at the root, the
     /// pending child's move (see `advance`).
     child_stats: [f32; 18],
+    /// The lane's work. Its `lookups` are counted by the round loops, not by
+    /// the visits: each visit resolves one lookup, and each round visits
+    /// every active lane once.
     pub stats: Stats,
+    /// (Stream mode) The number of the round in which the cube was started
+    /// (`run_lanes_metric`).
+    start_round: u64,
     pub solution: Vec<u8>,
     /// Lane of `share`: `advance` returns `Step::JobDone` at the end of a
     /// job instead of starting the lane's next one.
@@ -683,6 +689,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             job_stat: 0.0,
             child_stats: [0.0; 18],
             stats: Stats::default(),
+            start_round: 0,
             solution: Vec::new(),
             shared: false,
         }
@@ -1781,7 +1788,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 self.depth < MAXD && self.pending_move < 18 && self.pending_face < 6,
             );
         }
-        self.stats.lookups += 1;
         // (An X move: one move in either metric.)
         let child_remaining = self.stack[self.depth].remaining_depth - 1;
         let face = self.pending_face as usize;
@@ -1820,7 +1826,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// Resolve the moved side's lookup and advance the lane.
     #[inline(always)]
     fn resolve_moved(&mut self, moved_bound: u8, solver: &Solver) -> Step {
-        self.stats.lookups += 1;
         let other_bound = self.pending_other_bound;
         // SAFETY: bounds are below 16 (4-bit table entries and corner
         // depths, or base + 3; the twin value is known for every X' move
@@ -2247,26 +2252,29 @@ pub fn run_lanes_metric<const QTM: bool>(
         };
     // Give `lane` a new cube and advance it to its first lookup (past
     // solutions found on the way); returns false if there are no cubes left.
-    let refill =
-        |lane: &mut Lane<QTM>, done: &mut dyn FnMut(usize, Option<Vec<u8>>, Stats, f64)| -> bool {
-            loop {
-                if !fetch(lane, done) {
-                    return false;
-                }
-                let solution = match lane.advance_cold(solver) {
-                    Step::Pending => return true,
-                    Step::Unsolved => None,
-                    Step::Found | Step::JobDone => Some(lane.reconstruct()),
-                };
-                let seconds = lane.started.elapsed().as_secs_f64();
-                done(lane.cube_index, solution, lane.stats, seconds);
+    let refill = |lane: &mut Lane<QTM>,
+                  round: u64,
+                  done: &mut dyn FnMut(usize, Option<Vec<u8>>, Stats, f64)|
+     -> bool {
+        lane.start_round = round;
+        loop {
+            if !fetch(lane, done) {
+                return false;
             }
-        };
+            let solution = match lane.advance_cold(solver) {
+                Step::Pending => return true,
+                Step::Unsolved => None,
+                Step::Found | Step::JobDone => Some(lane.reconstruct()),
+            };
+            let seconds = lane.started.elapsed().as_secs_f64();
+            done(lane.cube_index, solution, lane.stats, seconds);
+        }
+    };
     // The active lanes are `lanes[..n_active]` (no per-visit activity test:
     // +1.9% when added, part of m4-micro's +7.7% at 48T).
     let mut n_active = 0;
     for index in 0..lanes.len() {
-        if refill(&mut lanes[index], &mut done) {
+        if refill(&mut lanes[index], 0, &mut done) {
             // SAFETY: `n_active <= index < lanes.len()` (`ptr::swap` allows
             // the two to be the same lane).
             unsafe {
@@ -2280,7 +2288,10 @@ pub fn run_lanes_metric<const QTM: bool>(
     // issued one round earlier, then advances it to its next lookup. Every
     // lane has one miss in flight with a whole round of slack. (+15.9% at
     // 48T over the 3-phase lockstep when added, single-pass.)
+    // (Rounds are numbered from 1.)
+    let mut round = 0u64;
     while n_active > 0 && !stop.load(Relaxed) {
+        round += 1;
         let mut gone: Option<*const Lane<QTM>> = None;
         // SAFETY: `n_active <= lanes.len()`.
         for lane in unsafe { lanes.get_unchecked_mut(..n_active) } {
@@ -2295,8 +2306,9 @@ pub fn run_lanes_metric<const QTM: bool>(
                 Phase::WaitMoved => lane.resolve_moved(value, solver),
             };
             if let Step::Found | Step::Unsolved = outcome {
+                lane.stats.lookups = round - lane.start_round;
                 lane.report_stream(outcome, &mut done);
-                if !refill(lane, &mut done) {
+                if !refill(lane, round, &mut done) {
                     // (The rest of the round waits for the next one.)
                     gone = Some(lane);
                     break;
@@ -2310,6 +2322,10 @@ pub fn run_lanes_metric<const QTM: bool>(
             unsafe {
                 let base = lanes.as_mut_ptr();
                 let index = lane.offset_from(base.cast_const()).cast_unsigned();
+                // (The lanes after it were not visited in this round.)
+                for unvisited in index + 1..=n_active {
+                    (*base.add(unvisited)).start_round += 1;
+                }
                 std::ptr::swap(base.add(index), base.add(n_active));
             }
         }
