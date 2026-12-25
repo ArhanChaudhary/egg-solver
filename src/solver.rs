@@ -420,11 +420,13 @@ impl<'a> Solver<'a> {
     #[inline(always)]
     pub(crate) fn index(&self, cube: Cube) -> (u64, u8) {
         // `self.corners.packed(cocsep(cube))`
-        // SAFETY: `cocsep_x3` is 3 * a coordinate below `N_COCSEP`, and the
-        // packed table has 3 * N_COCSEP + 1 bytes (4-byte reads).
+        let (orientations, tetrads) = cocsep_x3(cube);
+        // SAFETY: the parts add up to 3 * a coordinate below `N_COCSEP`, and
+        // the packed table has 3 * N_COCSEP + 1 bytes (4-byte reads).
         let packed = unsafe {
             self.packed_ptr
-                .add(cocsep_x3(cube))
+                .add(tetrads)
+                .add(orientations)
                 .cast::<u32>()
                 .read_unaligned()
         };
