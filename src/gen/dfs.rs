@@ -44,7 +44,7 @@
 //! (`PREFIX_DEPTH_QTM`).
 
 use super::decode_index;
-use crate::coord::{cocsep, h11_key, index_sym, reduce_key, N_MSPLIT, N_SLOTS};
+use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
 use crate::cubie::Move;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
@@ -413,19 +413,13 @@ fn prefetch_write(words: &[AtomicU64], w: usize) {
     crate::prefetch::write(words.as_ptr().wrapping_add(w));
 }
 
-/// Index constants of `coord::index_sym` for `k`.
-fn index_consts(k: u32) -> (u64, u32) {
-    (1 << (k + 9), (u32::MAX.unbounded_shr(32 - k)) << (28 - k))
-}
-
 /// Generator state shared by the threads.
 struct Run<'p, 'a> {
     corners: &'p Cocsep,
     settings: &'p Settings,
     prefix: &'p Prefix,
     part: &'p Part<'a>,
-    row_mul: u64,
-    eo_mask: u32,
+    index_shape: IndexShape,
     /// Classes of the part's rows, the first and how many more (leaves of
     /// other classes are skipped before their edge coordinates are computed).
     first_class: usize,
@@ -444,13 +438,7 @@ impl Run<'_, '_> {
         }
         // SAFETY: classes are below N_CLASSES.
         if unsafe { *self.corners.self_symmetries.get_unchecked(class) } == 1 {
-            marker.push(index_sym(
-                c,
-                packed_sym_to_rep(d),
-                class,
-                self.row_mul,
-                self.eo_mask,
-            ));
+            marker.push(index_sym(c, packed_sym_to_rep(d), class, self.index_shape));
         } else {
             for_each_entry(self.corners, c, |e| {
                 marker.push(reduce_key(e, self.settings.k));
@@ -659,14 +647,12 @@ impl<'c> Generator<'c> {
         let class =
             |row: u64| usize::try_from(row / rows_per_class).map_err(|_| TableError::TooLarge(k));
         let (first_class, last_class) = (class(rows.start)?, class(rows.end - 1)?);
-        let (row_mul, eo_mask) = index_consts(k);
         let run = Run {
             corners: self.corners,
             settings: &self.settings,
             prefix: &self.prefix,
             part,
-            row_mul,
-            eo_mask,
+            index_shape: IndexShape::new(k),
             first_class,
             more_classes: last_class - first_class,
         };
