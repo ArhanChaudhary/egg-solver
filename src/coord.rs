@@ -27,8 +27,8 @@
 use crate::simd::Cube;
 #[cfg(backend = "x86")]
 use std::arch::x86_64::{
-    _mm256_add_epi8, _mm256_movemask_epi8, _mm256_shuffle_epi8, _mm256_slli_epi16,
-    _mm256_xor_si256, _pdep_u32, _pext_u32, _pext_u64,
+    _mm256_movemask_epi8, _mm256_permute4x64_epi64, _mm256_shuffle_epi8, _mm256_slli_epi16,
+    _mm256_xor_si256, _pdep_u32, _pext_u32,
 };
 // The portable backend's versions of the parts that use BMI2 and movemasks
 // here (same results; see `portable/coord.rs`).
@@ -218,8 +218,8 @@ fn corner_fields(cube: Cube) -> (u64, u64) {
         // (Miri cannot run inline asm: the same pexts as intrinsics.)
         #[cfg(miri)]
         {
-            co_fields = _pext_u64(corners, tabs.co_pext_mask);
-            tetrads = _pext_u64(corners, tabs.tetrad_pext_mask);
+            co_fields = std::arch::x86_64::_pext_u64(corners, tabs.co_pext_mask);
+            tetrads = std::arch::x86_64::_pext_u64(corners, tabs.tetrad_pext_mask);
         }
         // (The masks are memory operands: no 64-bit immediates to load;
         // +1.7% when added, part of m4-micro's +7.7% at 48T.)
@@ -341,12 +341,11 @@ pub fn edge_parts_sym(cube: Cube, sym: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// `edge_parts_sym` with the eo part unshifted: the eo of edges 0..11 in
-/// bits 16..28 (all else zero).
+/// bits 16..28 (the other bits are unspecified). The edges go through both
+/// lanes, the lower one with the S-slice flag of each piece in bit 7, the
+/// upper one with that of not being of the E-slice: one movemask gives both
+/// masks.
 #[cfg(backend = "x86")]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "x86-64: the u64 pext result indexes a 256-entry table"
-)]
 #[inline(always)]
 fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     unsafe {
@@ -359,39 +358,19 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         // shuffle (part of m7's µop stack: +1.5% at 1T averaged over code
         // offsets, even at 48T).
         let position_eo = crate::simd::load(&entry.perm_eo);
+        // (Ready long before `entry`, whose symmetry comes from the corners.)
+        let edges = _mm256_permute4x64_epi64::<0xEE>(cube.0);
         let classes = _mm256_xor_si256(
-            _mm256_xor_si256(_mm256_shuffle_epi8(classify, cube.0), cube.0),
+            _mm256_xor_si256(_mm256_shuffle_epi8(classify, edges), edges),
             position_eo,
         );
         let conj = _mm256_shuffle_epi8(classes, positions);
-        // Masks of edge positions 0..12, in bits 16..28 (all else zero).
-        let e_mask = _mm256_movemask_epi8(conj).cast_unsigned();
-        // asm: LLVM would turn movemask(conj + conj) into vptestmb + kmovd,
-        // which is ~1.5 cycles longer on Zen 5 (this mask feeds the pext;
-        // part of m1-micro's +2.2% at 48T).
-        let doubled = _mm256_add_epi8(conj, conj);
-        // (A 64-bit output: the 32-bit write zero-extends, and the 64-bit
-        // pext below then needs no zero extension of `s_mask`.)
-        let s_mask: u64;
-        #[cfg(miri)]
-        {
-            s_mask = u64::from(_mm256_movemask_epi8(doubled).cast_unsigned());
-        }
-        #[cfg(not(miri))]
-        std::arch::asm!("vpmovmskb {s:e}, {zz}", s = out(reg) s_mask, zz = in(ymm_reg) doubled,
-            options(pure, nomem, nostack, preserves_flags));
+        // S-slice positions in bits 0..12, the non-E ones in bits 16..28.
+        let masks = _mm256_movemask_epi8(conj).cast_unsigned();
+        let non_e = masks >> 16;
         let eo_bits = _mm256_movemask_epi8(_mm256_slli_epi16(conj, 3)).cast_unsigned();
-        // The non-E positions (`e_mask` is within bits 16..28): the mask of
-        // the pext, and (shifted) the index of the complemented eslot
-        // table, which saves a copy of `e_mask`.
-        let non_e = e_mask ^ 0x0FFF_0000;
-        // (64-bit pext: no zero extension of the index.)
-        let msplit = u64::from(
-            *tabs
-                .rank8
-                .get_unchecked(_pext_u64(s_mask, u64::from(non_e)) as usize),
-        );
-        let eslot = u64::from(*tabs.eslot_complement.get_unchecked((non_e >> 16) as usize));
+        let msplit = u64::from(*tabs.rank8.get_unchecked(_pext_u32(masks, non_e) as usize));
+        let eslot = u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize));
         (msplit, eo_bits, eslot)
     }
 }
