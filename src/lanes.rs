@@ -167,8 +167,23 @@ struct Node {
     /// coordinate only depends on the coset H X^-1 b. Only written when it
     /// is at most `remaining_depth - 1`: otherwise X' is in `skip` and never
     /// generated. (Sharing the X and X' lookup: -29% lookups, +10% at 48T
-    /// when added, twin-lookup.)
-    twin_values: [u8; 6],
+    /// when added, twin-lookup.) (8 bytes, the last two 0xFF: a new node's
+    /// are one store of all ones.)
+    twin_values: [u8; 8],
+}
+
+/// `Node::twin_values` of the faces' values.
+#[inline(always)]
+const fn node_twins(faces: [u8; 6]) -> [u8; 8] {
+    let [t0, t1, t2, t3, t4, t5] = faces;
+    [t0, t1, t2, t3, t4, t5, 0xFF, 0xFF]
+}
+
+/// The faces' values of `Node::twin_values`.
+#[inline(always)]
+const fn face_twins(twins: [u8; 8]) -> [u8; 6] {
+    let [t0, t1, t2, t3, t4, t5, _, _] = twins;
+    [t0, t1, t2, t3, t4, t5]
 }
 
 /// A move prefix searched as a unit (see `solver::Job`); the cubes are
@@ -636,7 +651,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             lower_bound: 0,
             mv: 0,
             mv_normal: true,
-            twin_values: [0xFF; 6],
+            twin_values: [0xFF; 8],
         };
         Lane {
             cube_index: 0,
@@ -1134,7 +1149,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 // in the cache; reading it took 2-3% of the samples, c7).
                 ChildOrder {
                     codes,
-                    twin_values: root.twin_values,
+                    twin_values: face_twins(root.twin_values),
                     done: tag | ALL_MOVES,
                     _pad: 0,
                 }
@@ -1148,7 +1163,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
                 ChildOrder {
                     codes: merged,
-                    twin_values: root.twin_values,
+                    twin_values: face_twins(root.twin_values),
                     done: tag | done_now(order, tag) | children,
                     _pad: 0,
                 }
@@ -1269,7 +1284,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 lower_bound: 0,
                 mv: 0,
                 mv_normal: true,
-                twin_values: order.twin_values,
+                twin_values: node_twins(order.twin_values),
             };
             return true;
         }
@@ -1351,7 +1366,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     lower_bound: 0,
                     mv: 0,
                     mv_normal: true,
-                    twin_values: [0xFF; 6],
+                    twin_values: [0xFF; 8],
                 }
             } else {
                 make_node(
@@ -1992,7 +2007,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             lower_bound: 0,
             mv: self.pending_move,
             mv_normal: parent_normal,
-            twin_values: [0xFF; 6],
+            twin_values: [0xFF; 8],
         };
         #[cfg(debug_assertions)]
         {
@@ -2138,7 +2153,7 @@ fn make_node(
         lower_bound: 0,
         mv,
         mv_normal,
-        twin_values: [0xFF; 6],
+        twin_values: [0xFF; 8],
     }
 }
 
