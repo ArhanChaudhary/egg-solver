@@ -103,6 +103,50 @@ fn mark_new(words: &[AtomicU64], index: u64) {
     }
 }
 
+/// Marks (`mark_new`) of one thread, in a ring: each entry is prefetched
+/// when it is pushed and marked `RING` pushes later, so that about `RING`
+/// table misses are in flight.
+struct Marks<'a> {
+    words: &'a [AtomicU64],
+    ring: [u64; RING],
+    head: usize,
+}
+
+const RING: usize = 32;
+
+/// An empty ring slot.
+const EMPTY: u64 = u64::MAX;
+
+impl<'a> Marks<'a> {
+    fn new(words: &'a [AtomicU64]) -> Self {
+        Marks {
+            words,
+            ring: [EMPTY; RING],
+            head: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, index: u64) {
+        let (w, _) = entry_position(index);
+        crate::prefetch::read(self.words.as_ptr().wrapping_add(w));
+        let older = std::mem::replace(&mut self.ring[self.head % RING], index);
+        self.head = (self.head + 1) % RING;
+        if older != EMPTY {
+            mark_new(self.words, older);
+        }
+    }
+
+    /// Mark the entries still in the ring.
+    fn finish(self) {
+        for index in self.ring {
+            if index != EMPTY {
+                mark_new(self.words, index);
+            }
+        }
+    }
+}
+
 /// Atomically lower the 4-bit group minimum of the group containing word `w`.
 fn lower_group_min(words: &[AtomicU64], w: usize, depth: u64) {
     let _ = words[w & !1].try_update(Relaxed, Relaxed, |bits| {
@@ -287,6 +331,7 @@ impl Generator<'_> {
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
     /// words `first..end` as new (code 2).
     fn expand_forward(&self, words: &[AtomicU64], first: usize, end: usize) {
+        let mut marks = Marks::new(words);
         for (w, word) in (first as u64..).zip(&words[first..end]) {
             let bits = word.load(Relaxed);
             let mask = entry_low_bits(w);
@@ -299,10 +344,11 @@ impl Generator<'_> {
                 let cube = decode_index(self.corners, self.k, w * 32 + bit / 2);
                 for &mv in bfs_moves(self.metric) {
                     let neighbor = cube.apply_move(mv);
-                    self.for_each_index(neighbor, |i| mark_new(words, i));
+                    self.for_each_index(neighbor, |i| marks.push(i));
                 }
             }
         }
+        marks.finish();
     }
 
     /// Mark the unvisited (code 3) entries in words `first..end` that have a
