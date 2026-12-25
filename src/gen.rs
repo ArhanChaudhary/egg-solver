@@ -264,7 +264,7 @@ impl Generator<'_> {
     /// number of entries per depth.
     ///
     /// # Safety
-    /// `memory` must be writable, with no non-atomic access or immutable byte
+    /// `memory` must be writable, with no other access or immutable byte
     /// reference to its contents until generation finishes.
     ///
     /// # Errors
@@ -356,7 +356,10 @@ impl Generator<'_> {
             let relabel = depth != last;
             let new_entries = AtomicU64::new(0);
             self.for_word_chunks(n_words, |first, end| {
-                let count = self.finish_level(words, first, end, depth, relabel);
+                // SAFETY: the chunks are disjoint and of whole rows, the
+                // level's expansion has ended, and nobody else uses the
+                // memory (the caller's contract).
+                let count = unsafe { self.finish_level(words, first, end, depth, relabel) };
                 new_entries.fetch_add(count, Relaxed);
                 progress::advance(1);
             })?;
@@ -477,9 +480,14 @@ impl Generator<'_> {
         }
     }
 
-    /// Count the new (code 2) entries in words `first..end`, update group
-    /// minima and derived tables, and optionally relabel (1 -> 0, 2 -> 1).
-    fn finish_level(
+    /// Count the new (code 2) entries in words `first..end` (whole rows),
+    /// update group minima and derived tables, and optionally relabel (1 ->
+    /// 0, 2 -> 1). A row at a time, with plain loops over its words for the
+    /// compiler to vectorize; rows that stay as they are are not written.
+    ///
+    /// # Safety
+    /// Nothing else may access words `first..end` during the call.
+    unsafe fn finish_level(
         &self,
         words: &[AtomicU64],
         first: usize,
@@ -487,43 +495,87 @@ impl Generator<'_> {
         depth: u64,
         relabel: bool,
     ) -> u64 {
+        let low: [u64; WORDS_PER_ROW] = std::array::from_fn(|w| entry_low_bits(w as u64));
         let mut count = 0;
         // Last derived index updated per derived table: neighboring h11
         // entries often share one.
         let mut last = [u64::MAX; 8];
-        for wi in first..end {
-            let w = wi as u64;
-            let bits = words[wi].load(Relaxed);
-            let mask = entry_low_bits(w);
-            let lo = bits & mask;
-            let hi = (bits >> 1) & mask;
-            let mut new = hi & !lo; // code 2
-            if new != 0 {
-                count += u64::from(new.count_ones());
-                lower_group_min(words, wi, depth);
-                while new != 0 && !self.derived.is_empty() {
-                    let bit = u64::from(new.trailing_zeros());
-                    new ^= new.isolate_lowest_one();
-                    let index = w * 32 + bit / 2;
-                    for (last, (meta, derived_words)) in last.iter_mut().zip(&self.derived) {
-                        let j = reduce_index(index, self.k, meta.k);
-                        if j == *last {
-                            continue;
-                        }
-                        *last = j;
-                        let code = depth.saturating_sub(u64::from(meta.base)).min(3);
-                        lower_derived(derived_words, j, code, depth);
-                    }
+        let rows = words[first..end].as_chunks::<WORDS_PER_ROW>().0;
+        for (first_word, row) in (first as u64..).step_by(WORDS_PER_ROW).zip(rows) {
+            let row = row.as_ptr().cast_mut().cast::<[u64; WORDS_PER_ROW]>();
+            // SAFETY: the caller's contract; `AtomicU64` has the layout of
+            // `u64` and allows writes through a shared reference.
+            let old = unsafe { row.read() };
+            let mut new = [0; WORDS_PER_ROW];
+            let mut row_now = old;
+            let mut found = 0;
+            let outputs = new.iter_mut().zip(&mut row_now);
+            for ((new, now), (&old, &low)) in outputs.zip(old.iter().zip(&low)) {
+                let (lo, hi) = (old & low, (old >> 1) & low);
+                *new = hi & !lo; // code 2
+                found |= *new;
+                if relabel {
+                    let keep = old & !(low | (low << 1));
+                    *now = keep | hi | ((hi & lo) << 1);
                 }
             }
-            if relabel {
-                // reload: lower_group_min may have changed this word
-                let bits = words[wi].load(Relaxed);
-                let keep = !(mask | (mask << 1));
-                words[wi].store((bits & keep) | hi | ((hi & lo) << 1), Relaxed);
+            if found != 0 {
+                count += new.iter().map(|n| u64::from(n.count_ones())).sum::<u64>();
+                for (now, new) in row_now
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(new.as_chunks::<2>().0)
+                {
+                    // (The group minimum: the low 4 bits of the first word.)
+                    let lowered = (now[0] & !15) | (now[0] & 15).min(depth);
+                    if new[0] | new[1] != 0 {
+                        now[0] = lowered;
+                    }
+                }
+                if !self.derived.is_empty() {
+                    self.lower_derived_tables(first_word, &new, depth, &mut last);
+                }
+            }
+            let changed = old
+                .iter()
+                .zip(&row_now)
+                .fold(0, |bits, (old, now)| bits | (old ^ now));
+            if changed != 0 {
+                // SAFETY: as above.
+                unsafe { row.write(row_now) };
             }
         }
         count
+    }
+
+    /// Lower the derived tables' entries that cover the entries `new` (the
+    /// low bits of their slots) of the row from word `first_word` on to
+    /// `depth`. `last`: the entry last lowered in each.
+    fn lower_derived_tables(
+        &self,
+        first_word: u64,
+        new: &[u64; WORDS_PER_ROW],
+        depth: u64,
+        last: &mut [u64; 8],
+    ) {
+        for (w, &new) in (first_word..).zip(new) {
+            let mut new = new;
+            while new != 0 {
+                let bit = u64::from(new.trailing_zeros());
+                new ^= new.isolate_lowest_one();
+                let index = w * 32 + bit / 2;
+                for (last, (meta, derived_words)) in last.iter_mut().zip(&self.derived) {
+                    let j = reduce_index(index, self.k, meta.k);
+                    if j == *last {
+                        continue;
+                    }
+                    *last = j;
+                    let code = depth.saturating_sub(u64::from(meta.base)).min(3);
+                    lower_derived(derived_words, j, code, depth);
+                }
+            }
+        }
     }
 }
 
