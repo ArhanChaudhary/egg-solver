@@ -24,8 +24,10 @@ pub mod collapse;
 pub mod dfs;
 pub mod progress;
 
-use crate::coord::{cocsep, cube_from_edge_key_internal, h11_key, reduce_key, split_index};
-use crate::cubie::Move;
+use crate::coord::{
+    cocsep, cube_from_edge_key_internal, h11_key, index_sym, reduce_key, split_index, IndexShape,
+};
+use crate::cubie::{Move, N_MOVES};
 use crate::metric::Metric;
 use crate::simd::Cube;
 use crate::tables::{
@@ -80,8 +82,45 @@ pub fn bfs_moves(metric: Metric) -> &'static [Move] {
 /// A cube of table entry `index`.
 #[inline(always)]
 fn decode_index(corners: &Cocsep, k: u32, index: u64) -> Cube {
+    decode_entry(corners, k, index).1
+}
+
+/// The corner class of table entry `index` and a cube of the entry, with the
+/// corners of the class's representative.
+#[inline(always)]
+fn decode_entry(corners: &Cocsep, k: u32, index: u64) -> (usize, Cube) {
     let (class, edge_key) = split_index(index, k);
-    cube_from_edge_key_internal(corners.representatives[class], edge_key)
+    let cube = cube_from_edge_key_internal(corners.representatives[class], edge_key);
+    (class, cube)
+}
+
+/// The corner entries (`Cocsep::entries`) of a class's representative after
+/// each move: those of the neighbors of all the class's table entries, which
+/// follow each other in the table.
+struct NeighborCorners {
+    class: usize,
+    entries: [u32; N_MOVES],
+}
+
+impl NeighborCorners {
+    #[inline(never)]
+    fn new(corners: &Cocsep, class: usize) -> Self {
+        let representative = corners.representatives[class];
+        NeighborCorners {
+            class,
+            entries: Move::ALL.map(|mv| corners.entries[cocsep(representative.apply_move(mv))]),
+        }
+    }
+
+    /// The corner entries for `class`, kept from the last call if it is the
+    /// same.
+    #[inline(always)]
+    fn of(&mut self, corners: &Cocsep, class: usize) -> &[u32; N_MOVES] {
+        if class != self.class {
+            *self = NeighborCorners::new(corners, class);
+        }
+        &self.entries
+    }
 }
 
 /// The 2-bit code of an entry.
@@ -164,16 +203,18 @@ fn lower_derived(words: &[AtomicU64], index: u64, code: u64, depth: u64) {
 }
 
 impl Generator<'_> {
-    /// Call `f` with the index of `cube` and all indices equivalent to it by
-    /// the self-symmetries of its corner class (the same coset, stored once
-    /// per symmetric variant).
+    /// Call `f` with the index of `cube`, whose corner entry is `entry`, and
+    /// all indices equivalent to it by the self-symmetries of its corner
+    /// class (the same coset, stored once per symmetric variant).
     #[inline(always)]
-    fn for_each_index(&self, cube: Cube, mut f: impl FnMut(u64)) {
-        let entry = unsafe { *self.corners.entries.get_unchecked(cocsep(cube)) };
+    fn for_each_index(&self, cube: Cube, entry: u32, mut f: impl FnMut(u64)) {
+        f(self.index(cube, entry));
         let class = entry_class(entry);
-        let edges = cube.transform_edges(entry_sym_to_rep(entry));
-        f(reduce_key(h11_key(class, edges), self.k));
         let mut syms = unsafe { *self.corners.self_symmetries.get_unchecked(class) } & !1;
+        if syms == 0 {
+            return;
+        }
+        let edges = cube.transform_edges(entry_sym_to_rep(entry));
         while syms != 0 {
             let sym = syms.trailing_zeros() as usize;
             syms ^= syms.isolate_lowest_one();
@@ -184,9 +225,17 @@ impl Generator<'_> {
         }
     }
 
+    /// `for_each_index` of the solved cube.
+    fn for_each_solved_index(&self, f: impl FnMut(u64)) {
+        let solved = Cube::solved();
+        self.for_each_index(solved, self.corners.entries[cocsep(solved)], f);
+    }
+
+    /// The index of `cube`, whose corner entry is `entry`.
     #[inline(always)]
-    fn index(&self, cube: Cube) -> u64 {
-        self.corners.index(cube, self.k)
+    fn index(&self, cube: Cube, entry: u32) -> u64 {
+        let shape = IndexShape::new(self.k);
+        index_sym(cube, entry_sym_to_rep(entry), entry_class(entry), shape)
     }
 
     /// Run `f(first_word, end_word)` over chunks of whole rows in parallel.
@@ -256,7 +305,7 @@ impl Generator<'_> {
         }
         // depth 0
         let mut start = Vec::new();
-        self.for_each_index(Cube::solved(), |i| start.push(i));
+        self.for_each_solved_index(|i| start.push(i));
         start.sort_unstable();
         start.dedup();
         for &i in &start {
@@ -332,6 +381,7 @@ impl Generator<'_> {
     /// words `first..end` as new (code 2).
     fn expand_forward(&self, words: &[AtomicU64], first: usize, end: usize) {
         let mut marks = Marks::new(words);
+        let mut neighbor_corners = NeighborCorners::new(self.corners, 0);
         for (w, word) in (first as u64..).zip(&words[first..end]) {
             let bits = word.load(Relaxed);
             let mask = entry_low_bits(w);
@@ -341,10 +391,11 @@ impl Generator<'_> {
             while frontier != 0 {
                 let bit = u64::from(frontier.trailing_zeros());
                 frontier ^= frontier.isolate_lowest_one();
-                let cube = decode_index(self.corners, self.k, w * 32 + bit / 2);
+                let (class, cube) = decode_entry(self.corners, self.k, w * 32 + bit / 2);
+                let entries = neighbor_corners.of(self.corners, class);
                 for &mv in bfs_moves(self.metric) {
                     let neighbor = cube.apply_move(mv);
-                    self.for_each_index(neighbor, |i| marks.push(i));
+                    self.for_each_index(neighbor, entries[mv.index()], |i| marks.push(i));
                 }
             }
         }
@@ -360,11 +411,13 @@ impl Generator<'_> {
         let mut n_pending = 0;
         let mut neighbors = [[0u64; 18]; BATCH];
         let moves = bfs_moves(self.metric);
-        let flush = |pending: &[u64], neighbors: &mut [[u64; 18]; BATCH]| {
+        let mut neighbor_corners = NeighborCorners::new(self.corners, 0);
+        let mut flush = |pending: &[u64], neighbors: &mut [[u64; 18]; BATCH]| {
             for (p, &index) in pending.iter().enumerate() {
-                let cube = decode_index(self.corners, self.k, index);
+                let (class, cube) = decode_entry(self.corners, self.k, index);
+                let entries = neighbor_corners.of(self.corners, class);
                 for (&mv, slot) in moves.iter().zip(neighbors[p].iter_mut()) {
-                    let i = self.index(cube.apply_move(mv));
+                    let i = self.index(cube.apply_move(mv), entries[mv.index()]);
                     *slot = i;
                     let (w, _) = entry_position(i);
                     crate::prefetch::read(words.as_ptr().wrapping_add(w));
