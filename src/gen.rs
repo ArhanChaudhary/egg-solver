@@ -52,6 +52,10 @@ pub struct Generator<'a> {
     pub metric: Metric,
 }
 
+/// Entries whose neighbors a backward step looks up together.
+const BACKWARD_BATCH: usize = 32;
+const FACES: usize = 6;
+
 /// The 12 quarter turns.
 pub const QUARTER_MOVES: [Move; 12] = [
     Move::U,
@@ -403,36 +407,11 @@ impl Generator<'_> {
     }
 
     /// Mark the unvisited (code 3) entries in words `first..end` that have a
-    /// frontier neighbor as new (code 2). Entries go in batches of 8: their
-    /// 144 neighbor lookups are prefetched first.
+    /// frontier neighbor as new (code 2).
     fn expand_backward(&self, words: &[AtomicU64], first: usize, end: usize) {
-        const BATCH: usize = 8;
-        let mut pending: [u64; BATCH] = [0; BATCH];
+        let mut pending = [0u64; BACKWARD_BATCH];
         let mut n_pending = 0;
-        let mut neighbors = [[0u64; 18]; BATCH];
-        let moves = bfs_moves(self.metric);
         let mut neighbor_corners = NeighborCorners::new(self.corners, 0);
-        let mut flush = |pending: &[u64], neighbors: &mut [[u64; 18]; BATCH]| {
-            for (p, &index) in pending.iter().enumerate() {
-                let (class, cube) = decode_entry(self.corners, self.k, index);
-                let entries = neighbor_corners.of(self.corners, class);
-                for (&mv, slot) in moves.iter().zip(neighbors[p].iter_mut()) {
-                    let i = self.index(cube.apply_move(mv), entries[mv.index()]);
-                    *slot = i;
-                    let (w, _) = entry_position(i);
-                    crate::prefetch::read(words.as_ptr().wrapping_add(w));
-                }
-            }
-            for (p, &index) in pending.iter().enumerate() {
-                if neighbors[p][..moves.len()]
-                    .iter()
-                    .any(|&i| code_at(words, i) == 1)
-                {
-                    let (w, shift) = entry_position(index);
-                    words[w].fetch_and(!(1u64 << shift), Relaxed); // 3 -> 2
-                }
-            }
-        };
         for (w, word) in (first as u64..).zip(&words[first..end]) {
             let bits = word.load(Relaxed);
             let mut unvisited = bits & (bits >> 1) & entry_low_bits(w); // code 3
@@ -441,13 +420,61 @@ impl Generator<'_> {
                 unvisited ^= unvisited.isolate_lowest_one();
                 pending[n_pending] = w * 32 + bit / 2;
                 n_pending += 1;
-                if n_pending == BATCH {
-                    flush(&pending, &mut neighbors);
+                if n_pending == BACKWARD_BATCH {
+                    self.mark_next_to_frontier(words, &pending, &mut neighbor_corners);
                     n_pending = 0;
                 }
             }
         }
-        flush(&pending[..n_pending], &mut neighbors);
+        self.mark_next_to_frontier(words, &pending[..n_pending], &mut neighbor_corners);
+    }
+
+    /// Mark those of the unvisited `entries` (at most `BACKWARD_BATCH`) that
+    /// have a frontier neighbor. The neighbors by one turn of each face are
+    /// looked up first (prefetched for all entries), then those by the next
+    /// turn for the entries without a hit: on the levels that run backward
+    /// most entries have one among the first six.
+    fn mark_next_to_frontier(
+        &self,
+        words: &[AtomicU64],
+        entries: &[u64],
+        neighbor_corners: &mut NeighborCorners,
+    ) {
+        let moves = bfs_moves(self.metric);
+        // (The moves of a face follow each other.)
+        let turns = moves.len() / FACES;
+        let mut open = [(0u64, (0, Cube::solved())); BACKWARD_BATCH];
+        for (slot, &index) in open.iter_mut().zip(entries) {
+            *slot = (index, decode_entry(self.corners, self.k, index));
+        }
+        let mut n_open = entries.len().min(BACKWARD_BATCH);
+        let mut neighbors = [[0u64; FACES]; BACKWARD_BATCH];
+        for turn in 0..turns {
+            for ((_, (class, cube)), row) in open[..n_open].iter().zip(&mut neighbors) {
+                let corner_entries = neighbor_corners.of(self.corners, *class);
+                for (&mv, slot) in moves.iter().skip(turn).step_by(turns).zip(row) {
+                    let i = self.index(cube.apply_move(mv), corner_entries[mv.index()]);
+                    *slot = i;
+                    let (w, _) = entry_position(i);
+                    crate::prefetch::read(words.as_ptr().wrapping_add(w));
+                }
+            }
+            let mut left = 0;
+            for (entry, row) in neighbors[..n_open].iter().enumerate() {
+                // (All six: where the first hit is cannot be predicted.)
+                let hit = row
+                    .iter()
+                    .fold(false, |hit, &i| hit | (code_at(words, i) == 1));
+                if hit {
+                    let (w, shift) = entry_position(open[entry].0);
+                    words[w].fetch_and(!(1u64 << shift), Relaxed); // 3 -> 2
+                } else {
+                    open[left] = open[entry];
+                    left += 1;
+                }
+            }
+            n_open = left;
+        }
     }
 
     /// Count the new (code 2) entries in words `first..end`, update group
