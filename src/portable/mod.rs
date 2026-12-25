@@ -478,6 +478,24 @@ impl Cube {
         }
     }
 
+    /// These corners with other edges: at position i, `edges[positions[i]]`
+    /// (`positions` below 16) with the flip bit of `flips[i]`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn with_edges(
+        self,
+        edges: &[u8; 16],
+        positions: &[u8; 16],
+        flips: [u8; 16],
+    ) -> Cube {
+        Cube {
+            corners: self.corners.and(V16::load(&USED_BYTES.corners.0)),
+            edges: V16::load(edges)
+                .lookup(V16::load(positions))
+                .or(V16::load(&flips)),
+        }
+    }
+
     /// "self then other".
     #[inline(always)]
     #[must_use]
