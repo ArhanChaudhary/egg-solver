@@ -135,42 +135,40 @@ impl Cocsep {
         u8::try_from(deepest.unwrap_or(0)).unwrap_or(u8::MAX)
     }
 
-    /// Build the table: a breadth-first search (BFS) over the cocsep
-    /// coordinate, then the symmetry classes.
+    /// Build the table: a breadth-first search (BFS) over the symmetry
+    /// classes of the cocsep coordinate. (Conjugates have the same depth, and
+    /// their neighbors are conjugates too: one member per class is expanded.)
     ///
     /// # Errors
     /// If the BFS does not find the expected number of coordinates or
     /// classes, or depths above 15 (a bug in the cube model), or the 2 MiB
     /// of packed entries cannot be allocated.
     pub fn generate() -> Result<Cocsep, TableError> {
-        // BFS over the cocsep coordinate, keeping a cube for each.
-        let mut depth = vec![0xFFu8; N_COCSEP];
-        let mut cube_of = vec![Cube::solved(); N_COCSEP];
-        let mut order = Vec::with_capacity(N_COCSEP);
-        let solved = cocsep(Cube::solved());
-        depth[solved] = 0;
-        order.push(solved);
-        let mut head = 0;
-        while head < order.len() {
-            let i = order[head];
-            head += 1;
+        let mut classes = Classes::new();
+        classes.add(Cube::solved(), 0)?;
+        let mut expanded = 0;
+        while expanded < classes.count {
+            let rep = classes.representatives[expanded];
+            expanded += 1;
+            let depth = classes.depth[cocsep(rep)];
             for mv in Move::ALL {
-                let next = cube_of[i].apply_move(mv);
-                let j = cocsep(next);
-                if depth[j] == 0xFF {
-                    depth[j] = depth[i] + 1;
-                    cube_of[j] = next;
-                    order.push(j);
-                }
+                classes.add(rep.apply_move(mv), depth + 1)?;
             }
         }
-        let model_error = |what, found, expected| TableError::CocsepModel {
-            what,
-            found,
-            expected,
-        };
-        if order.len() != N_COCSEP {
-            return Err(model_error("coordinates", order.len(), N_COCSEP));
+        let Classes {
+            depth,
+            class,
+            sym_to_rep,
+            representatives,
+            self_symmetries,
+            count: n_classes,
+            n_coordinates,
+        } = classes;
+        if n_coordinates != N_COCSEP {
+            return Err(model_error("coordinates", n_coordinates, N_COCSEP));
+        }
+        if n_classes != N_CLASSES {
+            return Err(model_error("classes", n_classes, N_CLASSES));
         }
         // (Depths are below 16: they fit the packed entries' 4 bits.)
         let mut distribution = vec![0u64; 16].into_boxed_slice();
@@ -181,45 +179,6 @@ impl Cocsep {
                 15,
             ))?;
             *count += 1;
-        }
-        // Classes, in BFS order: the first coordinate of a class is its
-        // representative; its 48 conjugates are the class's members.
-        let mut class = vec![u32::MAX; N_COCSEP];
-        let mut sym_to_rep = vec![0u8; N_COCSEP];
-        // (Filled by class index: `into_boxed_slice` of a pushed Vec keeps a
-        // shrink path, +654 bytes of solve::main.)
-        let mut representatives = vec![Cube::solved(); N_CLASSES].into_boxed_slice();
-        let mut self_symmetries = vec![0u64; N_CLASSES].into_boxed_slice();
-        let mut n_classes = 0;
-        for &i in &order {
-            if class[i] != u32::MAX {
-                continue;
-            }
-            // (Below `N_CLASSES`, so it fits in the entries and indexes the
-            // class arrays.)
-            let new_class = u32::try_from(n_classes)
-                .ok()
-                .filter(|_| n_classes < N_CLASSES)
-                .ok_or(model_error("more classes than", n_classes + 1, N_CLASSES))?;
-            let rep = cube_of[i];
-            let mut fixing = 0u64;
-            for (sym, &inverse) in crate::simd::SYM_INVERSES.iter().enumerate() {
-                let j = cocsep(rep.transform(sym));
-                if class[j] == u32::MAX {
-                    class[j] = new_class;
-                    sym_to_rep[j] = inverse;
-                }
-                if j == i {
-                    fixing |= 1 << sym;
-                }
-            }
-            debug_assert_eq!(sym_to_rep[i], 0);
-            representatives[n_classes] = rep;
-            self_symmetries[n_classes] = fixing;
-            n_classes += 1;
-        }
-        if n_classes != N_CLASSES {
-            return Err(model_error("classes", n_classes, N_CLASSES));
         }
         let entries: Box<[u32]> = (0..N_COCSEP)
             .map(|i| (class[i] << 16) | (u32::from(sym_to_rep[i]) << 8) | u32::from(depth[i]))
@@ -258,7 +217,7 @@ impl Cocsep {
     pub fn generate_metric(metric: Metric) -> Result<Cocsep, TableError> {
         let mut table = Cocsep::generate()?;
         if metric.is_qtm() {
-            table.set_depths(&quarter_turn_depths()?, metric)?;
+            table.set_depths(&quarter_turn_depths(&table)?, metric)?;
         }
         Ok(table)
     }
@@ -266,11 +225,6 @@ impl Cocsep {
     /// Replace the depths (of the entries, the packed entries and the
     /// distribution) by `depths` (one per coordinate) of `metric`.
     fn set_depths(&mut self, depths: &[u8], metric: Metric) -> Result<(), TableError> {
-        let model_error = |what, found, expected| TableError::CocsepModel {
-            what,
-            found,
-            expected,
-        };
         if depths.len() != N_COCSEP {
             return Err(model_error("coordinates", depths.len(), N_COCSEP));
         }
@@ -371,16 +325,88 @@ impl Cocsep {
     }
 }
 
+/// A `TableError::CocsepModel`.
+fn model_error(what: &'static str, found: usize, expected: usize) -> TableError {
+    TableError::CocsepModel {
+        what,
+        found,
+        expected,
+    }
+}
+
+/// The symmetry classes found so far by `Cocsep::generate`, and their
+/// members (by cocsep coordinate).
+struct Classes {
+    depth: Vec<u8>,
+    /// `u32::MAX`: not found yet.
+    class: Vec<u32>,
+    sym_to_rep: Vec<u8>,
+    // (Filled by class index: `into_boxed_slice` of a pushed Vec keeps a
+    // shrink path, +654 bytes of solve::main.)
+    representatives: Box<[Cube]>,
+    self_symmetries: Box<[u64]>,
+    count: usize,
+    n_coordinates: usize,
+}
+
+impl Classes {
+    fn new() -> Classes {
+        Classes {
+            depth: vec![0xFF; N_COCSEP],
+            class: vec![u32::MAX; N_COCSEP],
+            sym_to_rep: vec![0; N_COCSEP],
+            representatives: vec![Cube::solved(); N_CLASSES].into_boxed_slice(),
+            self_symmetries: vec![0; N_CLASSES].into_boxed_slice(),
+            count: 0,
+            n_coordinates: 0,
+        }
+    }
+
+    /// If `rep` is of a new class, number it: `rep` is its representative,
+    /// at `depth`, and the 48 conjugates of `rep` are its members.
+    #[inline]
+    fn add(&mut self, rep: Cube, depth: u8) -> Result<(), TableError> {
+        let i = cocsep(rep);
+        if self.class[i] != u32::MAX {
+            return Ok(());
+        }
+        // (Below `N_CLASSES`, so it fits in the entries and indexes the
+        // class arrays.)
+        let new_class = u32::try_from(self.count)
+            .ok()
+            .filter(|_| self.count < N_CLASSES)
+            .ok_or(model_error("more classes than", self.count + 1, N_CLASSES))?;
+        let mut fixing = 0u64;
+        for (sym, &inverse) in crate::simd::SYM_INVERSES.iter().enumerate() {
+            let j = cocsep(rep.transform(sym));
+            if self.class[j] == u32::MAX {
+                self.class[j] = new_class;
+                self.sym_to_rep[j] = inverse;
+                self.depth[j] = depth;
+                self.n_coordinates += 1;
+            }
+            if j == i {
+                fixing |= 1 << sym;
+            }
+        }
+        debug_assert_eq!(self.sym_to_rep[i], 0);
+        self.representatives[self.count] = rep;
+        self.self_symmetries[self.count] = fixing;
+        self.count += 1;
+        Ok(())
+    }
+}
+
 /// The QTM depth of each cocsep coordinate: a BFS over the 12 quarter
-/// turns.
+/// turns, by the classes of `corners` (as `Cocsep::generate`).
 ///
 /// # Errors
-/// If some coordinate is not reached (a bug in the cube model).
-fn quarter_turn_depths() -> Result<Vec<u8>, TableError> {
-    let mut depth = vec![0xFFu8; N_COCSEP];
-    let mut cube_of = vec![Cube::solved(); N_COCSEP];
-    let mut order = Vec::with_capacity(N_COCSEP);
-    let solved = cocsep(Cube::solved());
+/// If some class is not reached (a bug in the cube model).
+fn quarter_turn_depths(corners: &Cocsep) -> Result<Vec<u8>, TableError> {
+    let class_of = |cube| entry_class(corners.entries[cocsep(cube)]);
+    let mut depth = vec![0xFFu8; N_CLASSES];
+    let mut order = Vec::with_capacity(N_CLASSES);
+    let solved = class_of(Cube::solved());
     depth[solved] = 0;
     order.push(solved);
     let mut head = 0;
@@ -388,23 +414,22 @@ fn quarter_turn_depths() -> Result<Vec<u8>, TableError> {
         let i = order[head];
         head += 1;
         for mv in Move::ALL.into_iter().filter(|mv| mv.index() % 3 != 1) {
-            let next = cube_of[i].apply_move(mv);
-            let j = cocsep(next);
+            let j = class_of(corners.representatives[i].apply_move(mv));
             if depth[j] == 0xFF {
                 depth[j] = depth[i] + 1;
-                cube_of[j] = next;
                 order.push(j);
             }
         }
     }
-    if order.len() != N_COCSEP {
-        return Err(TableError::CocsepModel {
-            what: "coordinates reached by quarter turns",
-            found: order.len(),
-            expected: N_COCSEP,
-        });
+    if order.len() != N_CLASSES {
+        return Err(model_error(
+            "classes reached by quarter turns",
+            order.len(),
+            N_CLASSES,
+        ));
     }
-    Ok(depth)
+    let entries = corners.entries.iter();
+    Ok(entries.map(|&entry| depth[entry_class(entry)]).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,6 +1632,54 @@ mod tests {
         drop(table);
         std::fs::remove_file(meta_path(&path)).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The classes are numbered in the order in which a BFS over all
+    /// coordinates first meets them (the index of every table depends on
+    /// it), with the cube it finds as the representative; and both metrics'
+    /// depths are those of such a BFS.
+    #[test]
+    #[cfg_attr(miri, ignore = "Cocsep::generate is too slow under Miri")]
+    fn cocsep_classes_follow_a_full_search() {
+        let search = |turns: &[Move]| {
+            let solved = Cube::solved();
+            let mut depth = vec![0xFFu8; N_COCSEP];
+            depth[cocsep(solved)] = 0;
+            let mut order = vec![solved];
+            let mut head = 0;
+            while head < order.len() {
+                let cube = order[head];
+                head += 1;
+                for &mv in turns {
+                    let next = cube.apply_move(mv);
+                    if depth[cocsep(next)] == 0xFF {
+                        depth[cocsep(next)] = depth[cocsep(cube)] + 1;
+                        order.push(next);
+                    }
+                }
+            }
+            (order, depth)
+        };
+        let table = Cocsep::generate().unwrap();
+        let (order, depth) = search(&Move::ALL);
+        let mut n_classes = 0;
+        for &cube in &order {
+            let entry = table.entries[cocsep(cube)];
+            assert_eq!(entry_depth(entry), depth[cocsep(cube)]);
+            if entry_class(entry) == n_classes {
+                assert!(table.representatives[n_classes].equals(cube));
+                assert_eq!(entry_sym_to_rep(entry), 0);
+                n_classes += 1;
+            }
+            assert!(entry_class(entry) < n_classes);
+        }
+        assert_eq!(n_classes, N_CLASSES);
+        let quarter_turns: Vec<Move> = Move::ALL
+            .into_iter()
+            .filter(|mv| mv.index() % 3 != 1)
+            .collect();
+        let (_, depth) = search(&quarter_turns);
+        assert_eq!(quarter_turn_depths(&table).unwrap(), depth);
     }
 
     #[test]
