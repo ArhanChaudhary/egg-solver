@@ -2806,12 +2806,12 @@ where
                 let value = lane.pending_value(solver);
                 let outcome = match lane.phase {
                     Phase::WaitOther => {
-                        if lane.resolve_other(value, solver) {
+                        let Some(learned) = lane.resolve_other(value, solver) else {
                             // SAFETY: at most one past the active lanes.
                             next = unsafe { next.add(1) };
                             continue;
-                        }
-                        lane.advance(solver)
+                        };
+                        lane.advance(solver, learned)
                     }
                     Phase::WaitMoved => lane.resolve_moved(value, solver),
                 };
@@ -3981,7 +3981,7 @@ where
                 if node.remaining_depth <= best_r {
                     break;
                 }
-                if node.lower_bound > node.remaining_depth || node.todo == 0 {
+                if node.todo == 0 {
                     continue;
                 }
                 // (An active lane's pending child is `pending_move`.)
