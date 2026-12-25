@@ -120,7 +120,8 @@ const fn sym_edge_line(sym: &SymEdge) -> SymEdgeLine {
     let mut source_flips = [0u8; 16];
     let mut i = 0;
     while i < 16 {
-        classes[i] = sym.classes.0[16 + i];
+        // (The generated bit 7 is clear for the E-slice, this one set.)
+        classes[i] = sym.classes.0[16 + i] ^ 0x80;
         source_flips[i] = sym.perm_eo.0[16 + i];
         let position = sym.perm.0[16 + i];
         // (0x80 marks a byte outside the edges in the x86 vector.)

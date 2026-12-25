@@ -119,6 +119,43 @@ fn cubie_consts(
     Ok(s)
 }
 
+/// The vectors of `simd::SymEdge` for a symmetry T and its inverse:
+/// * `classes` classifies a piece j of T (edge lane: bit 7 = not of the
+///   E-slice, bit 6 = S-slice, bit 4 = eo of T at j; corner lane: bit 7 =
+///   S-slice);
+/// * `perm` is the position permutation Tinv (the same in both lanes; 0x80 =
+///   zero in bytes 12..16 of each);
+/// * `perm_eo` is the eo of Tinv by source position: byte j (edge lane) is
+///   bit 4 of Tinv at the position i that Tinv maps from j (`Tinv[i] & 15 ==
+///   j`), so that xoring it before the position permutation adds Tinv's eo.
+fn sym_edge_vectors(
+    cube: &cubie::CubieCube,
+    inverse: &cubie::CubieCube,
+) -> Result<[[u8; 32]; 3], Error> {
+    let t = simd_bytes(cube);
+    let t_inverse = simd_bytes(inverse);
+    let (mut classes, mut perm, mut perm_eo) = ([0u8; 32], [0u8; 32], [0u8; 32]);
+    // (Bits 2 and 3 of a piece: S-slice, E-slice.)
+    for (i, class) in classes.iter_mut().enumerate() {
+        let piece = t.get(16 + i % 16).ok_or("edge out of range")?;
+        *class = match i {
+            0..12 => (piece & 0x04) << 5,
+            16..28 => (!piece & 0x08) << 4 | (piece & 0x04) << 4 | (piece & 0x10),
+            _ => 0,
+        };
+    }
+    for (i, position) in perm.iter_mut().enumerate() {
+        let piece = t_inverse.get(16 + i % 16).ok_or("edge out of range")?;
+        *position = if i % 16 < 12 { *piece } else { 0x80 };
+    }
+    for &x in t_inverse.iter().skip(16).take(12) {
+        *perm_eo
+            .get_mut(16 + usize::from(x & 15))
+            .ok_or("edge out of range")? = x & 0x10;
+    }
+    Ok([classes, perm, perm_eo])
+}
+
 fn main() -> Result<(), Error> {
     println!("cargo:rerun-if-changed=src/cubie.rs");
     println!("cargo:rerun-if-changed=build.rs");
@@ -186,29 +223,10 @@ fn main() -> Result<(), Error> {
         writeln!(s, "  {},", aligned32(&simd_bytes(&sym.cube_inverse)))?;
     }
     writeln!(s, "];")?;
-    // Edge-only conjugation tables (see `coord::edge_key_sym`), per
-    // symmetry: `classes` classifies a piece j of T (edge lane: bit 7 =
-    // E-slice, bit 6 = S-slice, bit 4 = eo of T at j), `perm` is the
-    // position permutation Tinv (edge lane; 0x80 = zero elsewhere), and
-    // `perm_eo` the eo of Tinv by source position: byte j (edge lane) is bit
-    // 4 of Tinv at the position i that Tinv maps from j (`Tinv[i] & 15 ==
-    // j`), so that xoring it before the position permutation adds Tinv's eo.
+    // Edge-only conjugation tables (see `coord::edge_key_sym`), per symmetry.
     writeln!(s, "pub const SYM_EDGES: [SymEdge; 48] = [")?;
     for sym in &syms {
-        let t = simd_bytes(&sym.cube);
-        let t_inverse = simd_bytes(&sym.cube_inverse);
-        let (mut classes, mut perm, mut perm_eo) = ([0u8; 32], [0u8; 32], [0u8; 32]);
-        for (class, &x) in classes.iter_mut().zip(&t).skip(16).take(12) {
-            *class = ((x & 0x0C) << 4) | (x & 0x10);
-        }
-        for (i, (p, &x)) in perm.iter_mut().zip(&t_inverse).enumerate() {
-            *p = if (16..28).contains(&i) { x } else { 0x80 };
-        }
-        for &x in t_inverse.iter().skip(16).take(12) {
-            *perm_eo
-                .get_mut(16 + usize::from(x & 15))
-                .ok_or("edge out of range")? = x & 0x10;
-        }
+        let [classes, perm, perm_eo] = sym_edge_vectors(&sym.cube, &sym.cube_inverse)?;
         writeln!(
             s,
             "  SymEdge {{ classes: {}, perm: {}, perm_eo: {}, pad: Aligned32([0; 32]) }},",

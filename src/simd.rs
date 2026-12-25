@@ -35,9 +35,9 @@ pub struct Aligned64(pub [u8; 64]);
 // `SYM_EDGES`, `SYM_MIRROR`, `SYM_INVERSES`, `SYM_MOVE_MAP`.
 
 /// One symmetry's edge-conjugation vectors (see `coord::edge_parts_sym`):
-/// the piece classes of T, the position permutation Tinv, and Tinv's eo by
-/// source position; padded to 128 bytes, so that an entry's offset is a
-/// scaled index.
+/// the piece classes of T, the position permutation Tinv (both for the edges
+/// in either lane), and Tinv's eo by source position; padded to 128 bytes, so
+/// that an entry's offset is a scaled index.
 #[repr(C, align(128))]
 #[derive(Clone, Copy)]
 pub struct SymEdge {
