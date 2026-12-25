@@ -1303,9 +1303,11 @@ struct SharedLane<const QTM: bool, const ALL: bool = false> {
     /// The phase of the job's entry (`Inner::phases`; 0 in other
     /// iterations).
     phase: u8,
-    /// Lane counters at the start of the job.
+    /// The lane's node count at the start of the job, and the rounds started
+    /// by then (`C_ROUNDS`): each round after it, up to the one in which the
+    /// job ends, visits the lane once and resolves one lookup.
     nodes_at_start: u64,
-    lookups_at_start: u64,
+    start_round: u64,
     /// (trace) When the job (or piece) started.
     started: Instant,
 }
@@ -1331,7 +1333,7 @@ impl<const QTM: bool, const ALL: bool> SharedLane<QTM, ALL> {
             split: false,
             phase: 0,
             nodes_at_start: 0,
-            lookups_at_start: 0,
+            start_round: 0,
             started: Instant::now(),
         }
     }
@@ -2788,6 +2790,7 @@ where
     #[inline(always)]
     fn round_loop(&mut self, solver: &Solver, stop: &AtomicBool, round: &mut u32) -> bool {
         while self.active_lanes > 0 {
+            self.counts[C_ROUNDS] += 1;
             let mut active = self.active_lanes;
             // The lanes by pointer (`next` to `end`), as in `run_lanes`: an
             // index cost a multiply (by the lane's size) at the start of
@@ -2832,7 +2835,6 @@ where
                 }
             }
             *round = round.wrapping_add(1);
-            self.counts[C_ROUNDS] += 1;
             self.counts[C_VISITS] += active as u64;
             if active < self.lanes.len()
                 || self.pool.solved.load(Relaxed) != self.solved
@@ -2872,6 +2874,9 @@ where
         for sl in &self.lanes {
             work.nodes += sl.lane.stats.nodes;
             work.lookups += sl.lane.stats.lookups;
+            if sl.slot != NO_SLOT {
+                work.lookups += self.counts[C_ROUNDS] - sl.start_round;
+            }
         }
         work
     }
@@ -3211,7 +3216,9 @@ where
         sl.slot = NO_SLOT;
         let loc = unsafe { joined(&mut self.locals, slot) };
         loc.nodes += sl.lane.stats.nodes - sl.nodes_at_start;
-        loc.lookups += sl.lane.stats.lookups - sl.lookups_at_start;
+        let lookups = self.counts[C_ROUNDS] - sl.start_round;
+        sl.lane.stats.lookups += lookups;
+        loc.lookups += lookups;
         loc.iteration_nodes += sl.lane.stats.nodes - sl.nodes_at_start;
         loc.iteration_jobs += 1;
         // The job's statistic is the sum of its per-child statistics, as stream
@@ -3425,7 +3432,7 @@ where
                 sl.split = false;
                 sl.phase = phase;
                 sl.nodes_at_start = lane.stats.nodes;
-                sl.lookups_at_start = lane.stats.lookups;
+                sl.start_round = self.counts[C_ROUNDS];
                 if inner.split || inner.record_leads {
                     lead_run(sl, inner, entry, children);
                 }
@@ -3952,7 +3959,7 @@ where
         sl.split = true;
         sl.phase = phase;
         sl.nodes_at_start = lane.stats.nodes;
-        sl.lookups_at_start = lane.stats.lookups;
+        sl.start_round = self.counts[C_ROUNDS];
         sl.started = Instant::now();
         self.counts[C_PIECES] += 1;
         true
@@ -4050,7 +4057,7 @@ where
         to.split = true;
         from.split = true;
         to.nodes_at_start = to.lane.stats.nodes;
-        to.lookups_at_start = to.lane.stats.lookups;
+        to.start_round = self.counts[C_ROUNDS];
         to.started = Instant::now();
         // SAFETY: the busy lane's slot is joined; phases are below
         // `phases <= MAX_PHASES`.
