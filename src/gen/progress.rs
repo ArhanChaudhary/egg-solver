@@ -92,8 +92,8 @@ pub fn advance(units: u64) {
 ///   merge by `Shares::expand`;
 /// - `... depth D of L` (the BFS of h0 and h11): everything, each level
 ///   eight times the one before;
-/// - any other name: a pass of `gen::dfs`: the first up to
-///   `Shares::first_pass`, the second to the end.
+/// - any other name: a pass of `gen::dfs`: the `Shares::passes` passes
+///   share the rest, each ten times the one before.
 #[derive(Default)]
 pub struct Overall {
     permille: AtomicU32,
@@ -104,7 +104,7 @@ pub struct Overall {
     done: AtomicU64,
     /// `gen::dfs` passes started.
     passes: AtomicU32,
-    /// `Shares`, packed: prefix, expand and first pass (permille each).
+    /// `Shares`, packed: prefix, expand and index (permille each), passes.
     shares: AtomicU64,
 }
 
@@ -118,15 +118,15 @@ pub struct Shares {
     /// Of each prefix level: the share of its expansion (the rest is the
     /// merge of its parts).
     pub expand: u32,
-    /// Where the first pass ends.
-    pub first_pass: u32,
+    /// The number of passes.
+    pub passes: u32,
 }
 
 impl Shares {
     fn pack(self) -> u64 {
         u64::from(self.prefix)
             | u64::from(self.expand) << 16
-            | u64::from(self.first_pass) << 32
+            | u64::from(self.passes) << 32
             | u64::from(self.index) << 48
     }
 
@@ -135,7 +135,7 @@ impl Shares {
         Shares {
             prefix: field(0),
             expand: field(16),
-            first_pass: field(32),
+            passes: field(32),
             index: field(48),
         }
     }
@@ -240,10 +240,12 @@ impl Reporter for &'static Overall {
                 level_end(index - 1, count, 8.0, 1000.0),
                 level_end(index, count, 8.0, 1000.0),
             )
-        } else if self.passes.fetch_add(1, Relaxed) == 0 {
-            (shares.prefix, shares.first_pass)
         } else {
-            (shares.first_pass, 1000)
+            let count = shares.passes.max(1);
+            let before = self.passes.fetch_add(1, Relaxed).min(count - 1);
+            let rest = f64::from(1000u32.saturating_sub(shares.prefix));
+            let end = |index: u32| shares.prefix + level_end(index, count, 10.0, rest);
+            (end(before), end(before + 1))
         };
         self.from.store(from, Relaxed);
         self.to.store(to, Relaxed);
@@ -270,7 +272,7 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
 
     /// A `gen::dfs` generation as its steps are reported: the prefix's
-    /// levels, then two passes; the number only grows, and ends at 1000.
+    /// levels, then three passes; the number only grows, and ends at 1000.
     #[test]
     fn overall_follows_a_dfs_generation() {
         static OVERALL: Overall = Overall::new();
@@ -279,7 +281,7 @@ mod tests {
             prefix: 200,
             index: 200,
             expand: 500,
-            first_pass: 350,
+            passes: 3,
         };
         assert_eq!(Shares::unpack(shares.pack()), shares);
         OVERALL.reset(shares);
@@ -307,7 +309,9 @@ mod tests {
         step("prefix depth 4 of 4", 333, 88);
         step("prefix merge 4 of 4", 333, 160);
         step("prefix index", 3000, 200);
-        step("h4 depth 9", 3815, 350);
+        // (The passes likewise: they end at 800 / 111 * 1, 11, 111 after the prefix.)
+        step("h4 depth 8", 3815, 207);
+        step("h4 depth 9", 3815, 279);
         step("h4 depth 10", 3815, 1000);
         reporter.line("ignored");
         OVERALL.reset(shares);
@@ -333,7 +337,7 @@ mod tests {
             prefix: 160,
             index: 0,
             expand: 500,
-            first_pass: 350,
+            passes: 2,
         });
         let read = || OVERALL.permille().load(Relaxed);
         let mut ends = Vec::new();
