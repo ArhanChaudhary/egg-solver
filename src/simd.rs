@@ -14,10 +14,11 @@ use crate::cubie::{CubieCube, Move};
 #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
 use std::arch::x86_64::_mm256_mask_blend_epi8;
 use std::arch::x86_64::{
-    __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
-    _mm256_castsi256_si128, _mm256_load_si256, _mm256_min_epu8, _mm256_or_si256, _mm256_set1_epi8,
-    _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_store_si256, _mm256_sub_epi8,
-    _mm256_testz_si256, _mm256_xor_si256, _mm_cvtsi128_si64,
+    __m128i, __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+    _mm256_castsi256_si128, _mm256_inserti128_si256, _mm256_load_si256, _mm256_min_epu8,
+    _mm256_or_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32,
+    _mm256_store_si256, _mm256_sub_epi8, _mm256_testz_si256, _mm256_xor_si256, _mm_cvtsi128_si64,
+    _mm_or_si128, _mm_shuffle_epi8,
 };
 
 /// 32 bytes, aligned for AVX2 loads.
@@ -316,6 +317,26 @@ impl Cube {
             cube.edge_orient[i] = (byte >> 4) & 1;
         }
         cube
+    }
+
+    /// These corners with other edges: at position i, `edges[positions[i]]`
+    /// (`positions` below 16) with the flip bit of `flips[i]`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn with_edges(
+        self,
+        edges: &[u8; 16],
+        positions: &[u8; 16],
+        flips: [u8; 16],
+    ) -> Cube {
+        // SAFETY: any 16 bytes are a vector; AVX2 is enabled.
+        unsafe {
+            let vector = |bytes: [u8; 16]| std::mem::transmute::<[u8; 16], __m128i>(bytes);
+            let edges = _mm_shuffle_epi8(vector(*edges), vector(*positions));
+            let edges = _mm_or_si128(edges, vector(flips));
+            let corners = _mm256_and_si256(self.0, load(&USED_BYTES));
+            Cube(_mm256_inserti128_si256::<1>(corners, edges))
+        }
     }
 
     /// "`self` then `other`".

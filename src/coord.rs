@@ -28,14 +28,14 @@ use crate::simd::Cube;
 #[cfg(backend = "x86")]
 use std::arch::x86_64::{
     _mm256_movemask_epi8, _mm256_permute4x64_epi64, _mm256_shuffle_epi8, _mm256_slli_epi16,
-    _mm256_xor_si256, _pdep_u32, _pext_u32,
+    _mm256_xor_si256, _pext_u32,
 };
 // The portable backend's versions of the parts that use BMI2 and movemasks
 // here (same results; see `portable/coord.rs`).
 #[cfg(not(backend = "x86"))]
 pub use crate::simd::coord::edge_masks;
 #[cfg(not(backend = "x86"))]
-use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pdep12, pext12, pext_contiguous};
+use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pext12, pext_contiguous};
 
 /// Corner orientations (the 8th follows from the others).
 pub const N_CO: usize = 2187;
@@ -471,37 +471,78 @@ pub fn cube_from_edge_key(corners: Cube, edge_key: u64) -> Option<Cube> {
 }
 
 /// Internal inverse for an existing coordinate (a real slot, msplit < 70).
+#[inline]
 pub(crate) fn cube_from_edge_key_internal(corners: Cube, edge_key: u64) -> Cube {
     let eslot = (edge_key & 0x1FF) as usize;
-    let eo11 = ((edge_key >> 9) & 0x7FF) as u32;
+    let eo11 = (edge_key >> 9) & 0x7FF;
     let msplit = (edge_key >> 20) as usize;
-    let e_slice = u32::from(SLOT_EMASK[eslot]);
-    #[cfg(backend = "x86")]
-    let s_slice = unsafe { _pdep_u32(u32::from(UNRANK8[msplit]), !e_slice & 0xFFF) };
-    #[cfg(not(backend = "x86"))]
-    let s_slice = pdep12(u32::from(UNRANK8[msplit]), !e_slice & 0xFFF);
     // (The 12th flip makes the number of flips even.)
-    let eo12 = (eo11 << 1) | (eo11.count_ones() & 1);
-    let mut bytes = corners.to_bytes();
-    // Next piece of each slice: E 8..12, S 4..8, M 0..4.
-    let (mut next_e, mut next_s, mut next_m) = (8u8, 4u8, 0u8);
-    for position in 0..12 {
-        let next = if e_slice >> position & 1 == 1 {
-            &mut next_e
-        } else if s_slice >> position & 1 == 1 {
-            &mut next_s
-        } else {
-            &mut next_m
-        };
-        let piece = *next;
-        *next += 1;
-        let flipped = u8::from(eo12 >> position & 1 == 1);
-        bytes[16 + position] = piece | (flipped << 4);
-    }
-    bytes[8..16].fill(0);
-    bytes[28..32].fill(0);
-    Cube::from_bytes_internal(bytes)
+    let eo12 = (eo11 << 1) | u64::from(eo11.count_ones() & 1);
+    let flips = u128::from(flip_bytes(eo12 & 0xFF)) | u128::from(flip_bytes(eo12 >> 8)) << 64;
+    corners.with_edges(
+        &SLICE_EDGES[msplit],
+        &SLICE_POSITIONS[eslot],
+        flips.to_le_bytes(),
+    )
 }
+
+/// The flip bit of an edge byte (0x10) in byte i for each bit i of `bits`
+/// (8 bits).
+#[inline(always)]
+const fn flip_bytes(bits: u64) -> u64 {
+    // Bit j of the low seven lands at j + 7i for each i, at most once
+    // anywhere: byte i keeps bit j = i.
+    let low = (bits & 0x7F).wrapping_mul(0x0002_0408_1020_4081) & 0x0001_0101_0101_0101;
+    (low | (bits >> 7) << 56) << 4
+}
+
+/// By msplit: the edges at the non-E-slice positions in order (S-slice
+/// edges 4..8 and M-slice edges 0..4, each in order), then the E-slice's.
+static SLICE_EDGES: [[u8; 16]; N_MSPLIT] = {
+    let masks = unrank8_table();
+    let mut table = [[0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 10, 11, 0, 0, 0, 0]; N_MSPLIT];
+    let mut msplit = 0;
+    while msplit < N_MSPLIT {
+        let (mut next_s, mut next_m) = (4, 0);
+        let mut i = 0;
+        while i < 8 {
+            if (masks[msplit] >> i) & 1 == 1 {
+                table[msplit][i] = next_s;
+                next_s += 1;
+            } else {
+                table[msplit][i] = next_m;
+                next_m += 1;
+            }
+            i += 1;
+        }
+        msplit += 1;
+    }
+    table
+};
+
+/// By eslot: which byte of `SLICE_EDGES` each edge position takes (12, a 0,
+/// for the bytes after the edges).
+static SLICE_POSITIONS: [[u8; 16]; 512] = {
+    let masks = ESLOT_TABLES.1;
+    let mut table = [[12; 16]; 512];
+    let mut eslot = 0;
+    while eslot < 512 {
+        let (mut next_e, mut next_other) = (8, 0);
+        let mut position = 0;
+        while position < 12 {
+            if (masks[eslot] >> position) & 1 == 1 {
+                table[eslot][position] = next_e;
+                next_e += 1;
+            } else {
+                table[eslot][position] = next_other;
+                next_other += 1;
+            }
+            position += 1;
+        }
+        eslot += 1;
+    }
+    table
+};
 
 #[cfg(test)]
 mod tests {
@@ -555,6 +596,43 @@ mod tests {
             let c = Cube::from_cubie(&CubieCube::random(&mut rng));
             let (orientations, tetrads) = cocsep_x3(c);
             assert_eq!(orientations + tetrads, 3 * cocsep(c));
+        }
+    }
+
+    /// The edges of a decoded key: each slice's in order, by position.
+    #[test]
+    fn decoded_edges_are_in_order() {
+        let mut rng = Rng(31);
+        let corners = Cube::from_cubie(&CubieCube::random(&mut rng));
+        let step = if cfg!(miri) { 37 } else { 1 };
+        for (msplit, &split) in (0u64..).zip(&UNRANK8) {
+            for (eslot, &e_slice) in (0u64..).zip(&SLOT_EMASK).step_by(step) {
+                if e_slice == 0 {
+                    continue;
+                }
+                let eo11 = rng.next_u64() & 0x7FF;
+                let flips = (eo11 << 1) | u64::from(eo11.count_ones() & 1);
+                let mut want = corners.to_bytes();
+                let (mut next_e, mut next_s, mut next_m) = (8, 4, 0);
+                let mut others = 0;
+                for position in 0..12 {
+                    let next = if (e_slice >> position) & 1 == 1 {
+                        &mut next_e
+                    } else {
+                        others += 1;
+                        if (split >> (others - 1)) & 1 == 1 {
+                            &mut next_s
+                        } else {
+                            &mut next_m
+                        }
+                    };
+                    want[16 + position] = *next | u8::from((flips >> position) & 1 == 1) << 4;
+                    *next += 1;
+                }
+                let key = (msplit << 20) | (eo11 << 9) | eslot;
+                let got = cube_from_edge_key_internal(corners, key).to_bytes();
+                assert_eq!(got, want, "{key:#x}");
+            }
         }
     }
 

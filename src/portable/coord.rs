@@ -1,6 +1,6 @@
-//! The parts of `coord.rs` that the x86 backend computes with BMI2 (`pext`,
-//! `pdep`) and `pmovmskb`, for the portable backend: same results bit for
-//! bit (tables are shared between backends). Constant-mask `pext`s are
+//! The parts of `coord.rs` that the x86 backend computes with BMI2 (`pext`)
+//! and `pmovmskb`, for the portable backend: same results bit for bit
+//! (tables are shared between backends). Constant-mask `pext`s are
 //! multiply tricks, the variable one is two 6-bit table lookups, and
 //! movemasks are `V16::bit_mask`s.
 
@@ -39,22 +39,6 @@ pub fn pext_contiguous(x: u32, mask: u32) -> u32 {
     )]
     let bits = (u64::from(x & mask) >> mask.trailing_zeros()) as u32;
     bits
-}
-
-/// `pdep(x, mask)` (deposit the low bits of `x` at the set bits of `mask`;
-/// generation only).
-#[must_use]
-pub fn pdep12(x: u32, mask: u32) -> u32 {
-    let (mut out, mut rest, mut i) = (0, mask, 0);
-    while rest != 0 {
-        let bit = rest.isolate_lowest_one();
-        if x >> i & 1 == 1 {
-            out |= bit;
-        }
-        rest ^= bit;
-        i += 1;
-    }
-    out
 }
 
 /// The corner bits of a cube, as x86's two `pext`s give them: the
@@ -142,8 +126,6 @@ mod tests {
             for x in [0u32, 0xFFF, 0x5A5, 0xA5A, 0x123, mask, !mask & 0xFFF] {
                 let want = pext_reference(u64::from(x), u64::from(mask));
                 assert_eq!(u64::from(pext12(x, mask)), want);
-                let low = u32::MAX.unbounded_shr(32 - mask.count_ones());
-                assert_eq!(pext12(pdep12(x, mask), mask), x & low);
             }
         }
         for k in 0..=11u32 {
