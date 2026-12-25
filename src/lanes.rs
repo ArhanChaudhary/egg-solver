@@ -573,6 +573,8 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// The pending child of the top node (its lookup is in flight): its
     /// cube on the side looked up first (the other side for an X move, else
     /// the moved side; the other cube is computed only if needed) and move.
+    /// (The cube is read only while the moved side's lookup is pending:
+    /// `resolve_other` replaces it, and `push_advance` does not write it.)
     pending_cube: Cube,
     pending_move: u8,
     /// `pending_move / 3`, kept (no division per resolve: +1.2% when added,
@@ -1903,8 +1905,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.stats.nodes += 1;
         // (An X move: only the other side's cube, looked up first.)
         // SAFETY: `mv < 18`.
+        // (Not kept in `pending_cube`: see there.)
         let other_child = unsafe { node.other.premove_inverse_unchecked(mv) };
-        self.pending_cube = other_child;
         self.pending_move = mv as u8;
         let (index, corner_bound) = solver.index(other_child);
         // SAFETY: as above.
