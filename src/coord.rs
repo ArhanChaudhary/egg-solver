@@ -379,22 +379,46 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     }
 }
 
-/// `index_from_parts(class, edge_parts_sym(cube, sym), k)`, with the shifts
-/// by `k` done as a multiply by `row_mul` = `1 << (k + 9)` and a pext by
-/// `eo_mask` = the top `k` eo bits, `((1 << k) - 1) << (28 - k)` (memory
-/// operands: no variable shift counts to keep in registers). (The index
-/// straight from the parts: part of packed-cocsep's +2.8% at 48T; the
-/// multiply and pext: part of m6-micro's index patch.)
+/// What `index_sym` needs of a table's `k`: the weights of a class and of
+/// an msplit value in the index, `70 << (k + 9)` and `1 << (k + 9)`, and the
+/// top `k` eo bits, `((1 << k) - 1) << (28 - k)`. (Memory operands of
+/// multiplies and a pext: no variable shift counts to keep in registers;
+/// part of m6-micro's index patch.)
+#[derive(Clone, Copy)]
+pub(crate) struct IndexShape {
+    class_mul: u64,
+    msplit_mul: u64,
+    eo_mask: u32,
+}
+
+impl IndexShape {
+    /// The shape of `hk` indices (`k` at most 11).
+    pub(crate) const fn new(k: u32) -> IndexShape {
+        IndexShape {
+            class_mul: (N_MSPLIT as u64) << (k + 9),
+            msplit_mul: 1 << (k + 9),
+            eo_mask: u32::MAX.unbounded_shr(32 - k) << (28 - k),
+        }
+    }
+}
+
+/// `index_from_parts(class, edge_parts_sym(cube, sym), k)` for `shape` =
+/// `IndexShape::new(k)`. (The index straight from the parts: part of
+/// packed-cocsep's +2.8% at 48T.) The msplit is known last: one multiply and
+/// one addition follow it, the rest is summed before.
 #[must_use]
 #[inline(always)]
-pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, row_mul: u64, eo_mask: u32) -> u64 {
+pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, shape: IndexShape) -> u64 {
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
-    let row = class as u64 * N_MSPLIT as u64 + msplit;
+    // SAFETY: BMI2 is enabled (the x86 backend requires it).
     #[cfg(backend = "x86")]
-    let eo = u64::from(unsafe { _pext_u32(eo_bits, eo_mask) });
+    let eo = u64::from(unsafe { _pext_u32(eo_bits, shape.eo_mask) });
     #[cfg(not(backend = "x86"))]
-    let eo = u64::from(pext_contiguous(eo_bits, eo_mask));
-    (row * row_mul) | (eo << 9) | eslot
+    let eo = u64::from(pext_contiguous(eo_bits, shape.eo_mask));
+    // (`|`, not `+`: LLVM reorders a sum of three, and the msplit's product
+    // would not be added last.)
+    let rest = (class as u64 * shape.class_mul) | (eo << 9) | eslot;
+    msplit * shape.msplit_mul + rest
 }
 
 /// hk index of class `class` and edge parts `(msplit, eo11, eslot)`; equals

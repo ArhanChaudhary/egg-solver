@@ -203,7 +203,7 @@ mod cross_check {
                     (row * row_mul) | u64::from(pext_contiguous(eo_bits, eo_mask)) << 9 | eslot;
                 assert_eq!(
                     index,
-                    crate::coord::index_sym(x, sym, 1234, row_mul, eo_mask)
+                    crate::coord::index_sym(x, sym, 1234, crate::coord::IndexShape::new(k))
                 );
             }
         }
