@@ -305,7 +305,9 @@ fn excluded_ranges(code: &[u8]) -> Vec<(usize, usize)> {
                 i = end;
                 continue;
             }
-            if let Some(equals) = initializer_start(code, next) {
+            // (After a `=`: an `asm!` operand, `x = const ...`.)
+            let operand = previous_char(code, i) == Some(b'=');
+            if let (false, Some(equals)) = (operand, initializer_start(code, next)) {
                 let end = initializer_end(code, equals);
                 ranges.push((i, end));
                 i = end;
@@ -371,6 +373,7 @@ fn scanner_finds_runtime_panics_only() {
         struct S { #[cfg(test)] field: bool, other: u8 }
         fn shipped() { assert_eq!(1, 1); }
         fn shipped2(y: Option<u8>) -> u8 { debug_assert!(true); y.unwrap() }
+        fn shipped3() { asm!("", x = const a::B, y = const a::C); panic!(); }
     "##;
     let code = code_only(text);
     let excluded = excluded_ranges(&code);
@@ -389,5 +392,5 @@ fn scanner_finds_runtime_panics_only() {
         }
     }
     hits.sort_unstable();
-    assert_eq!(hits, [".unwrap()", "assert_eq!"]);
+    assert_eq!(hits, [".unwrap()", "assert_eq!", "panic!"]);
 }
