@@ -84,13 +84,11 @@ pub struct HotTables {
     pub tetrad_pext_mask: u64,
     /// `lanes::STAT_PAIRS`.
     pub stat_pairs: [f32; 256],
-    /// `solver::ALLOWED_AFTER`.
-    pub allowed_after: [u32; 6],
-    /// `!(7 << (3 * f))`: all moves but those of face `f`.
-    pub face_keep: [u32; 6],
-    /// Face (`mv / 3`), kind (`mv % 3`) and `face_keep` of the face, by
-    /// move (one load each instead of a division).
-    pub move_face: [u8; 18],
+    /// `solver::ALLOWED_AFTER` of the move's face, by move.
+    pub allowed_after: [u32; 18],
+    /// Kind (`mv % 3`), and all moves but those of the move's face
+    /// (`!(7 << (3 * (mv / 3)))`), by move (one load each instead of a
+    /// division).
     pub move_kind: [u8; 18],
     pub move_keep: [u32; 18],
     /// `Cube::child_lookup` masks by move: all ones for X moves (quarter
@@ -146,7 +144,6 @@ pub static HOT_TABLES: HotTables = HotTables {
     co_pext_mask: 0x0060_6060_6060_6060,
     tetrad_pext_mask: 0x0404_0404_0404_0404,
     stat_pairs: crate::lanes::STAT_PAIRS,
-    allowed_after: crate::solver::ALLOWED_AFTER_CONST,
     qtm_keep: crate::lanes::QTM_KEEP,
     qtm_cost: {
         let mut result = [0u8; 18];
@@ -157,20 +154,11 @@ pub static HOT_TABLES: HotTables = HotTables {
         }
         result
     },
-    face_keep: {
-        let mut result = [0u32; 6];
-        let mut face = 0;
-        while face < 6 {
-            result[face] = !(7 << (3 * face));
-            face += 1;
-        }
-        result
-    },
-    move_face: {
-        let mut result = [0u8; 18];
-        let mut mv = 0u8;
+    allowed_after: {
+        let mut result = [0u32; 18];
+        let mut mv = 0;
         while mv < 18 {
-            result[mv as usize] = mv / 3;
+            result[mv] = crate::solver::ALLOWED_AFTER_CONST[mv / 3];
             mv += 1;
         }
         result

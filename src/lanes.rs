@@ -177,8 +177,16 @@ struct Node {
     /// `normal`, else the inverse), and the other one.
     moved: Cube,
     other: Cube,
-    /// Lower bound of the other side (`other`).
-    other_side_bound: u8,
+    /// Lower bound of the other side of each child, by its move. X2 keeps the
+    /// node's (a half turn keeps the other side's coset). X' has its X
+    /// sibling's, written when X passes: H X = H X' because X2 is in H (the
+    /// subgroup whose cosets the table indexes), and the other side's
+    /// coordinate only depends on the coset H X^-1 b. (An X' whose X did not
+    /// pass is in `skip` and never generated. Sharing the X and X' lookup:
+    /// -29% lookups, +10% at 48T when added, twin-lookup.) Unused for X moves
+    /// and above 17 (32 bytes: one vector store). At a job's root an X' value
+    /// not yet known is 0xFF, which `finish_run` records.
+    other_bounds: [u8; 32],
     /// Allowed moves on the other side.
     other_moves: u32,
     /// Moves still to try on the chosen side. Faces whose bound exceeds
@@ -193,29 +201,25 @@ struct Node {
     /// Move that led here, and whether it was applied to the normal cube.
     mv: u8,
     mv_normal: bool,
-    /// Other-side value of the X and X' children of each face (0xFF if not
-    /// yet known): "twins". They are equal: H X = H X' because X2 is in H
-    /// (the subgroup whose cosets the table indexes), and the other side's
-    /// coordinate only depends on the coset H X^-1 b. Only written when it
-    /// is at most `remaining_depth - 1`: otherwise X' is taken off `todo` and
-    /// never generated. (Sharing the X and X' lookup: -29% lookups, +10% at 48T
-    /// when added, twin-lookup.) (8 bytes, the last two 0xFF: a new node's
-    /// are one store of all ones.)
-    twin_values: [u8; 8],
 }
 
-/// `Node::twin_values` of the faces' values.
-#[inline(always)]
-const fn node_twins(faces: [u8; 6]) -> [u8; 8] {
-    let [t0, t1, t2, t3, t4, t5] = faces;
-    [t0, t1, t2, t3, t4, t5, 0xFF, 0xFF]
-}
+impl Node {
+    /// `other_bounds` of a job's root: the node's other-side bound, and the
+    /// X' values `twins` by face (0xFF: not known).
+    #[inline(always)]
+    fn root_bounds(other_side_bound: u8, twins: [u8; 6]) -> [u8; 32] {
+        let mut bounds = [other_side_bound; 32];
+        for (face, twin) in twins.into_iter().enumerate() {
+            bounds[3 * face + 2] = twin;
+        }
+        bounds
+    }
 
-/// The faces' values of `Node::twin_values`.
-#[inline(always)]
-const fn face_twins(twins: [u8; 8]) -> [u8; 6] {
-    let [t0, t1, t2, t3, t4, t5, _, _] = twins;
-    [t0, t1, t2, t3, t4, t5]
+    /// The X' values of `other_bounds`, by face.
+    #[inline(always)]
+    fn twins(&self) -> [u8; 6] {
+        std::array::from_fn(|face| self.other_bounds[3 * face + 2])
+    }
 }
 
 /// A move prefix searched as a unit (see `solver::Job`); the cubes are
@@ -310,7 +314,7 @@ struct ChildOrder {
     /// job's last run of that child; 0 if unknown. The children are the
     /// normal-side moves (full-length job roots branch on the normal side).
     codes: [u8; 18],
-    /// `Node::twin_values` of the root after its last run (0xFF: unknown,
+    /// `Node::twins` of the root after its last run (0xFF: unknown,
     /// e.g. X was pruned by it). Position-only, so valid in any iteration: a
     /// run of an X' child without its X sibling takes the value from here.
     twin_values: [u8; 6],
@@ -624,9 +628,6 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// `resolve_other` replaces it, and `push_advance` does not write it.)
     pending_cube: Cube,
     pending_move: u8,
-    /// `pending_move / 3`, kept (no division per resolve: +1.2% when added,
-    /// part of m4-micro's +7.7% at 48T).
-    pending_face: u8,
     /// Table index and corner bound of the pending lookup.
     pending_index: u64,
     pending_corner_bound: u8,
@@ -680,14 +681,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let node = Node {
             moved: Cube::solved(),
             other: Cube::solved(),
-            other_side_bound: 0,
+            other_bounds: [0xFF; 32],
             other_moves: 0,
             todo: 0,
             remaining_depth: 0,
             normal: true,
             mv: 0,
             mv_normal: true,
-            twin_values: [0xFF; 8],
         };
         Lane {
             cube_index: 0,
@@ -715,7 +715,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             phase: Phase::WaitMoved,
             pending_cube: Cube::solved(),
             pending_move: 0,
-            pending_face: 0,
             pending_index: 0,
             pending_corner_bound: 0,
             pending_other_bound: 0,
@@ -807,7 +806,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // bound); slot 2i is job i's normal bound, 2i + 1 its inverse one).
         // Only X children need an inverse lookup: X2 keeps the parent's
         // inverse coset (`inverse_bound` is inherited by the copy) and X'
-        // shares the X sibling's (see `Node::twin_values`). (Part of
+        // shares the X sibling's (see `Node::other_bounds`). (Part of
         // m2-jobs' +4.3% at 48T when added.)
         const LAG: usize = 48;
         // Symmetric start (`symstart`): children equivalent to earlier ones
@@ -1186,7 +1185,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 // in the cache; reading it took 2-3% of the samples, c7).
                 ChildOrder {
                     codes,
-                    twin_values: face_twins(root.twin_values),
+                    twin_values: root.twins(),
                     done: tag | ALL_MOVES,
                     _pad: 0,
                 }
@@ -1200,7 +1199,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 }
                 ChildOrder {
                     codes: merged,
-                    twin_values: face_twins(root.twin_values),
+                    twin_values: root.twins(),
                     done: tag | done_now(order, tag) | children,
                     _pad: 0,
                 }
@@ -1312,14 +1311,13 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.stack[0] = Node {
                 moved: cube,
                 other: inverse,
-                other_side_bound: job.inverse_bound,
+                other_bounds: Node::root_bounds(job.inverse_bound, order.twin_values),
                 other_moves: ALL_MOVES,
                 todo: allowed & children,
                 remaining_depth,
                 normal: true,
                 mv: 0,
                 mv_normal: true,
-                twin_values: node_twins(order.twin_values),
             };
             return true;
         }
@@ -1388,7 +1386,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 Node {
                     moved: cube,
                     other: inverse,
-                    other_side_bound: job.inverse_bound,
+                    other_bounds: Node::root_bounds(job.inverse_bound, [0xFF; 6]),
                     other_moves: inverse_moves,
                     todo: if remaining_depth == 1 {
                         normal_moves & inverse_moves
@@ -1399,7 +1397,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     normal: true,
                     mv: 0,
                     mv_normal: true,
-                    twin_values: [0xFF; 8],
                 }
             } else {
                 make_node(
@@ -1572,21 +1569,19 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.stats.nodes += 1;
             let node = unsafe { self.stack.get_unchecked_mut(depth) };
             node.todo = todo;
-            // Face and kind by table, not a division (part of m7's µop stack:
-            // +1.5% at 1T averaged over code offsets, even at 48T).
-            // SAFETY: `mv < 18`; the tables hold faces below 6 and kinds
-            // below 3 (value-range hints).
-            let (face, kind) = unsafe {
-                let face = usize::from(*HOT_TABLES.move_face.get_unchecked(mv));
+            // Kind by table, not a division (part of m7's µop stack: +1.5% at
+            // 1T averaged over code offsets, even at 48T).
+            // SAFETY: `mv < 18`; the table holds kinds below 3 (a value-range
+            // hint).
+            let kind = unsafe {
                 let kind = usize::from(*HOT_TABLES.move_kind.get_unchecked(mv));
-                std::hint::assert_unchecked(face < 6 && kind < 3);
-                (face, kind)
+                std::hint::assert_unchecked(kind < 3);
+                kind
             };
             // (QTM: a half turn takes two moves; one is masked out with one
             // move left, `tight`.)
             let child_remaining = remaining_depth - 1 - u8::from(QTM && kind == 1);
             // (No sibling-face check: such faces were removed from `todo`.)
-            let other_side_bound = node.other_side_bound;
             // One test for the rare kinds: `child_remaining == 0` (wraps)
             // or `child_remaining > max_value`, where no lookup can prune.
             // (`!(1..=max_value).contains(&child_remaining)` is the same
@@ -1603,7 +1598,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 learned = 0;
                 continue;
             }
-            let half = kind == 1;
             // (The pending child's move: the root child whose statistic
             // (`child_stats`) a lookup counts for is `stack[1].mv`, at the
             // root as well. A pushed child overwrites it with the same move.)
@@ -1621,33 +1615,26 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.pending_cube = looked_up;
             self.pending_move = mv as u8;
             // X looks up the other side first. X2 and X' know the other
-            // side's value: X2 keeps the node's (a half turn keeps the other
-            // side's coset), X' shares its X sibling's (its twin value);
-            // both are at most `child_remaining` (half turns are masked out
-            // when `other_side_bound` is tight, X' moves with a twin value
-            // above it are taken off `todo`), so they look up the moved side.
-            // Selected without branching on the move kind (part of
-            // skip-sibling's +13.6% at 48T).
+            // side's value (`Node::other_bounds`), which is at most
+            // `child_remaining` (half turns are masked out when the node's
+            // is tight, X' moves with a value above it are off `todo`), so they
+            // look up the moved side. One load for all kinds: no branch or
+            // select on the kind.
             let other_first = kind == 0;
-            // SAFETY: `face = mv / 3 < 6`.
-            let twin = unsafe {
+            // SAFETY: `mv < 18`.
+            let other_bound = unsafe {
                 *self
                     .stack
                     .get_unchecked(depth)
-                    .twin_values
-                    .get_unchecked(face)
+                    .other_bounds
+                    .get_unchecked(mv)
             };
-            // (LLVM would branch on `half` to skip the twin value's load.
-            // The select: part of m3-hht's +3.5% at 48T.)
-            let other_bound = std::hint::select_unpredictable(half, other_side_bound, twin);
             debug_assert!(other_first || other_bound <= child_remaining);
             // The pending child's fields are written before the index, so
             // that they are not live across it (the hot loop is short of
             // registers); a child pruned by its corner bound reads them back
             // (part of m7's µop stack: +1.5% at 1T averaged over code
             // offsets, even at 48T).
-            // SAFETY: `mv < 18` (the same table byte as `face`).
-            self.pending_face = unsafe { *HOT_TABLES.move_face.get_unchecked(mv) };
             self.pending_other_bound = other_bound;
             self.phase = if other_first {
                 Phase::WaitOther
@@ -1658,20 +1645,19 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             if corner_bound > child_remaining {
                 // (Volatile: LLVM would keep the written values live.)
                 // SAFETY: plain reads of fields of `self`.
-                let (face, other_bound, mv) = unsafe {
+                let (other_bound, mv) = unsafe {
                     use std::ptr::read_volatile;
                     (
-                        usize::from(read_volatile(&raw const self.pending_face)),
                         read_volatile(&raw const self.pending_other_bound),
                         usize::from(read_volatile(&raw const self.pending_move)),
                     )
                 };
                 // SAFETY: as written above.
-                unsafe { std::hint::assert_unchecked(mv < 18 && face < 6) };
+                unsafe { std::hint::assert_unchecked(mv < 18) };
                 if mv.is_multiple_of(3) {
                     learned = self.note_pruned_x(mv, corner_bound);
                 } else {
-                    learned = self.note(mv, face, corner_bound.max(other_bound));
+                    learned = self.note(mv, corner_bound.max(other_bound));
                 }
                 todo = unsafe { self.stack.get_unchecked(depth) }.todo;
                 continue;
@@ -1696,7 +1682,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         debug_assert!(mv < 18);
         // SAFETY: the depth is below MAXD (see `advance`).
         let node = unsafe { self.stack.get_unchecked(self.depth) };
-        let (moved, other, other_side_bound) = (node.moved, node.other, node.other_side_bound);
+        // SAFETY: `mv < 18`.
+        let other_side_bound = unsafe { *node.other_bounds.get_unchecked(mv) };
+        let (moved, other) = (node.moved, node.other);
         // SAFETY: `mv < 18` (and in the call below).
         let moved_child = unsafe { moved.apply_move_unchecked(mv) };
         if child_remaining == 0 {
@@ -1714,13 +1702,12 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         if other_bound <= child_remaining && !moved_child.is_solved() {
             let other_child = unsafe { other.premove_inverse_unchecked(mv) };
             self.pending_move = mv as u8;
-            self.pending_face = mv as u8 / 3;
             self.push_child(moved_child, other_child, 0, other_bound);
         }
         false
     }
 
-    /// Record a value learned for a child on `face` of the top node.
+    /// Record a value learned for the child of move `mv` of the top node.
     ///
     /// Sibling-face pruning: if `value > remaining_depth`, the face's other
     /// children are at least `value - 1 > remaining_depth - 1` away and are
@@ -1729,16 +1716,16 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// have been dropped before this child was generated; and nothing is
     /// learned on a face after it is dropped.) (Dropping the per-face
     /// maxima for this: +2.6% at 48T, +1.0% at 1T when added; the face cut as
-    /// a select of `face_keep`: part of m6's small-tables patch, +1.4% at 1T and
+    /// a select of a table's mask: part of m6's small-tables patch, +1.4% at 1T and
     /// -0.1% at 48T; both m6-micro.)
     #[inline(always)]
-    fn note_value(&mut self, face: usize, value: u8) {
-        // SAFETY: the depth is below MAXD (see `advance`); `face` is the
-        // face of a move, below 6.
+    fn note_value(&mut self, mv: usize, value: u8) {
+        // SAFETY: the depth is below MAXD (see `advance`); moves are below
+        // 18.
         let (node, face_keep) = unsafe {
             (
                 self.stack.get_unchecked_mut(self.depth),
-                *HOT_TABLES.face_keep.get_unchecked(face),
+                *HOT_TABLES.move_keep.get_unchecked(mv),
             )
         };
         node.todo &= std::hint::select_unpredictable(value > node.remaining_depth, face_keep, !0);
@@ -1754,15 +1741,15 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         node.todo &= unsafe { qtm_keep(mv, value, node.remaining_depth) };
     }
 
-    /// `note_value`, or `note_value_qtm` in QTM, for the child of move `mv`
-    /// on face `face`. Returns what it says about the node (`learned_from`).
+    /// `note_value`, or `note_value_qtm` in QTM, for the child of move `mv`.
+    /// Returns what it says about the node (`learned_from`).
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
-    fn note(&mut self, mv: usize, face: usize, value: u8) -> u8 {
+    fn note(&mut self, mv: usize, value: u8) -> u8 {
         if QTM {
             self.note_value_qtm(mv, value);
         } else {
-            self.note_value(face, value);
+            self.note_value(mv, value);
         }
         // SAFETY: `mv` is a move, below 18.
         unsafe { learned_from::<QTM>(mv as u8, value) }
@@ -1804,34 +1791,24 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // `note_pruned_x`; with `get_unchecked` here the share loop had 39 more
         // instructions and 9 more stack operands, the stream loop 11 and 5.)
         unsafe {
-            std::hint::assert_unchecked(
-                self.depth < MAXD && self.pending_move < 18 && self.pending_face < 6,
-            );
+            std::hint::assert_unchecked(self.depth < MAXD && self.pending_move < 18);
         }
         // (An X move: one move in either metric.)
         let child_remaining = self.stack[self.depth].remaining_depth - 1;
-        let face = self.pending_face as usize;
+        let mv = usize::from(self.pending_move);
         if other_bound > child_remaining {
-            return Some(self.note_pruned_x(self.pending_move as usize, other_bound));
+            return Some(self.note_pruned_x(mv, other_bound));
         }
-        // (The twin value is stored only once X passed: part of m6-micro's
+        // (The X' sibling's value is stored only once X passed: part of m6-micro's
         // resolve patch, +4.6% at 48T, +0.9% at 1T.)
-        self.stack[self.depth].twin_values[face] = other_bound;
+        self.stack[self.depth].other_bounds[mv + 2] = other_bound;
         // (The moved cube only now that X passed: see `advance`.)
         // SAFETY: the pending move is a move (and hinted above).
-        let moved_child = unsafe {
-            self.stack[self.depth]
-                .moved
-                .apply_move_unchecked(usize::from(self.pending_move))
-        };
+        let moved_child = unsafe { self.stack[self.depth].moved.apply_move_unchecked(mv) };
         self.pending_cube = moved_child;
         let (index, corner_bound) = solver.index(moved_child);
         if corner_bound > child_remaining {
-            return Some(self.note(
-                self.pending_move as usize,
-                face,
-                corner_bound.max(other_bound),
-            ));
+            return Some(self.note(mv, corner_bound.max(other_bound)));
         }
         self.pending_other_bound = other_bound;
         self.pending_index = index;
@@ -1846,7 +1823,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     fn resolve_moved(&mut self, moved_bound: u8, solver: &Solver) -> Step {
         let other_bound = self.pending_other_bound;
         // SAFETY: bounds are below 16 (4-bit table entries and corner
-        // depths, or base + 3; the twin value is known for every X' move
+        // depths, or base + 3; the other side's is known for every X' move
         // reached), so the pair index is below 256; moves are below 18.
         unsafe {
             let root_child = self.stack[1].mv as usize;
@@ -1862,11 +1839,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // (Only a cube with bound 0 can be solved: part of m6-micro's resolve
         // patch.)
         if moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved()) {
-            let learned = self.note(
-                self.pending_move as usize,
-                self.pending_face as usize,
-                moved_bound.max(other_bound),
-            );
+            let learned = self.note(usize::from(self.pending_move), moved_bound.max(other_bound));
             return self.advance(solver, learned);
         }
         // (A child that is not pruned teaches its parent nothing: its value
@@ -1928,13 +1901,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         // (Below 18: move masks are subsets of ALL_MOVES.)
         let mv = todo.trailing_zeros() as usize;
         debug_assert!(mv.is_multiple_of(3));
-        // SAFETY: `mv < 18`; the table holds faces below 6 (a value-range
-        // hint).
-        let face = unsafe {
-            let face = usize::from(*HOT_TABLES.move_face.get_unchecked(mv));
-            std::hint::assert_unchecked(face < 6);
-            face
-        };
         node.todo = todo ^ todo.isolate_lowest_one();
         self.stats.nodes += 1;
         // (An X move: only the other side's cube, looked up first.)
@@ -1949,7 +1915,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let learned = self.note_pruned_x(mv, corner_bound);
             return self.advance_after(solver, learned);
         }
-        self.pending_face = face as u8;
         self.pending_index = index;
         self.pending_corner_bound = corner_bound;
         solver.prefetch(index);
@@ -1987,11 +1952,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let child_remaining = parent.remaining_depth - cost;
         let parent_normal = parent.normal;
         // Allowed moves on the moved side and on the other side.
-        // SAFETY: the pending face is below 6.
+        // SAFETY: the pending move is below 18.
         let mut moved_moves = unsafe {
             *HOT_TABLES
                 .allowed_after
-                .get_unchecked(self.pending_face as usize)
+                .get_unchecked(usize::from(self.pending_move))
         };
         let mut other_side_moves = parent.other_moves;
         if tight::<QTM>(other_bound, child_remaining) {
@@ -2018,18 +1983,19 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let child = Node {
             moved: Cube::select(moved_side, moved, other),
             other: Cube::select(moved_side, other, moved),
-            other_side_bound: std::hint::select_unpredictable(moved_side, other_bound, moved_bound),
+            // (X' values are read only once written: no 0xFF needed here.)
+            other_bounds: [std::hint::select_unpredictable(moved_side, other_bound, moved_bound);
+                32],
             other_moves: std::hint::select_unpredictable(moved_side, other_side_moves, moved_moves),
             todo,
             remaining_depth: child_remaining,
             normal: parent_normal == moved_side,
             mv: self.pending_move,
             mv_normal: parent_normal,
-            twin_values: [0xFF; 8],
         };
         #[cfg(debug_assertions)]
         {
-            let allowed = HOT_TABLES.allowed_after[self.pending_face as usize];
+            let allowed = HOT_TABLES.allowed_after[usize::from(self.pending_move)];
             let (cube, inverse, normal_bound, inverse_bound, mut normal_moves, mut inverse_moves) =
                 if parent_normal {
                     (
@@ -2074,11 +2040,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             );
             debug_assert_eq!(
                 (
-                    reference.other_side_bound,
+                    reference.other_bounds[1],
                     reference.other_moves,
                     reference.todo
                 ),
-                (child.other_side_bound, child.other_moves, child.todo)
+                (child.other_bounds[1], child.other_moves, child.todo)
             );
         }
         child
@@ -2144,14 +2110,16 @@ fn make_node(
     Node {
         moved: Cube::select(normal, cube, inverse),
         other: Cube::select(normal, inverse, cube),
-        other_side_bound: std::hint::select_unpredictable(normal, inverse_bound, normal_bound),
+        other_bounds: Node::root_bounds(
+            std::hint::select_unpredictable(normal, inverse_bound, normal_bound),
+            [0xFF; 6],
+        ),
         other_moves: std::hint::select_unpredictable(normal, inverse_moves, normal_moves),
         todo,
         remaining_depth,
         normal,
         mv,
         mv_normal,
-        twin_values: [0xFF; 8],
     }
 }
 
@@ -2162,13 +2130,10 @@ fn moves_after(job: &Job) -> u32 {
         ALL_MOVES
     } else {
         debug_assert!(job.len <= 4 && job.moves[job.len as usize - 1] < 18);
-        // SAFETY: a job has at most 4 moves, each below 18 (so its face is
-        // below 6).
+        // SAFETY: a job has at most 4 moves, each below 18.
         unsafe {
             let last = *job.moves.get_unchecked(job.len as usize - 1);
-            *HOT_TABLES
-                .allowed_after
-                .get_unchecked(usize::from(last / 3))
+            *HOT_TABLES.allowed_after.get_unchecked(usize::from(last))
         }
     }
 }
@@ -2454,10 +2419,7 @@ mod tests {
                         for face in 0..6 {
                             let (x, x_prime) = (1 << (3 * face), 4 << (3 * face));
                             if root.todo & x_prime != 0 && root.todo & x == 0 {
-                                assert_ne!(
-                                    root.twin_values[face], 0xFF,
-                                    "X' without X or its value"
-                                );
+                                assert_ne!(root.twins()[face], 0xFF, "X' without X or its value");
                             }
                         }
                     }
@@ -2479,7 +2441,7 @@ mod tests {
                             if m.is_multiple_of(3)
                                 && (iter > 0 || !(random >> 24).is_multiple_of(4))
                             {
-                                lane.stack[0].twin_values[m / 3] = (random >> 16) as u8 % 14;
+                                lane.stack[0].other_bounds[m + 2] = (random >> 16) as u8 % 14;
                             }
                         }
                     }
