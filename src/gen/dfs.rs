@@ -49,7 +49,7 @@ use crate::cubie::Move;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
 use crate::simd::Cube;
-use crate::solver::ALLOWED_AFTER;
+use crate::solver::{ALLOWED_AFTER, QUARTER_TURNS};
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
     packed_sym_to_rep, Cocsep, TableError,
@@ -298,8 +298,11 @@ pub struct Part<'a> {
 /// Leaf marks of one thread, in a ring: each index is prefetched when it is
 /// pushed and applied `RING` pushes later, so that ~`RING` table misses are
 /// in flight (batched prefetched writes; not measured separately).
-struct Marker<'p, 'a> {
-    part: &'p Part<'a>,
+struct Marker<'a> {
+    /// The part's words, its first slot and its number of slots.
+    words: &'a [AtomicU64],
+    first_slot: u64,
+    slots: u64,
     ring: [u64; RING],
     head: usize,
     /// The code written by this pass (`3 ^ clear` is the code).
@@ -313,14 +316,28 @@ const RING: usize = 32;
 /// An empty ring slot.
 const EMPTY: u64 = u64::MAX;
 
-impl Marker<'_, '_> {
+impl<'a> Marker<'a> {
+    /// For the pass of `depth` over `part`, with codes above `base`.
+    fn new(part: &Part<'a>, depth: u8, base: u8) -> Self {
+        Marker {
+            words: part.words,
+            first_slot: part.first_slot,
+            slots: part.end_slot - part.first_slot,
+            ring: [EMPTY; RING],
+            head: 0,
+            clear: 3 ^ u64::from(depth.saturating_sub(base).min(3)),
+            group_min: (depth <= base).then_some(u64::from(depth)),
+        }
+    }
+
     #[inline(always)]
     fn push(&mut self, idx: u64) {
-        if idx < self.part.first_slot || idx >= self.part.end_slot {
+        // (One compare: slots before the part wrap to large numbers.)
+        let local = idx.wrapping_sub(self.first_slot);
+        if local >= self.slots {
             return;
         }
-        let local = idx - self.part.first_slot;
-        prefetch_write(self.part.words, entry_position(local).0);
+        prefetch_write(self.words, entry_position(local).0);
         // SAFETY: `head` is below RING.
         let old = std::mem::replace(unsafe { self.ring.get_unchecked_mut(self.head) }, local);
         self.head = (self.head + 1) % RING;
@@ -333,13 +350,13 @@ impl Marker<'_, '_> {
     fn apply(&self, local: u64) {
         let (w, sh) = entry_position(local);
         // SAFETY: `local` is below the part's slot count.
-        let a = unsafe { self.part.words.get_unchecked(w) };
+        let a = unsafe { self.words.get_unchecked(w) };
         if (a.load(Relaxed) >> sh) & 3 != 3 {
             return;
         }
         a.fetch_and(!(self.clear << sh), Relaxed);
         if let Some(depth) = self.group_min {
-            set_group_min(self.part.words, w, depth);
+            set_group_min(self.words, w, depth);
         }
     }
 
@@ -383,9 +400,10 @@ struct Run<'p, 'a> {
     part: &'p Part<'a>,
     row_mul: u64,
     eo_mask: u32,
-    /// Classes of the part's rows (leaves of other classes are skipped
-    /// before their edge coordinates are computed).
-    classes: std::ops::RangeInclusive<usize>,
+    /// Classes of the part's rows, the first and how many more (leaves of
+    /// other classes are skipped before their edge coordinates are computed).
+    first_class: usize,
+    more_classes: usize,
 }
 
 impl Run<'_, '_> {
@@ -394,7 +412,8 @@ impl Run<'_, '_> {
     fn mark_leaf(&self, c: Cube, marker: &mut Marker) {
         let d = self.corners.packed(cocsep(c));
         let class = packed_class(d);
-        if !self.classes.contains(&class) {
+        // (One compare: classes before the first wrap to large numbers.)
+        if class.wrapping_sub(self.first_class) > self.more_classes {
             return;
         }
         // SAFETY: classes are below N_CLASSES.
@@ -413,6 +432,16 @@ impl Run<'_, '_> {
         }
     }
 
+    /// `mark_leaf` for `c` after each of `moves`: the last level of `walk`,
+    /// apart from its recursion, whose calls would take the loop's registers.
+    #[inline(never)]
+    fn mark_leaves(&self, c: Cube, mut moves: u32, marker: &mut Marker) {
+        while let Some(m) = Move::lowest(moves) {
+            moves ^= moves.isolate_lowest_one();
+            self.mark_leaf(c.apply_move(m), marker);
+        }
+    }
+
     /// Depth-first walk over canonical sequences of `remaining` more moves
     /// from `c` (`allowed`: the moves allowed next); marks the leaves. (In
     /// QTM a half turn is two moves.)
@@ -426,15 +455,13 @@ impl Run<'_, '_> {
                 continue;
             }
             let child = c.apply_move(m);
-            if remaining == cost {
-                self.mark_leaf(child, marker);
-            } else {
-                self.walk::<QTM>(
-                    child,
-                    ALLOWED_AFTER[m.index() / 3],
-                    remaining - cost,
-                    marker,
-                );
+            let allowed = ALLOWED_AFTER[m.index() / 3];
+            match remaining - cost {
+                0 => self.mark_leaf(child, marker),
+                // (The moves that take one.)
+                1 if QTM => self.mark_leaves(child, allowed & QUARTER_TURNS, marker),
+                1 => self.mark_leaves(child, allowed, marker),
+                left => self.walk::<QTM>(child, allowed, left, marker),
             }
         }
     }
@@ -442,7 +469,6 @@ impl Run<'_, '_> {
     /// One pass: mark the cosets at the end of paths of length `depth`.
     fn pass(&self, depth: u8) -> Result<(), WorkerPanicked> {
         let base = self.settings.base;
-        let code = u64::from(depth.saturating_sub(base).min(3));
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
         let root_moves = &self.prefix.root_moves;
@@ -481,13 +507,7 @@ impl Run<'_, '_> {
                 })
             });
             let marked = crate::parallel::on_threads(self.settings.threads, |_| {
-                let mut marker = Marker {
-                    part: self.part,
-                    ring: [EMPTY; RING],
-                    head: 0,
-                    clear: 3 ^ code,
-                    group_min: (depth <= base).then_some(u64::from(depth)),
-                };
+                let mut marker = Marker::new(self.part, depth, base);
                 loop {
                     let i = next.fetch_add(chunk, Relaxed);
                     if i >= roots.len() {
@@ -602,13 +622,7 @@ impl<'c> Generator<'c> {
         })?;
         // The prefix levels: every entry of each.
         for (depth, level) in (0u8..).zip(&self.prefix.levels) {
-            let mut marker = Marker {
-                part,
-                ring: [EMPTY; RING],
-                head: 0,
-                clear: 3 ^ u64::from(depth.saturating_sub(base).min(3)),
-                group_min: (depth <= base).then_some(u64::from(depth)),
-            };
+            let mut marker = Marker::new(part, depth, base);
             for &e in level {
                 marker.push(reduce_key(e, k));
             }
@@ -627,7 +641,8 @@ impl<'c> Generator<'c> {
             part,
             row_mul,
             eo_mask,
-            classes: first_class..=last_class,
+            first_class,
+            more_classes: last_class - first_class,
         };
         for depth in prefix_depth + 1..=base + 2 {
             let tp = Instant::now();
