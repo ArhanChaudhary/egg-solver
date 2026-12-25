@@ -86,8 +86,8 @@ pub fn advance(units: u64) {
 /// `Shares` (`reset`):
 /// - `prefix depth D of P` and `prefix merge D of P` (`gen::dfs`'s prefix:
 ///   each level expanded, then its parts merged), then `prefix index` (a
-///   set of its last two levels): together the first `Shares::prefix`
-///   permille, the index the last `Shares::index` of it, and of the rest
+///   set of its last two levels, and the roots' moves): together the first
+///   `Shares::prefix` permille, the index the last `Shares::index` of it, and of the rest
 ///   each level ten times the one before, split between expansion and
 ///   merge by `Shares::expand`;
 /// - `... depth D of L` (the BFS of h0 and h11): everything, each level

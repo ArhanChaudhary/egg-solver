@@ -29,7 +29,8 @@
 //!
 //! Cost: about `13.3^(base + 2 - prefix_depth)` leaves per root, 2.6e11 for
 //! base 10, 1/13 of that for base 9: it depends on the base, not on k.
-//! Memory: the table plus ~200 MB (prefix levels and the hash set).
+//! Memory: the table plus ~100 MB (prefix levels and the roots' moves), and
+//! before it ~200 MB (with the hash set that gives the roots' moves).
 //!
 //! QTM tables (`Settings::metric`): the prefix BFS takes the 12 quarter
 //! turns, and the passes walk canonical sequences of the 18 moves whose QTM
@@ -48,13 +49,13 @@ use crate::cubie::Move;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
 use crate::simd::Cube;
-use crate::solver::{ALLOWED_AFTER, ALL_MOVES};
+use crate::solver::ALLOWED_AFTER;
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
     packed_sym_to_rep, Cocsep, TableError,
 };
 use hashbrown::HashSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Depth of the BFS prefix (see the module docs). Deeper costs memory (depth
@@ -94,12 +95,49 @@ impl Settings {
 /// Entries of h11 cosets, as a sorted vector per depth.
 struct Prefix {
     levels: Vec<Vec<u64>>,
-    /// The entries of the last two levels (the depths a root's child can
-    /// have, when not one deeper).
-    // A hashbrown set instead of our own open-addressing one: a lookup that
-    // misses is mostly answered by its control bytes, 1/8 of the slots' size
-    // (gen 2 8 at 8 threads: 5.4 -> 4.0 s, -26%; d1).
-    last_two: HashSet<u64>,
+    /// Per entry of the last level (a root of the passes), the moves that
+    /// leave the last two levels: the first moves of its paths. None if a
+    /// smaller entry stands for the same coset.
+    root_moves: Vec<u32>,
+}
+
+/// `Prefix::root_moves` of `roots`, `last_two` being the entries of the last
+/// two levels (the depths a root's child can have, when not one deeper).
+/// Reports a progress unit per root.
+// A hashbrown set instead of our own open-addressing one: a lookup that
+// misses is mostly answered by its control bytes, 1/8 of the slots' size
+// (gen 2 8 at 8 threads: 5.4 -> 4.0 s, -26%; d1).
+fn root_moves(
+    corners: &Cocsep,
+    roots: &[u64],
+    last_two: &HashSet<u64>,
+    threads: usize,
+) -> Result<Vec<u32>, WorkerPanicked> {
+    let masks: Vec<AtomicU32> = roots.iter().map(|_| AtomicU32::new(0)).collect();
+    let next = AtomicUsize::new(0);
+    let chunk = 4096;
+    crate::parallel::on_threads(threads, |_| loop {
+        let first = next.fetch_add(chunk, Relaxed);
+        if first >= roots.len() {
+            break;
+        }
+        let end = (first + chunk).min(roots.len());
+        for (&root, mask) in roots[first..end].iter().zip(&masks[first..end]) {
+            let c = decode_index(corners, 11, root);
+            let mut smallest = root;
+            for_each_entry(corners, c, |e| smallest = smallest.min(e));
+            if smallest != root {
+                continue;
+            }
+            let leaving = Move::ALL
+                .iter()
+                .filter(|&&m| !last_two.contains(&entry(corners, c.apply_move(m))))
+                .fold(0, |moves, m| moves | 1 << m.index());
+            mask.store(leaving, Relaxed);
+        }
+        super::progress::advance((end - first) as u64);
+    })?;
+    Ok(masks.into_iter().map(AtomicU32::into_inner).collect())
 }
 
 /// The h11 entries of the coset of `cube` (one, or more if its corner class
@@ -234,16 +272,18 @@ impl Prefix {
         }
         let last_two_levels = levels.iter().skip(levels.len().saturating_sub(2));
         let size = last_two_levels.clone().map(Vec::len).sum();
+        let roots = levels.last().map_or(&[][..], Vec::as_slice);
         let mut last_two = HashSet::with_capacity(size);
         // (A step of its own for a progress bar: seconds in a browser.)
-        super::progress::start(format_args!("prefix index"), size as u64);
+        super::progress::start(format_args!("prefix index"), (size + roots.len()) as u64);
         for level in last_two_levels {
             for chunk in level.chunks(65_536) {
                 last_two.extend(chunk.iter().copied());
                 super::progress::advance(chunk.len() as u64);
             }
         }
-        Ok(Prefix { levels, last_two })
+        let root_moves = root_moves(corners, roots, &last_two, threads)?;
+        Ok(Prefix { levels, root_moves })
     }
 }
 
@@ -376,14 +416,7 @@ impl Run<'_, '_> {
     /// Depth-first walk over canonical sequences of `remaining` more moves
     /// from `c` (`allowed`: the moves allowed next); marks the leaves. (In
     /// QTM a half turn is two moves.)
-    fn walk<const QTM: bool>(
-        &self,
-        c: Cube,
-        allowed: u32,
-        remaining: u8,
-        prune_prefix: bool,
-        marker: &mut Marker,
-    ) {
+    fn walk<const QTM: bool>(&self, c: Cube, allowed: u32, remaining: u8, marker: &mut Marker) {
         let mut moves = allowed;
         while let Some(m) = Move::lowest(moves) {
             moves ^= moves.isolate_lowest_one();
@@ -393,9 +426,6 @@ impl Run<'_, '_> {
                 continue;
             }
             let child = c.apply_move(m);
-            if prune_prefix && self.prefix.last_two.contains(&entry(self.corners, child)) {
-                continue;
-            }
             if remaining == cost {
                 self.mark_leaf(child, marker);
             } else {
@@ -403,7 +433,6 @@ impl Run<'_, '_> {
                     child,
                     ALLOWED_AFTER[m.index() / 3],
                     remaining - cost,
-                    false,
                     marker,
                 );
             }
@@ -416,6 +445,7 @@ impl Run<'_, '_> {
         let code = u64::from(depth.saturating_sub(base).min(3));
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
+        let root_moves = &self.prefix.root_moves;
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let chunk = 64;
@@ -463,19 +493,17 @@ impl Run<'_, '_> {
                     if i >= roots.len() {
                         break;
                     }
-                    for &root in &roots[i..(i + chunk).min(roots.len())] {
-                        let c = decode_index(self.corners, 11, root);
-                        // One root per orbit of entries of the same coset.
-                        let mut smallest = root;
-                        for_each_entry(self.corners, c, |e| smallest = smallest.min(e));
-                        if smallest != root {
+                    let end = (i + chunk).min(roots.len());
+                    for (&root, &moves) in roots[i..end].iter().zip(&root_moves[i..end]) {
+                        if moves == 0 {
                             continue;
                         }
+                        let c = decode_index(self.corners, 11, root);
                         let remaining = depth - self.settings.prefix_depth;
                         if self.settings.metric.is_qtm() {
-                            self.walk::<true>(c, ALL_MOVES, remaining, true, &mut marker);
+                            self.walk::<true>(c, moves, remaining, &mut marker);
                         } else {
-                            self.walk::<false>(c, ALL_MOVES, remaining, true, &mut marker);
+                            self.walk::<false>(c, moves, remaining, &mut marker);
                         }
                     }
                     done.fetch_add(chunk, Relaxed);
