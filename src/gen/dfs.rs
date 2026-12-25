@@ -165,48 +165,63 @@ fn entry(corners: &Cocsep, c: Cube) -> u64 {
 }
 
 /// The sorted union of the sorted, duplicate-free `parts`, without the
-/// entries that `older` says belong to an earlier level: a merge of the
-/// parts, reported as a progress step (`name`) of one unit per entry read.
-/// (It took the place of sorting the concatenated parts and then removing
-/// the old entries, which reported nothing for seconds on the last levels
-/// of the quarter-turn prefix in a browser.)
+/// entries that `older` says belong to an earlier level, reported as a
+/// progress step (`name`) of one unit per entry read. The threads each take
+/// ranges of entries, bounded by even steps of the longest part.
 fn merge_new(
     parts: &[Vec<u64>],
-    older: impl Fn(&u64) -> bool,
+    older: impl Fn(&u64) -> bool + Sync,
+    threads: usize,
     name: std::fmt::Arguments<'_>,
-) -> Vec<u64> {
-    use std::cmp::Reverse;
+) -> Result<Vec<u64>, WorkerPanicked> {
     let total: usize = parts.iter().map(Vec::len).sum();
     super::progress::start(name, total as u64);
-    let mut heads: std::collections::BinaryHeap<Reverse<(u64, usize)>> = parts
+    let longest = parts
         .iter()
-        .enumerate()
-        .filter_map(|(i, part)| part.first().map(|&e| Reverse((e, i))))
+        .max_by_key(|part| part.len())
+        .map_or(&[][..], Vec::as_slice);
+    // (Range r holds the entries from bound r - 1 up to below bound r.)
+    let bounds: Vec<u64> = longest
+        .iter()
+        .step_by((longest.len() / (8 * threads.max(1))).max(4096))
+        .skip(1)
+        .copied()
         .collect();
-    let mut at = vec![0usize; parts.len()];
-    let mut out = Vec::with_capacity(total);
-    let mut last = None;
-    let mut read = 0u64;
-    while let Some(Reverse((e, i))) = heads.pop() {
-        if let Some(&following) = parts.get(i).and_then(|part| {
-            at[i] += 1;
-            part.get(at[i])
-        }) {
-            heads.push(Reverse((following, i)));
-        }
-        if last != Some(e) {
-            last = Some(e);
-            if !older(&e) {
-                out.push(e);
+    let next = AtomicUsize::new(0);
+    let merged = crate::parallel::on_threads(threads, |_| {
+        let mut ranges = Vec::new();
+        loop {
+            let r = next.fetch_add(1, Relaxed);
+            if r > bounds.len() {
+                return ranges;
             }
+            let from = r.checked_sub(1).and_then(|before| bounds.get(before));
+            let to = bounds.get(r);
+            let mut entries = Vec::new();
+            for part in parts {
+                let start = from.map_or(0, |from| part.partition_point(|e| e < from));
+                let end = to.map_or(part.len(), |to| part.partition_point(|e| e < to));
+                entries.extend_from_slice(&part[start..end]);
+            }
+            let read = entries.len();
+            #[expect(
+                clippy::stable_sort_primitive,
+                reason = "finds the sorted runs and merges them"
+            )]
+            entries.sort();
+            entries.dedup();
+            entries.retain(|e| !older(e));
+            super::progress::advance(read as u64);
+            ranges.push((r, entries));
         }
-        read += 1;
-        if read.is_multiple_of(65_536) {
-            super::progress::advance(65_536);
-        }
+    })?;
+    let mut ranges: Vec<(usize, Vec<u64>)> = merged.into_iter().flatten().collect();
+    ranges.sort_unstable_by_key(|&(r, _)| r);
+    let mut out = Vec::with_capacity(ranges.iter().map(|(_, entries)| entries.len()).sum());
+    for (_, entries) in ranges {
+        out.extend_from_slice(&entries);
     }
-    super::progress::advance(read % 65_536);
-    out
+    Ok(out)
 }
 
 impl Prefix {
@@ -261,7 +276,12 @@ impl Prefix {
                     .skip(lower)
                     .any(|l| l.binary_search(e).is_ok())
             };
-            let next = merge_new(&parts, older, format_args!("prefix merge {d} of {depth}"));
+            let next = merge_new(
+                &parts,
+                older,
+                threads,
+                format_args!("prefix merge {d} of {depth}"),
+            )?;
             if verbose {
                 super::progress::line(format_args!(
                     "[gen] prefix depth {d}: {} h11 entries",
