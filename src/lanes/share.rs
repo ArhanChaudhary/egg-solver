@@ -2619,6 +2619,26 @@ fn entry_job<const QTM: bool>(inner: &Inner, entry: u32) -> (u32, u8, u8) {
     (job, phase_target::<QTM>(inner, phase as u8), phase as u8)
 }
 
+/// (First pass.) How many of the `count` jobs from `first` on have, up to
+/// the first one that has not, a bound above the moves left for `target`.
+#[inline(always)]
+fn infeasible_run<const QTM: bool>(inner: &Inner, first: u32, count: u32, target: u8) -> u32 {
+    let (from, to) = (first as usize, (first + count) as usize);
+    debug_assert!(from <= to && to <= inner.jobs.len());
+    // SAFETY: a phase has an entry per job (`first_pass_order`), so its
+    // entries are indices of `jobs`.
+    let jobs = unsafe { inner.jobs.get_unchecked(from..to) };
+    let mut skipped = 0;
+    for job in jobs {
+        let cost = if QTM { job.cost } else { job.len };
+        if job.normal_bound.max(job.inverse_bound) + cost <= target {
+            break;
+        }
+        skipped += 1;
+    }
+    skipped
+}
+
 /// The target of phase `phase` of the current iteration (`Inner::phases`;
 /// in QTM the phases' targets step by 2).
 #[inline(always)]
@@ -3392,11 +3412,32 @@ where
             if loc.next >= loc.end {
                 return false;
             }
-            let entry = loc.next;
-            loc.next += 1;
             let ctx = &*loc.ctx;
             let inner = ctx.inner();
-            let (job, target, phase) = entry_job::<QTM>(inner, entry);
+            let (mut job, target, phase) = entry_job::<QTM>(inner, loc.next);
+            if inner.phases > 1 {
+                // (A first pass's entries that are infeasible in their phase
+                // are skipped before the job's cubes are made, and those as
+                // long as a solution found are of no use. Up to the end of
+                // the phase or of the claimed entries.)
+                let count = (loc.end - loc.next).min(inner.phase_entries - job);
+                let skipped = if target >= ctx.rarely_written.pass_limit.load(Relaxed) {
+                    count
+                } else {
+                    infeasible_run::<QTM>(inner, job, count, target)
+                };
+                loc.next += skipped;
+                loc.pending -= skipped;
+                // SAFETY: phases are below `phases <= MAX_PHASES`.
+                unsafe { *loc.phase_pending.get_unchecked_mut(usize::from(phase)) -= skipped };
+                if skipped == count {
+                    self.phase_ended(slot, usize::from(phase));
+                    continue;
+                }
+                job += skipped;
+            }
+            let entry = loc.next;
+            loc.next += 1;
             // (A split iteration's run: a job and its root children.)
             let (job, children) = if inner.split {
                 // SAFETY: a split iteration's claim entries are its runs.
@@ -3412,19 +3453,11 @@ where
             // job).
             debug_assert!((job as usize) < inner.jobs.len());
             let job_entry = unsafe { inner.jobs.get_unchecked(job as usize) };
-            // (A first pass's entries that are infeasible in their phase are
-            // skipped before the job's cubes are made, and those as long as
-            // a solution found are of no use.)
-            let job_cost = if QTM { job_entry.cost } else { job_entry.len };
-            let skip = phases > 1
-                && (job_entry.normal_bound.max(job_entry.inverse_bound) + job_cost > target
-                    || target >= ctx.rarely_written.pass_limit.load(Relaxed));
             // SAFETY: `li < lanes.len()` (see `restart`).
             let sl = unsafe { self.lanes.get_unchecked_mut(li) };
             let lane = &mut sl.lane;
             // SAFETY: a shared lane has its one job slot (`SharedLane::new`).
-            if !skip && unsafe { lane.setup_shared(job_entry, ctx.root, ctx.root_inverse, target) }
-            {
+            if unsafe { lane.setup_shared(job_entry, ctx.root, ctx.root_inverse, target) } {
                 // (The jobs and statistics were fetched when claimed.)
                 self.counts[C_JOBS] += 1;
                 sl.slot = slot;
