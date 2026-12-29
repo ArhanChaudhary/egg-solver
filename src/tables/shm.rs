@@ -9,7 +9,7 @@
 //! trailer is written last, after the data is in and its checksum checked:
 //! a segment without one is still loading, or its load was interrupted. The
 //! key is legacy ASCII "co" (retained for compatibility), then k, then base (`key`: 0x636f0b0a for h11
-//! base 10; a QTM table's k byte has its top bit set: `metric_key`), so every run of a table finds the same segment; every attach
+//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one: `metric_key`), so every run of a table finds the same segment; every attach
 //! compares the segment's trailer with the table file's (k, base, size,
 //! distribution, checksum), so a segment of another table under that key is
 //! never used.
@@ -65,11 +65,17 @@ pub fn key(k: u32, base: u8) -> u32 {
 }
 
 /// The segment key of table hk with `base` of `metric`: `key`, with the top
-/// bit of the k byte set for QTM (0x636f8709 for a QTM h7 of base 9), so
-/// that the tables of both metrics can be loaded at once.
+/// bit of the k byte set for QTM (0x636f8709 for a QTM h7 of base 9) and
+/// the next one for ATM (0x636f4709), so that the tables of every metric can
+/// be loaded at once.
 #[must_use]
 pub fn metric_key(k: u32, base: u8, metric: Metric) -> u32 {
-    key(k, base) | if metric.is_qtm() { 0x8000 } else { 0 }
+    let mark = match metric {
+        Metric::Htm => 0,
+        Metric::Qtm => 0x8000,
+        Metric::Atm => 0x4000,
+    };
+    key(k, base) | mark
 }
 
 /// The segment key of the table of `trailer`.
@@ -328,13 +334,13 @@ mod linux {
 
     /// A table for messages: "h7 base 9, checksum a8f0d2657a36a775".
     fn describe(trailer: &Trailer) -> String {
-        let qtm = if trailer.metric.is_qtm() { " qtm" } else { "" };
+        let metric = trailer.metric.label();
         match trailer.checksum {
             Some(c) => format!(
-                "h{} base {}{qtm}, checksum {c:016x}",
+                "h{} base {}{metric}, checksum {c:016x}",
                 trailer.k, trailer.base
             ),
-            None => format!("h{} base {}{qtm}, no checksum", trailer.k, trailer.base),
+            None => format!("h{} base {}{metric}, no checksum", trailer.k, trailer.base),
         }
     }
 
@@ -957,6 +963,7 @@ mod tests {
         assert_eq!(key(7, 9), 0x636f_0709);
         assert_eq!(metric_key(7, 9, Metric::Htm), 0x636f_0709);
         assert_eq!(metric_key(7, 9, Metric::Qtm), 0x636f_8709);
+        assert_eq!(metric_key(7, 9, Metric::Atm), 0x636f_4709);
         assert_eq!(parse_key("0x636f0709"), Some(0x636f_0709));
         assert_eq!(parse_key("1668220681"), Some(0x636f_0709));
         for bad in ["0", "0x0", "x", "0x100000000", "-1", ""] {

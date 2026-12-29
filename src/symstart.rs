@@ -189,6 +189,21 @@ impl SymFilter {
         true
     }
 
+    /// `keep` for a job of turns of an axis (ATM, `atm::moves`). Consecutive
+    /// moves turn different axes, so the image of a job is canonical as it
+    /// is, and that of a prefix is a prefix of the image.
+    #[must_use]
+    pub fn keep_axis_turns(&self, moves: &[u8]) -> bool {
+        self.symmetries[..usize::from(self.n_symmetries)]
+            .iter()
+            .all(|&sym| {
+                let image = moves
+                    .iter()
+                    .map(|&mv| crate::atm::moves::conjugate(usize::from(sym), mv));
+                !image.lt(moves.iter().copied())
+            })
+    }
+
     /// Keep only the smallest job (by `moves`) of each class of equivalent
     /// positions (`position`) among `jobs`, a whole level (same length), in
     /// order. Does nothing unless the cube has a symmetry and an

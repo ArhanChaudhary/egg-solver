@@ -140,7 +140,9 @@ fn short_scrambles(seed: u64, max_quarter_turns: usize, per_length: usize) -> Ve
             let mut moves = Vec::new();
             while Metric::Qtm.length(&moves) < len {
                 let mv = rng.below_u8(18);
-                if Metric::Qtm.length(&moves) + usize::from(Metric::Qtm.move_cost(mv)) <= len {
+                if Metric::Qtm.length(&moves) + usize::from(egg_solver::metric::move_cost(true, mv))
+                    <= len
+                {
                     moves.push(mv);
                 }
             }

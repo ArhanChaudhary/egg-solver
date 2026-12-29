@@ -1,8 +1,9 @@
 //! A fast optimal solver for the 3x3x3 Rubik's cube.
 //!
 //! It finds a shortest move sequence (in the half-turn metric: any turn of
-//! a face is one move; or in the quarter-turn metric, where a half turn is
-//! two, see `metric`) with IDA*: depth-first searches with an increasing
+//! a face is one move; in the quarter-turn metric, where a half turn is two;
+//! or in the axial-turn metric, where turns of two opposite faces together
+//! are one: see `metric`) with IDA*: depth-first searches with an increasing
 //! depth limit, pruned by lower bounds on the distance to solved read from
 //! precomputed tables. Each search runs on the cube and on its inverse at
 //! once, moving whichever side has fewer moves to try.
@@ -14,12 +15,13 @@
 //! * `coord`: coordinates, the table indices of a cube.
 //! * `tables`: the corner table and the big H48 table (and its files,
 //!   `tables::file`); `gen` builds the latter, for any k.
-//! * `metric`: the half-turn (HTM, default) and quarter-turn (QTM)
-//!   metrics.
+//! * `metric`: the half-turn (HTM, default), quarter-turn (QTM) and
+//!   axial-turn (ATM) metrics.
 //! * `solver`: a plain recursive IDA*, the reference search.
 //! * `lanes`: the fast search: many cubes per thread, interleaved so that
 //!   table loads overlap; `lanes::share` lets all threads work on a few
 //!   cubes.
+//! * `atm`: the searches in ATM, which `solver` and `lanes` start.
 //! * `symstart`: for cubes with a symmetry, one job of each class of
 //!   equivalent job prefixes.
 //! * `solutions`: every distinct solution up to a length (all optimal
@@ -45,6 +47,7 @@
 #[cfg(target_endian = "big")]
 compile_error!("egg-solver currently requires a little-endian target");
 
+pub mod atm;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod coord;

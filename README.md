@@ -62,6 +62,11 @@ two moves. It works with any table; a QTM table (`gen 7 auto tables/h7q
 --metric qtm`) gives it tighter bounds. See the
 [user guide](docs/reference/USER_GUIDE.md#quarter-turn-metric).
 
+`--metric atm` solves in the axial-turn metric, where turns of two opposite
+faces together (`U D'`, `R2 L`) count as one move. It needs a table of its
+own (`gen 7 auto tables/h7a --metric atm`). See the
+[user guide](docs/reference/USER_GUIDE.md#axial-turn-metric).
+
 `--all-optimal` lists every distinct optimal solution instead of one,
 `--plus K` every solution of at most K moves more than optimal, and
 `--max-length N` every solution of at most N moves; `--max-solutions M` caps

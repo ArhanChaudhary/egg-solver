@@ -61,6 +61,7 @@ fn radius(metric: Metric) -> usize {
     match metric {
         Metric::Htm => 5,
         Metric::Qtm => 6,
+        Metric::Atm => panic!("ATM lists: tests/atm.rs"),
     }
 }
 
@@ -681,12 +682,12 @@ fn options_agree() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn truncated_lists_say_so() {
-    for metric in Metric::ALL {
+    for metric in [Metric::Htm, Metric::Qtm] {
         // (Cubes with several solutions; in QTM, where brute force reaches
         // less far, the optimal ones only.)
         let (mut cubes, plus, step) = match metric {
             Metric::Htm => (half_turn_scrambles(41, 6, 4), 2, 1),
-            Metric::Qtm => (vec![cube_of("U2 D2 R2 L2")], 0, 2),
+            _ => (vec![cube_of("U2 D2 R2 L2")], 0, 2),
         };
         cubes.push(cube_of("U2 D2 R2 L2 F2 B2"));
         cubes.push(cube_of("R U R' U'"));

@@ -6,15 +6,16 @@
 //! a magic line, then `key value` lines (`layout`, `k`, `base`, `bytes`, and
 //! the code `distribution` and `checksum` of the data when known), padded
 //! with NUL bytes. Unknown keys are ignored, except that a `layout` other
-//! than `h48` (the index layout of `coord`) or `h48-qtm` is refused: a
-//! variant table (say with a parity bit in place of an eo bit) must not be
-//! read as an h48 one. `h48-qtm` is the same layout with quarter-turn-metric
-//! distances (`metric`): a distinct layout, so that readers without QTM
-//! refuse those tables (their values are not lower bounds on HTM distances).
+//! than `h48` (the index layout of `coord`), `h48-qtm` or `h48-atm` is
+//! refused: a variant table (say with a parity bit in place of an eo bit)
+//! must not be read as an h48 one. `h48-qtm` and `h48-atm` are the same
+//! layout with distances in that metric (`metric`): distinct layouts, so
+//! that readers without the metric refuse those tables (QTM values are not
+//! lower bounds on HTM distances).
 //! Files on hugetlbfs are whole 1 GiB pages; their trailer sits in the
 //! slack after the data, so tables made before trailers existed can be
 //! stamped in place (`gen stamp`). Tables without a trailer are described by
-//! a `<path>.meta` sidecar (`k base`, or `k base qtm`), or, for tables on hugetlbfs (and
+//! a `<path>.meta` sidecar (`k base`, or `k base qtm` or `atm`), or, for tables on hugetlbfs (and
 //! legacy `/mnt/huge` paths), by `tables/<name>.hugemeta` in the build folder. A table can
 //! also be loaded into a shared memory segment that outlives the process
 //! (`LoadMode::Shm`, see `tables::shm`).
@@ -32,8 +33,9 @@ const MAGIC: &str = "egg-solver h48 table v1\n";
 const LEGACY_MAGIC: &str = "cubeopt h48 table v1\n";
 /// The index layout of the tables this code reads and writes.
 pub const LAYOUT: &str = "h48";
-/// `LAYOUT` with QTM distances (see the module docs).
+/// `LAYOUT` with QTM and with ATM distances (see the module docs).
 pub const LAYOUT_QTM: &str = "h48-qtm";
+pub const LAYOUT_ATM: &str = "h48-atm";
 
 /// Page size of hugetlbfs mounts used for tables (files there are whole pages).
 pub const HUGE_PAGE: u64 = 1 << 30;
@@ -178,7 +180,8 @@ pub enum TableError {
     #[error("table generation: {0}")]
     Generate(String),
     /// A search in a metric whose distances the table's values do not bound
-    /// (QTM tables cannot bound an HTM search).
+    /// (QTM tables cannot bound an HTM search, and only ATM tables an ATM
+    /// one).
     #[error("{table} table values are not lower bounds on {search} distances")]
     WrongMetric {
         search: crate::metric::Metric,
@@ -217,10 +220,10 @@ impl Trailer {
         use std::fmt::Write as _;
         let mut text = String::with_capacity(TRAILER_LEN);
         text.push_str(MAGIC);
-        let layout = if self.metric.is_qtm() {
-            LAYOUT_QTM
-        } else {
-            LAYOUT
+        let layout = match self.metric {
+            Metric::Htm => LAYOUT,
+            Metric::Qtm => LAYOUT_QTM,
+            Metric::Atm => LAYOUT_ATM,
         };
         let _ = writeln!(text, "layout {layout}");
         let _ = writeln!(text, "k {}", self.k);
@@ -269,6 +272,7 @@ impl Trailer {
             match key {
                 "layout" if values == [LAYOUT] => metric = Metric::Htm,
                 "layout" if values == [LAYOUT_QTM] => metric = Metric::Qtm,
+                "layout" if values == [LAYOUT_ATM] => metric = Metric::Atm,
                 "layout" => {
                     return Err(invalid(&format!("unsupported layout {values:?}")));
                 }

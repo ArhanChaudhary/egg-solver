@@ -87,9 +87,10 @@
   <button id="solve" class="primary" disabled>Solve</button>
 </form>
 <div class="options">
-  <select id="metric" aria-label="How moves are counted" title="How moves are counted: a half turn such as U2 is one move, or two quarter turns">
+  <select id="metric" aria-label="How moves are counted" title="How moves are counted: a half turn such as U2 is one move, or two quarter turns; in the axial-turn metric opposite faces turned together, such as U D', are one move">
     <option value="htm">Half-turn metric</option>
     <option value="qtm">Quarter-turn metric</option>
+    <option value="atm">Axial-turn metric</option>
   </select>
   <select id="find" aria-label="Which solutions to find" title="Which solutions to find: the shortest is not always the easiest to turn">
     <option value="one">One shortest solution</option>
@@ -143,6 +144,7 @@ const TEXT = {
   find: {
     htm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
     qtm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 quarter turns longer']],
+    atm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 axial turn longer'], ['2', 'All up to 2 axial turns longer']],
   },
   net: 'The cube unfolded: pick a colour below, then click or drag over stickers to paint them', // 25
   palette: 'Colours to paint with', // 26
@@ -172,7 +174,7 @@ const TEXT = {
   countOf: '{colour} is on {count}', // 42
   failed: 'Something went wrong: {message}', // 43
   // 44: [one, several]
-  lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'] },
+  lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'], atm: ['{count} axial turn', '{count} axial turns'] },
   one: '{length} · shortest possible · {time}', // 45
   onlyOne: '{length} · shortest possible', // 46
   shortestOf: 'Solution {number} of {total} · {length} · shortest possible', // 47
@@ -213,8 +215,10 @@ const remember = (name, value) => {
     localStorage.setItem(name, value);
   } catch { /* (for this visit only) */ }
 };
-// 'htm': every turn is one move; 'qtm': a half turn is two (it has tables of its own).
-let metric = saved('egg-solver-metric', ['htm', 'qtm']);
+// 'htm': every turn is one move; 'qtm': a half turn is two; 'atm': turns of two opposite faces
+// together are one (each has tables of its own).
+const METRICS = ['htm', 'qtm', 'atm'];
+let metric = saved('egg-solver-metric', METRICS);
 $('metric').value = metric;
 // 'one' shortest solution, or every solution of up to that many moves more than the shortest.
 // In quarter turns all solutions of a cube are odd or all are even, so the next longer ones
@@ -228,7 +232,7 @@ const offerFinds = (wanted) => {
 };
 offerFinds(saved('egg-solver-find', ['one', '0', '1', '2']));
 $('find').onchange = () => remember('egg-solver-find', $('find').value);
-const lengthText = (n, m) => fill(TEXT.lengths[m === 'qtm' ? 'qtm' : 'htm'][n === 1 ? 0 : 1], { count: n });
+const lengthText = (n, m) => fill((TEXT.lengths[m] ?? TEXT.lengths.htm)[n === 1 ? 0 : 1], { count: n });
 /** Show the bar at `share` (0 to 1; empty while nothing is known yet), or not at all (null). */
 const bar = (share) => {
   $('bar').hidden = share === null;
@@ -243,7 +247,8 @@ const bar = (share) => {
  * most promising jobs go first). So the bar is the time so far against the time so far plus
  * what is likely left: the rest of the current length (lists run every length to its end;
  * one solution, up to where solutions are usually found), and the lengths after it up to the
- * usual length of a random cube (18 moves, 21 quarter turns), when the cube is not past it.
+ * usual length of a random cube (18 moves, 21 quarter turns, 14 axial turns), when the cube is
+ * not past it.
  * Each length's time is measured as it goes (time so far over the share of jobs taken), and
  * the next one is estimated from the last two. The bar never goes back, and it is full when
  * the search ends.
@@ -252,7 +257,9 @@ class SearchBar {
   /** `stale`: what the solver said before this search (the last search's, until this one starts). */
   constructor(list, metric, stale) {
     this.list = list;
-    this.qtm = metric === 'qtm';
+    // (In quarter turns, lengths go up by two: a cube's solutions are all odd or all even.)
+    this.step = metric === 'qtm' ? 2 : 1;
+    this.usual = SEARCH.usual[metric] ?? SEARCH.usual.htm;
     this.start = performance.now();
     this.lengths = []; // { target, began, ended }
     this.shown = 0;
@@ -289,9 +296,9 @@ class SearchBar {
     // (Two lengths measure the growth if both were seen from early on and neither was a first
     // pass, which stands for several lengths at once.)
     const measured = (x) => x && x.lengths <= 1 && x.first < 0.5;
-    const step = this.qtm ? 2 : 1;
+    const { step } = this;
     // (How much longer each length takes than the one before: measured, within bounds.)
-    const usual = this.qtm ? SEARCH.growthQtm : SEARCH.growth;
+    const usual = this.usual.growth;
     const growth = measured(before) && measured(last) && time(before) > 20
       ? Math.min(4 * usual, Math.max(usual / 4, time(last) / time(before))) : usual;
     // The current length's whole time: from the last length until a tenth of its jobs are
@@ -308,7 +315,7 @@ class SearchBar {
     else if (paced !== null) whole = paced;
     whole = Math.max(whole, floor);
     // The length where the search likely ends (same parity in quarter turns).
-    const typical = this.qtm ? 21 : 18;
+    const typical = this.usual.length;
     const end = cur.target >= typical ? cur.target : cur.target + step * Math.ceil((typical - cur.target) / step);
     // Where in its last length the search ends: lists run it to its end; one solution is found
     // after the median share of jobs measured for searches still going at `from`.
@@ -335,10 +342,10 @@ class SearchBar {
 /** Measured with the threads build on h4 tables (Bun, 8 threads, random states, 2026-11-25):
  * each length took about 14 times as long as the one before in moves (11 pairs), and about
  * 300 times in quarter turns (two lengths: four cubes); `found`: the share of jobs after which
- * the length with the solution had it, for 18 cubes (12 in moves, 6 in quarter turns). */
+ * the length with the solution had it, for 18 cubes (12 in moves, 6 in quarter turns). In axial
+ * turns a length has about 28 times the positions of the one before (counted natively). */
 const SEARCH = {
-  growth: 14,
-  growthQtm: 300,
+  usual: { htm: { length: 18, growth: 14 }, qtm: { length: 21, growth: 300 }, atm: { length: 14, growth: 28 } },
   found: [0.01, 0.01, 0.02, 0.03, 0.03, 0.04, 0.05, 0.05, 0.06, 0.06, 0.07, 0.08, 0.1, 0.11, 0.13, 0.3, 0.66, 0.68],
 };
 
@@ -346,12 +353,12 @@ const SEARCH = {
 // Laptops and desktops get h4 of base 8 (464 MiB, about ten seconds to make); phones, tablets
 // and devices with little memory h3 (232 MiB). One that cannot be made falls back to a smaller
 // one. The quarter-turn tables have base 10 and take about a minute and a half to make, whatever
-// their size. A made table is kept in IndexedDB, so later visits load it in about a second.
+// their size; the axial-turn ones have base 6 and take about as long as the h4 of base 8. A made table is kept in IndexedDB, so later visits load it in about a second.
 const KINDS = {
-  '4:8': { htm: { k: 4, base: 8 }, qtm: { k: 4, base: 10 } },
-  3: { htm: { k: 3, base: 0 }, qtm: { k: 3, base: 10 } },
-  2: { htm: { k: 2, base: 0 }, qtm: { k: 2, base: 10 } },
-  0: { htm: { k: 0, base: 0 }, qtm: { k: 0, base: 0 } },
+  '4:8': { htm: { k: 4, base: 8 }, qtm: { k: 4, base: 10 }, atm: { k: 4, base: 6 } },
+  3: { htm: { k: 3, base: 0 }, qtm: { k: 3, base: 10 }, atm: { k: 3, base: 6 } },
+  2: { htm: { k: 2, base: 0 }, qtm: { k: 2, base: 10 }, atm: { k: 2, base: 6 } },
+  0: { htm: { k: 0, base: 0 }, qtm: { k: 0, base: 0 }, atm: { k: 0, base: 0 } },
 };
 const SMALLER = { '4:8': '3', 3: '2', 2: '0' };
 // (iPadOS Safari says it is a Mac.)
@@ -364,7 +371,7 @@ let kind = handheld ? '3' : '4:8';
 
 const DB = 'egg-solver';
 const STORE = 'tables';
-const key = (t, m) => (m === 'qtm' ? `${t}-qtm-v1` : `${t}-v1`);
+const key = (t, m) => (m === 'htm' ? `${t}-v1` : `${t}-${m}-v1`);
 const db = () => new Promise((resolve, reject) => {
   const r = indexedDB.open(DB, 1);
   r.onupgradeneeded = () => r.result.createObjectStore(STORE);
@@ -386,7 +393,8 @@ const forget = (name) => store('readwrite', (s) => s.delete(name)).catch(() => u
 const tidy = () => store('readwrite', (s) => {
   const keys = s.getAllKeys();
   keys.addEventListener('success', () => {
-    for (const k of keys.result) if (k !== key(kind, 'htm') && k !== key(kind, 'qtm')) s.delete(k);
+    const used = METRICS.map((m) => key(kind, m));
+    for (const k of keys.result) if (!used.includes(k)) s.delete(k);
   });
   return keys;
 }).catch(() => undefined);

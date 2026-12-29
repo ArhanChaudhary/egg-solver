@@ -11,8 +11,9 @@
 //!       over lane counts, in its batch mode and with one cube at a time,
 //!       at 1 thread, half the threads and all threads; prints the best
 //!       and saves it next to the table (`<table>.tune`).
-//! `--metric qtm` solves in the quarter-turn metric (lengths are QTM
-//! lengths). lanes = 0 uses the recursive single-cube solver.
+//! `--metric qtm` solves in the quarter-turn metric and `--metric atm` in the
+//! axial-turn metric (lengths are of that metric). lanes = 0 uses the
+//! recursive single-cube solver.
 //! `--share[=C]` uses the work-sharing mode (`lanes::share`, `solve`'s
 //! search) with at most C cubes in progress at once (default: threads *
 //! lanes; 1 solves one cube at a time with all threads). The default lanes
@@ -133,10 +134,13 @@ fn run(
                 if let Some(pool) = &pool {
                     let work = share_thread(pool, solver, lanes, &stop, record);
                     share_nodes.fetch_add(work.nodes, Ordering::Relaxed);
-                } else if lanes > 0 && solver.metric().is_qtm() {
-                    stream_thread_qtm(solver, cubes, &next, &stop, lanes, record);
                 } else if lanes > 0 {
-                    stream_thread(solver, cubes, &next, &stop, lanes, record);
+                    let stream = match metric {
+                        Metric::Htm => stream_thread,
+                        Metric::Qtm => stream_thread_qtm,
+                        Metric::Atm => stream_thread_atm,
+                    };
+                    stream(solver, cubes, &next, &stop, lanes, record);
                 } else {
                     while !stop.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -237,6 +241,19 @@ fn stream_thread_qtm(
     record: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
     egg_solver::lanes::run_lanes_metric::<true>(solver, cubes, next, stop, lanes, record);
+}
+
+/// `stream_thread` in ATM.
+#[inline(never)]
+fn stream_thread_atm(
+    solver: &Solver,
+    cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+    next: &AtomicUsize,
+    stop: &AtomicBool,
+    lanes: usize,
+    record: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+) {
+    egg_solver::lanes::run_lanes_atm(solver, cubes, next, stop, lanes, record);
 }
 
 /// One measurement of `tune`: the search speed of the work-sharing mode,
@@ -510,10 +527,9 @@ impl Summary {
             "nodes/cube {:.0} lookups/cube {:.0}",
             self.nodes_per_cube, self.lookups_per_cube
         );
-        if self.metric.is_qtm() {
-            println!("lengths (qtm) {}", histogram.join(" "));
-        } else {
-            println!("lengths {}", histogram.join(" "));
+        match self.metric {
+            Metric::Htm => println!("lengths {}", histogram.join(" ")),
+            metric => println!("lengths ({metric}) {}", histogram.join(" ")),
         }
     }
 }
@@ -827,10 +843,9 @@ fn run_command(command: &Command, json: bool) -> anyhow::Result<()> {
         "table h{} base {}{} loaded in {:.1}s",
         table.meta().k,
         table.meta().base,
-        if table.meta().metric.is_qtm() {
-            " (qtm)"
-        } else {
-            ""
+        match table.meta().metric {
+            Metric::Htm => String::new(),
+            metric => format!(" ({metric})"),
         },
         load_start.elapsed().as_secs_f64()
     );

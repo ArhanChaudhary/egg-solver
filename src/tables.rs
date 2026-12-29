@@ -16,6 +16,7 @@ pub use file::TableError;
 
 use crate::coord::{cocsep, h11_key, reduce_key, N_CLASSES, N_COCSEP, N_MSPLIT, N_SLOTS};
 use crate::cubie::Move;
+use crate::gen::Step;
 use crate::metric::Metric;
 use crate::simd::Cube;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +51,7 @@ pub struct Cocsep {
     /// 48T when added, with the direct index, packed-cocsep.)
     packed: Memory,
     /// The metric of the depths (the classes and symmetries are the same in
-    /// both: those of the HTM BFS order).
+    /// all: those of the HTM BFS order).
     metric: Metric,
 }
 
@@ -206,19 +207,23 @@ impl Cocsep {
         })
     }
 
-    /// The table with the depths of `metric`: `generate` for HTM; for QTM
-    /// the same classes and symmetries (which index the H48 tables of both
-    /// metrics) with the depths of a BFS over the 12 quarter turns (up to
-    /// 10, against 9 in HTM; the packed entries hold up to 15).
+    /// The table with the depths of `metric`: `generate` for HTM; for the
+    /// others the same classes and symmetries (which index the H48 tables of
+    /// every metric) with the depths of a BFS over the metric's own moves,
+    /// the 12 quarter turns in QTM and the 45 turns of an axis in ATM (up to
+    /// 10 in QTM and 9 in HTM and ATM; the packed entries hold up to 15).
     ///
     /// # Errors
-    /// As `generate`, or if a QTM depth is above 15 or some coordinate is
-    /// not reached (a bug in the cube model).
+    /// As `generate`, or if a depth is above 15 or some coordinate is not
+    /// reached (a bug in the cube model).
     pub fn generate_metric(metric: Metric) -> Result<Cocsep, TableError> {
         let mut table = Cocsep::generate()?;
-        if metric.is_qtm() {
-            table.set_depths(&quarter_turn_depths(&table)?, metric)?;
-        }
+        let depths = match metric {
+            Metric::Htm => return Ok(table),
+            Metric::Qtm => depths_by(&table, &crate::gen::QUARTER_MOVES)?,
+            Metric::Atm => depths_by(&table, &crate::gen::AXIS_MOVES)?,
+        };
+        table.set_depths(&depths, metric)?;
         Ok(table)
     }
 
@@ -397,12 +402,13 @@ impl Classes {
     }
 }
 
-/// The QTM depth of each cocsep coordinate: a BFS over the 12 quarter
-/// turns, by the classes of `corners` (as `Cocsep::generate`).
+/// The depth of each cocsep coordinate by the moves `steps` (closed under
+/// inverses and symmetries): a BFS over the classes of `corners` (as
+/// `Cocsep::generate`).
 ///
 /// # Errors
 /// If some class is not reached (a bug in the cube model).
-fn quarter_turn_depths(corners: &Cocsep) -> Result<Vec<u8>, TableError> {
+fn depths_by<S: Step>(corners: &Cocsep, steps: &[S]) -> Result<Vec<u8>, TableError> {
     let class_of = |cube| entry_class(corners.entries[cocsep(cube)]);
     let mut depth = vec![0xFFu8; N_CLASSES];
     let mut order = Vec::with_capacity(N_CLASSES);
@@ -413,8 +419,8 @@ fn quarter_turn_depths(corners: &Cocsep) -> Result<Vec<u8>, TableError> {
     while head < order.len() {
         let i = order[head];
         head += 1;
-        for mv in Move::ALL.into_iter().filter(|mv| mv.index() % 3 != 1) {
-            let j = class_of(corners.representatives[i].apply_move(mv));
+        for step in steps {
+            let j = class_of(step.apply(corners.representatives[i]));
             if depth[j] == 0xFF {
                 depth[j] = depth[i] + 1;
                 order.push(j);
@@ -422,11 +428,7 @@ fn quarter_turn_depths(corners: &Cocsep) -> Result<Vec<u8>, TableError> {
         }
     }
     if order.len() != N_CLASSES {
-        return Err(model_error(
-            "classes reached by quarter turns",
-            order.len(),
-            N_CLASSES,
-        ));
+        return Err(model_error("classes reached", order.len(), N_CLASSES));
     }
     let entries = corners.entries.iter();
     Ok(entries.map(|&entry| depth[entry_class(entry)]).collect())
@@ -896,11 +898,21 @@ pub fn default_base(k: u32) -> u8 {
 /// its entries at most 11, 21.8% at 12, 58.5% at 13 and 16.3% at 14 or
 /// more (HTM h7 of base 9: 0.6%, 6.0%, 40.8%, 52.8%). Not tuned by solve
 /// speed as the HTM bases were.
+///
+/// ATM distances are shorter and closer together (each has about 28 times
+/// the positions of the one before, 13 in HTM). By the lookups of whole
+/// searches of random cubes up to 12 moves: h0 and h1 are best with base 6
+/// (16% and 35% fewer than base 5), at h2 and h3 base 7 is as good, at h4
+/// it saves 1.5%, but takes 15 to 30 times as long to generate. By solve
+/// time (50 random cubes, Zen 5, 16 threads) base 7 beats base 6 by 12% at
+/// h5, 23% at h6 and 46% at h7. From h8 on extrapolated: a base more for
+/// every five k.
 #[must_use]
 pub fn default_base_metric(k: u32, metric: Metric) -> u8 {
     match metric {
         Metric::Htm => default_base(k),
         Metric::Qtm => [9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12][k as usize],
+        Metric::Atm => [6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8][k as usize],
     }
 }
 
@@ -1138,7 +1150,7 @@ fn checked_meta(k: u32, base: u32, metric: Metric) -> Option<H48Meta> {
 
 /// Read a table's `k`, `base` and metric: from the file's trailer (`file`),
 /// else from its sidecar meta file (`meta_path`: `k base`, or `k base qtm`
-/// for a QTM table).
+/// for a QTM table, `k base atm` for an ATM one).
 ///
 /// # Errors
 /// If neither can be read, or they do not hold `k <= 11` and a base of at
@@ -1679,7 +1691,7 @@ mod tests {
             .filter(|mv| mv.index() % 3 != 1)
             .collect();
         let (_, depth) = search(&quarter_turns);
-        assert_eq!(quarter_turn_depths(&table).unwrap(), depth);
+        assert_eq!(depths_by(&table, &quarter_turns).unwrap(), depth);
     }
 
     #[test]

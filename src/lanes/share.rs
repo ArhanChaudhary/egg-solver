@@ -50,6 +50,9 @@
 //! and a first pass's phases step by 2, and so does the step from an
 //! iteration that records leads to the split one that reads them.
 //!
+//! In ATM a pool has other workers, those of `crate::atm`: `Pool::run`,
+//! `solve_all` and `all_solutions` lead there.
+//!
 //! All solutions of each cube up to a length (`all_solutions`,
 //! `crate::solutions`) are a mode of the same pool: workers `Worker<_,
 //! true>`, whose lanes record a solution and go on with their job
@@ -80,6 +83,7 @@ use super::{
     MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
+use crate::metric::Metric;
 use crate::simd::Cube;
 use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats, ALLOWED_AFTER, ALL_MOVES};
@@ -827,6 +831,8 @@ pub struct Pool<'a> {
     /// can solve and report it before its creator goes on.
     #[cfg(test)]
     pause_after_publish: bool,
+    /// The state of a pool in ATM (its cubes are `cubes` and `next`).
+    atm: Box<crate::atm::pool::Shared>,
 }
 
 /// `CUBE_TRACE` bits: nodes, jobs, splits and donations per iteration (atomics
@@ -921,17 +927,51 @@ impl<'a> Pool<'a> {
             first_pass_span: FIRST_PASS_SPAN,
             #[cfg(test)]
             pause_after_publish: false,
+            atm: Box::new(crate::atm::pool::Shared::new(max_active, nthreads)),
         }
+    }
+
+    /// `run` in ATM (`crate::atm`), for one solution or for all of them.
+    fn run_atm(
+        &self,
+        solver: &Solver,
+        nlanes: usize,
+        stop: &AtomicBool,
+        output: crate::atm::pool::Output,
+    ) -> Stats {
+        let source = crate::atm::pool::Source {
+            cubes: self.cubes,
+            next: &self.next,
+        };
+        let (work, counts) = self.atm.run(solver, source, nlanes, stop, output);
+        let mut counters = self.counters.lock();
+        for (i, count) in [
+            (C_ROUNDS, counts.rounds),
+            (C_VISITS, counts.visits),
+            (C_JOBS, counts.jobs),
+            (C_FRESH, counts.fresh),
+            (C_PIECES, counts.pieces),
+            (C_SPLITS, counts.splits),
+            (C_DONATED, counts.donated),
+            (C_BUILDS, counts.builds),
+            (C_IDLE, counts.idle_waits),
+        ] {
+            counters[i] += count;
+        }
+        work
     }
 
     /// `run` for all solutions of each cube (`mode`; all threads of a pool
     /// with the same one), in the solver's metric: the lists go to
     /// `AllMode::done`.
     fn run_all(&self, solver: &Solver, nlanes: usize, stop: &AtomicBool, mode: &AllMode) {
-        if solver.metric().is_qtm() {
-            self.run_all_metric::<true>(solver, nlanes, stop, mode);
-        } else {
-            self.run_all_metric::<false>(solver, nlanes, stop, mode);
+        match solver.metric() {
+            Metric::Htm => self.run_all_metric::<false>(solver, nlanes, stop, mode),
+            Metric::Qtm => self.run_all_metric::<true>(solver, nlanes, stop, mode),
+            Metric::Atm => {
+                let output = crate::atm::pool::Output::All(&mode.options, mode.done);
+                self.run_atm(solver, nlanes, stop, output);
+            }
         }
     }
 
@@ -987,12 +1027,15 @@ impl<'a> Pool<'a> {
         solver: &Solver,
         nlanes: usize,
         stop: &AtomicBool,
-        done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+        mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
     ) -> Stats {
-        if solver.metric().is_qtm() {
-            self.run_metric::<true>(solver, nlanes, stop, done)
-        } else {
-            self.run_metric::<false>(solver, nlanes, stop, done)
+        match solver.metric() {
+            Metric::Htm => self.run_metric::<false>(solver, nlanes, stop, done),
+            Metric::Qtm => self.run_metric::<true>(solver, nlanes, stop, done),
+            Metric::Atm => {
+                let output = crate::atm::pool::Output::One(&mut done);
+                self.run_atm(solver, nlanes, stop, output)
+            }
         }
     }
 
@@ -2462,13 +2505,25 @@ static SEARCH_NOTIFIED: AtomicU32 = AtomicU32::new(0);
 /// (WebAssembly) `claimed` of the iteration's `jobs` are taken up: record
 /// it, and call the progress hook when another permille is done.
 #[cfg(target_family = "wasm")]
-fn search_claimed(claimed: u32, jobs: u32) {
+pub(crate) fn search_claimed(claimed: u32, jobs: u32) {
     SEARCH_PROGRESS[2].fetch_max(claimed, Relaxed);
     let permille =
         u32::try_from(u64::from(claimed) * 1000 / u64::from(jobs.max(1))).unwrap_or(1000);
     if SEARCH_NOTIFIED.fetch_max(permille, Relaxed) < permille {
         crate::gen::progress::notify();
     }
+}
+
+/// (WebAssembly) An iteration with target `target`, standing for
+/// `iterations` of them, starts on `entries` claim entries.
+#[cfg(target_family = "wasm")]
+pub(crate) fn search_published(target: u32, iterations: u32, entries: usize) {
+    SEARCH_PROGRESS[0].store(target, Relaxed);
+    SEARCH_PROGRESS[1].store(iterations, Relaxed);
+    SEARCH_PROGRESS[2].store(0, Relaxed);
+    SEARCH_PROGRESS[3].store(u32::try_from(entries).unwrap_or(u32::MAX), Relaxed);
+    SEARCH_NOTIFIED.store(0, Relaxed);
+    crate::gen::progress::notify();
 }
 
 /// Publish the (extended and sorted) jobs of the new iteration of `ctx`.
@@ -2504,14 +2559,11 @@ fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
         trace_build(pool, ctx, inner, sorted);
     }
     #[cfg(target_family = "wasm")]
-    {
-        SEARCH_PROGRESS[0].store(u32::from(inner.target), Relaxed);
-        SEARCH_PROGRESS[1].store(inner.phases, Relaxed);
-        SEARCH_PROGRESS[2].store(0, Relaxed);
-        SEARCH_PROGRESS[3].store(u32::try_from(claimed).unwrap_or(u32::MAX), Relaxed);
-        SEARCH_NOTIFIED.store(0, Relaxed);
-        crate::gen::progress::notify();
-    }
+    search_published(
+        inner.target.into(),
+        inner.phases,
+        usize::try_from(claimed).unwrap_or(usize::MAX),
+    );
     ctx.claim.store(claimed << 32, Release);
     pool.publish(ctx);
     #[cfg(test)]
@@ -4401,12 +4453,16 @@ impl Pool<'_> {
         solver: &Solver,
         nlanes: usize,
         stop: &AtomicBool,
-        done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+        mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
     ) {
-        if solver.metric().is_qtm() {
-            self.run_pinned_metric::<true>(solver, nlanes, stop, done);
-        } else {
-            self.run_pinned_metric::<false>(solver, nlanes, stop, done);
+        match solver.metric() {
+            Metric::Htm => self.run_pinned_metric::<false>(solver, nlanes, stop, done),
+            Metric::Qtm => self.run_pinned_metric::<true>(solver, nlanes, stop, done),
+            // (Not pinned: that is for the other metrics' round loop.)
+            Metric::Atm => {
+                let output = crate::atm::pool::Output::One(&mut done);
+                self.run_atm(solver, nlanes, stop, output);
+            }
         }
     }
 

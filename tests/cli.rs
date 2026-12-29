@@ -1063,6 +1063,90 @@ fn qtm_metric() {
     );
 }
 
+/// `--metric atm`: `gen` makes an ATM table (layout `h48-atm`; check,
+/// stamp), `solve` solves in ATM on it with the lengths marked (`(Na)`,
+/// `metric atm` in the summary and in JSON), lists solutions, and refuses
+/// tables that cannot bound an ATM search; an HTM solve takes the ATM table.
+#[test]
+fn atm_metric() {
+    let gen = env!("CARGO_BIN_EXE_gen");
+    let solve = env!("CARGO_BIN_EXE_solve");
+    let table = scratch_file("h0-atm");
+    let args = ["0", "auto", &table, "-t", "4", "--metric", "atm"];
+    let out = run(gen, &args, "");
+    ok(&out);
+    let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Atm);
+    let head = format!("[gen] h0 base {base} atm: 0.03 GiB, 4 threads\n");
+    assert!(text(&out.stderr).starts_with(&head));
+    let bytes = std::fs::read(&table).unwrap();
+    let data_len = bytes.len() - 4096;
+    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm\n"));
+    let checked = ok(&run(gen, &["check", &table], ""));
+    let head = format!("{table}: h0 base {base} atm\n");
+    assert!(checked.starts_with(&head), "{checked}");
+    let stripped = scratch_file("h0-atm-stripped");
+    std::fs::write(&stripped, [&bytes[..data_len], &[0; 4096]].concat()).unwrap();
+    let base = base.to_string();
+    let args = ["stamp", &stripped, "0", &base, "--metric", "atm"];
+    ok(&run(gen, &args, ""));
+    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
+    // Solves: batch, on one cube at a time, --fast, JSON.
+    let on = |table: &str, metric: &str, more: &[&str], cubes: &str| {
+        let args = ["--table", table, "--metric", metric, "-t", "2"];
+        run(solve, &[&args[..], more].concat(), cubes)
+    };
+    let cubes = "U D' R2 L\nR L U2 D F\nU2\n";
+    for concurrency in ["0", "1"] {
+        let output = ok(&on(&table, "atm", &["-c", concurrency], cubes));
+        let mut rows: Vec<&str> = output.lines().collect();
+        let end = format!(" concurrency {concurrency} metric atm");
+        assert!(rows.pop().is_some_and(|total| total.ends_with(&end)));
+        rows.sort_unstable();
+        for (row, (length, solution)) in rows.iter().zip([
+            ("2", "R2 L' U' D (2a)"),
+            ("3", "F' U2 D' R' L' (3a)"),
+            ("1", "U2 (1a)"),
+        ]) {
+            assert_eq!(row.split(' ').nth(2), Some(length), "{row}");
+            assert!(row.ends_with(&format!(" {solution}")), "{row}");
+        }
+        assert_eq!(rows.len(), 3);
+    }
+    let output = ok(&on(&table, "atm", &["--fast", "U D'"], ""));
+    let length = "\nlength   1a (axial-turn metric; optimal, verified)\n";
+    assert!(output.contains(length), "{output}");
+    let output = ok(&on(&table, "atm", &["--fast", "--json", "U D'"], ""));
+    let report: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+    assert_eq!(
+        (&report["metric"], &report["length"]),
+        (&"atm".into(), &1.into())
+    );
+    // Lists.
+    let args = ["--max-length", "2"];
+    let (list, total) = parse_lists(&ok(&on(&table, "atm", &args, "U2 D2 R2 L2\n")), 1);
+    assert_eq!(list[0].0[2..5], ["2", "2", "2"]);
+    assert!(total.ends_with(" metric atm"), "{total}");
+    let out = on(&table, "atm", &["--max-length", "21"], "U\n");
+    assert_eq!(out.status.code(), Some(2));
+    // Tables of other metrics.
+    let out = on(h0(), "atm", &[], cubes);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("use --metric htm"));
+    for metric in ["htm", "qtm"] {
+        let lengths = |table: &str| {
+            let output = ok(&on(table, metric, &[], SCRAMBLES));
+            let mut lengths: Vec<(String, String)> = (output.lines())
+                .filter_map(|line| line.strip_prefix("solved "))
+                .map(|line| line.split(' ').map(String::from))
+                .map(|mut words| (words.next().unwrap(), words.next().unwrap()))
+                .collect();
+            lengths.sort_unstable();
+            lengths
+        };
+        assert_eq!(lengths(&table), lengths(h0()));
+    }
+}
+
 /// The lists of `solve`'s text output with `--all-optimal`, `--plus` or
 /// `--max-length`: per cube (in input order) its `solutions` line's words,
 /// its `truncated` or `stopped` line's (if any) and its solutions as

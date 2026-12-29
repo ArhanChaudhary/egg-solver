@@ -15,8 +15,9 @@
 //! The solving and generating exports take a `metric` argument: 0 the
 //! table's metric (HTM for HTM tables, the default and the behaviour before
 //! QTM; for `egg_solver_generate`: HTM), 1 HTM, 2 QTM (the quarter-turn
-//! metric, on an HTM or a QTM table). Callers that pass fewer arguments get
-//! 0 (wasm fills missing arguments with zeros).
+//! metric, on any table), 3 ATM (the axial-turn metric, on an ATM table).
+//! Callers that pass fewer arguments get 0 (wasm fills missing arguments
+//! with zeros).
 
 // No intentional panics in shipped code (user request; asserts, which no
 // lint covers, are checked by tests/no_runtime_panics.rs).
@@ -99,9 +100,9 @@ pub extern "C" fn egg_solver_after_initialize() {
 
 /// The module's state between calls.
 struct State {
-    /// The cocsep tables of HTM and QTM, each made on first use (`corners`).
-    corners: Option<Cocsep>,
-    corners_qtm: Option<Cocsep>,
+    /// The cocsep tables of HTM, QTM and ATM, each made on first use
+    /// (`corners`).
+    corners: [Option<Cocsep>; 3],
     table: Option<H48Table>,
     /// A table file being copied in by the caller (`egg_solver_table_buffer`).
     incoming: Option<Memory>,
@@ -112,8 +113,7 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    corners: None,
-    corners_qtm: None,
+    corners: [None, None, None],
     table: None,
     incoming: None,
     output: String::new(),
@@ -125,12 +125,18 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The cocsep table of the state (`State::corners`), made now if it is not
-/// yet (it takes ~0.2 s).
-fn corners(corners: &mut Option<Cocsep>) -> Result<&Cocsep, String> {
+/// The cocsep table of `metric` in the state (`State::corners`), made now
+/// if it is not yet (it takes ~0.2 s).
+fn corners(corners: &mut [Option<Cocsep>; 3], metric: Metric) -> Result<&Cocsep, String> {
+    let [htm, qtm, atm] = corners;
+    let corners = match metric {
+        Metric::Htm => htm,
+        Metric::Qtm => qtm,
+        Metric::Atm => atm,
+    };
     match corners {
         Some(corners) => Ok(corners),
-        None => Ok(corners.insert(Cocsep::generate().map_err(|e| e.to_string())?)),
+        None => Ok(corners.insert(Cocsep::generate_metric(metric).map_err(|e| e.to_string())?)),
     }
 }
 
@@ -141,8 +147,9 @@ fn metric_of(metric: u32, table: Option<&H48Table>) -> Result<Metric, String> {
         0 => Ok(table.map_or(Metric::Htm, |table| table.meta().metric)),
         1 => Ok(Metric::Htm),
         2 => Ok(Metric::Qtm),
+        3 => Ok(Metric::Atm),
         _ => Err(format!(
-            "metric {metric}: 0 (the table's), 1 (htm) or 2 (qtm)"
+            "metric {metric}: 0 (the table's), 1 (htm), 2 (qtm) or 3 (atm)"
         )),
     }
 }
@@ -150,23 +157,9 @@ fn metric_of(metric: u32, table: Option<&H48Table>) -> Result<Metric, String> {
 /// The solver of `metric` on the state's table, with the corner table of
 /// that metric (made on first use).
 fn solver_of(state: &mut State, metric: Metric) -> Result<Solver<'_>, String> {
-    let State {
-        corners,
-        corners_qtm,
-        table,
-        ..
-    } = state;
+    let State { corners, table, .. } = state;
     let table = table.as_ref().ok_or("no table loaded")?;
-    let corners = if metric.is_qtm() {
-        match corners_qtm {
-            Some(corners) => &*corners,
-            None => {
-                corners_qtm.insert(Cocsep::generate_metric(Metric::Qtm).map_err(|e| e.to_string())?)
-            }
-        }
-    } else {
-        self::corners(corners)?
-    };
+    let corners = self::corners(corners, metric)?;
     Solver::with_metric(corners, table, metric).map_err(|e| e.to_string())
 }
 
@@ -359,7 +352,7 @@ fn table_json(table: &H48Table) -> String {
 }
 
 /// Generate table hk (k = 0..6) of `metric` (module docs: 0 or 1 HTM, 2
-/// QTM) in memory (`base` 0: the default for `k` and the metric) on
+/// QTM, 3 ATM) in memory (`base` 0: the default for `k` and the metric) on
 /// `threads` threads (0: all), replacing the current table. Output: as
 /// `egg_solver_table_load`.
 #[unsafe(no_mangle)]
@@ -385,7 +378,7 @@ pub extern "C" fn egg_solver_generate(k: u32, base: u32, threads: u32, metric: u
         // that it can be allocated first.)
         let bytes = usize::try_from(h48_bytes(k)).map_err(|_| format!("h{k} is too big"))?;
         drop(Memory::try_anonymous(bytes).ok_or(format!("no room for h{k} ({bytes} bytes)"))?);
-        let corners = corners(&mut state.corners)?;
+        let corners = corners(&mut state.corners, Metric::Htm)?;
         // (The generators' steps go to `GENERATED` from now on, not to stderr.)
         egg_solver::gen::progress::install(Box::new(&GENERATED));
         GENERATED.reset(generate_shares(metric, base));
@@ -501,13 +494,14 @@ pub extern "C" fn egg_solver_search_progress_address() -> *const u32 {
 /// How the time to generate a table of `base` divides
 /// (`gen::progress::Shares`), estimated for h4 with 8 threads: HTM base 8
 /// spends about 1.5% on the prefix, QTM base 10 about 3%, most of it merging
-/// the last level and making the index.
+/// the last level and making the index. (ATM: under 1%, on h3 natively.)
 fn generate_shares(metric: Metric, base: u8) -> egg_solver::gen::progress::Shares {
     let prefix_depth = egg_solver::gen::dfs::Settings::default_prefix_depth(metric, base);
     let passes = u32::from((base + 2).saturating_sub(prefix_depth));
     let (prefix, index, expand) = match metric {
         Metric::Htm => (PREFIX_HTM, INDEX_HTM, EXPAND_HTM),
         Metric::Qtm => (PREFIX_QTM, INDEX_QTM, EXPAND_QTM),
+        Metric::Atm => (PREFIX_ATM, INDEX_HTM, EXPAND_HTM),
     };
     egg_solver::gen::progress::Shares {
         prefix,
@@ -522,6 +516,7 @@ const EXPAND_HTM: u32 = 500;
 const PREFIX_QTM: u32 = 30;
 const INDEX_QTM: u32 = 450;
 const EXPAND_QTM: u32 = 170;
+const PREFIX_ATM: u32 = 6;
 
 #[cfg(not(wasm_threads))]
 #[link(wasm_import_module = "egg_solver")]

@@ -27,6 +27,9 @@
 //! targets of the parity of the cube's corner permutation, in steps of 2,
 //! and the bounds learned from a child or sibling are lowered by the moves
 //! between them (see `Learned`).
+//!
+//! In the axial-turn metric the search is another one (`crate::atm`), over
+//! the turns of an axis: `solve` and `all_solutions` lead there.
 
 use crate::coord::{cocsep_x3, index_sym, IndexShape};
 use crate::cubie::{inverse_move, CubieCube, Move};
@@ -41,7 +44,7 @@ use std::cell::RefCell;
 pub const ALL_MOVES: u32 = u32::MAX.unbounded_shr(32 - 18);
 
 /// The largest target (iteration depth) searched: every position is solved
-/// in at most 20 moves (God's number), so needing a later iteration means
+/// in at most 20 moves (God's number in HTM, and enough in ATM), so needing a later iteration means
 /// an unsolvable cube or a table whose bounds are too high, and the cube is
 /// given up (no solution). It also bounds the search stacks' depth.
 pub const MAX_TARGET: u8 = 20;
@@ -93,9 +96,9 @@ pub struct Solver<'a> {
     index_shape: IndexShape,
     /// The table's base: codes 1..=3 mean `base + code`.
     pub(crate) base: u8,
-    /// The largest bound a lookup can give: `base + 3`, in QTM also the
-    /// largest corner depth (10 with QTM depths, above `base + 3` for bases
-    /// below 7). With more moves left no lookup can prune.
+    /// The largest bound a lookup can give: `base + 3`, in QTM and ATM also
+    /// the largest corner depth (10 with QTM depths, above `base + 3` for
+    /// bases below 7). With more moves left no lookup can prune.
     pub(crate) max_value: u8,
     /// The metric of the search.
     metric: Metric,
@@ -311,23 +314,24 @@ impl<'a> Solver<'a> {
     }
 
     /// A solver with the tables' metric: QTM if the table or the corner
-    /// table holds QTM distances (which are not lower bounds in HTM), else
-    /// HTM. (`with_metric` chooses it.)
+    /// table holds QTM distances (which bound no other), ATM if both hold
+    /// ATM distances, else HTM. (`with_metric` chooses it.)
     #[must_use]
     pub fn new(corners: &'a Cocsep, table: &'a H48Table) -> Solver<'a> {
-        let metric = if table.meta.metric.is_qtm() || corners.metric().is_qtm() {
-            Metric::Qtm
-        } else {
-            Metric::Htm
+        let metric = match (table.meta.metric, corners.metric()) {
+            (Metric::Qtm, _) | (_, Metric::Qtm) => Metric::Qtm,
+            (Metric::Atm, Metric::Atm) => Metric::Atm,
+            _ => Metric::Htm,
         };
         Solver::build(corners, table, metric)
     }
 
-    /// A solver of `metric`: QTM on HTM or QTM tables, HTM on HTM tables.
+    /// A solver of `metric`: QTM on any tables, HTM on HTM or ATM tables,
+    /// ATM on ATM tables (`Metric::admits`).
     ///
     /// # Errors
-    /// `TableError::WrongMetric` for an HTM search on a QTM table or corner
-    /// table (whose values are not lower bounds on HTM distances).
+    /// `TableError::WrongMetric` for a table or corner table whose values are
+    /// not lower bounds on distances in `metric`.
     pub fn with_metric(
         corners: &'a Cocsep,
         table: &'a H48Table,
@@ -356,7 +360,7 @@ impl<'a> Solver<'a> {
             base,
             max_value: match metric {
                 Metric::Htm => base + 3,
-                Metric::Qtm => (base + 3).max(corners.max_depth()),
+                Metric::Qtm | Metric::Atm => (base + 3).max(corners.max_depth()),
             },
             metric,
             sym_start: true,
@@ -408,7 +412,7 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// The last target tried (God's number of the metric).
+    /// The last target tried (`Metric::max_target`).
     #[must_use]
     pub(crate) fn max_target(&self) -> u8 {
         self.metric.max_target()
@@ -546,15 +550,17 @@ impl<'a> Solver<'a> {
 
     /// Find one optimal solution: `None` if there is none within
     /// `MAX_TARGET` moves (`MAX_TARGET_QTM` in QTM; an unsolvable cube, or
-    /// a table whose bounds are too high). A QTM solution is in canonical
-    /// form (`metric::simplify`).
+    /// a table whose bounds are too high). A QTM or ATM solution is in
+    /// canonical form (`metric::simplify`).
     #[must_use]
     pub fn solve(&self, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
-        if self.metric.is_qtm() {
-            let (solution, stats) = self.solve_metric::<true>(cube);
-            (solution.map(|moves| crate::metric::simplify(&moves)), stats)
-        } else {
-            self.solve_metric::<false>(cube)
+        match self.metric {
+            Metric::Htm => self.solve_metric::<false>(cube),
+            Metric::Qtm => {
+                let (solution, stats) = self.solve_metric::<true>(cube);
+                (solution.map(|moves| crate::metric::simplify(&moves)), stats)
+            }
+            Metric::Atm => self.solve_atm(cube),
         }
     }
 
@@ -676,10 +682,10 @@ impl<'a> Solver<'a> {
     /// jobs.
     #[must_use]
     pub fn all_solutions(&self, cube: &CubieCube, options: &Options) -> (Solutions, Stats) {
-        if self.metric.is_qtm() {
-            self.all_metric::<true>(cube, options)
-        } else {
-            self.all_metric::<false>(cube, options)
+        match self.metric {
+            Metric::Htm => self.all_metric::<false>(cube, options),
+            Metric::Qtm => self.all_metric::<true>(cube, options),
+            Metric::Atm => self.all_atm(cube, options),
         }
     }
 

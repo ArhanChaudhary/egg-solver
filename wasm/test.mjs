@@ -15,7 +15,8 @@
 // must agree, replay, be no shorter than the HTM ones and have the corner
 // permutation's parity (known: R U R' U' 4q, the checkerboard 12q); an HTM
 // solve on the QTM table is refused, and the QTM table exports and loads back
-// as one. And all solutions up to a length (`solveAll`): the known lists of
+// as one. The axial-turn metric the same way, on an ATM h0: no longer than
+// HTM, and refused on an HTM table. And all solutions up to a length (`solveAll`): the known lists of
 // the 6-half-turn checkerboard (6 optimal solutions, 12 more of 8 moves),
 // each solution replayed, in order and once; the limits and the cap
 // (`truncated`); QTM lengths; what no search reaches is refused. A list is
@@ -117,7 +118,11 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
   // All solutions up to a length.
   const checkerboard = 'U2 D2 R2 L2 F2 B2';
   const lengths = (list) => list.solutions.map((solution) => solution.length).join(' ');
-  const lengthOf = (moves, metric) =>
+  // (ATM: turns of one axis in a row are one move.)
+  const axis = (move) => 'UDRLFB'.indexOf(move[0]) >> 1;
+  const atmLength = (moves) =>
+    moves ? moves.split(' ').filter((m, i, all) => i === 0 || axis(m) !== axis(all[i - 1])).length : 0;
+  const lengthOf = (moves, metric) => metric === 'atm' ? atmLength(moves) :
     moves ? moves.split(' ').reduce((n, m) => n + (metric === 'qtm' && m.endsWith('2') ? 2 : 1), 0) : 0;
   const replays = (scramble, list, options) => {
     const seen = new Set();
@@ -250,6 +255,32 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
   const qtmLoaded = await solver.loadTable(new Uint8Array(await qtmFile.arrayBuffer()), { verify: true });
   if (qtmLoaded.metric !== 'qtm') fail(`${name}: an exported QTM table loads as ${JSON.stringify(qtmLoaded)}`);
   if (solver.solve(qtmScrambles[1]).length !== onQtm[1].length) fail(`${name}: exported QTM table solves differently`);
+  // Axial-turn metric.
+  const atmTable = await solver.generateTable(0, 0, { metric: 'atm' });
+  if (atmTable.metric !== 'atm') fail(`${name}: generated a ${atmTable.metric} table`);
+  const atmMany = solver.solveMany(scrambles, { lanes: 4 });
+  scrambles.forEach((scramble, i) => {
+    const { moves, length, metric } = solver.solve(scramble);
+    if (metric !== 'atm' || length !== atmLength(moves)) fail(`${name}: ${scramble}: ${moves} is not ${length}a (${metric})`);
+    if (length !== atmMany[i].length) fail(`${name}: ${scramble}: ${length}a / ${atmMany[i].length}a`);
+    if (length > single[i].length || length > atmLength(scramble)) fail(`${name}: ${scramble}: ${length}a is not shortest`);
+    if (solver.solve(`${scramble} ${moves}`).length !== 0) fail(`${name}: ${moves} does not solve ${scramble}`);
+    const htm = solver.solve(scramble, { metric: 'htm' });
+    if (htm.length !== single[i].length) fail(`${name}: ${scramble}: ${htm.length} moves on atm h0`);
+  });
+  const axial = solver.solveAll('U2 D2 R2 L2');
+  replays('U2 D2 R2 L2', axial, { metric: 'atm' });
+  if (axial.count !== 2 || axial.optimal !== 2 || axial.metric !== 'atm' || lengths(axial) !== '2 2') {
+    fail(`${name}: solveAll in ATM: ${JSON.stringify(axial)}`);
+  }
+  await solver.generateTable(0);
+  let atmOnHtm = false;
+  try {
+    solver.solve(scrambles[0], { metric: 'atm' });
+  } catch {
+    atmOnHtm = true;
+  }
+  if (!atmOnHtm) fail(`${name}: an ATM solve on an HTM table was accepted`);
   solver.close();
   console.log(`wasm test: ${name} (${solver.threads} thread(s)) ok in ${((performance.now() - start) / 1000).toFixed(1)} s`);
 }

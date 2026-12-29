@@ -427,6 +427,16 @@ impl Cube {
         halves(&Aligned32(bytes)).load()
     }
 
+    /// The cube of generated constants (`AXIS_TURNS`).
+    #[inline(always)]
+    pub(crate) fn from_aligned(bytes: &Aligned32) -> Cube {
+        let halves = bytes.0.as_chunks::<16>().0;
+        Cube {
+            corners: V16::load(&halves[0]),
+            edges: V16::load(&halves[1]),
+        }
+    }
+
     #[must_use]
     pub fn from_cubie(cube: &CubieCube) -> Cube {
         let mut bytes = [0u8; 32];

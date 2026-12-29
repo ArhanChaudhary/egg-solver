@@ -30,6 +30,10 @@
 //! * Everything else of at most the limit is listed, non-optimal solutions
 //!   included.
 //!
+//! In ATM the turns of an axis are one move, and a detour is a contiguous
+//! run of whole moves that does nothing. The shortest have 4 moves (the
+//! loop above).
+//!
 //! # How the searches' output becomes that list
 //!
 //! A search finds a solution as the moves of its normal side followed by
@@ -112,7 +116,7 @@ pub struct Options<'a> {
     /// Moves above the optimal length (0: the optimal solutions only).
     pub plus: Option<u8>,
     /// The largest length listed (in the search's metric). Searches go up to
-    /// God's number of the metric at most (20 in HTM, 26 in QTM).
+    /// `Metric::max_target` at most (20 in HTM and ATM, 26 in QTM).
     pub max_length: Option<u8>,
     /// The most solutions listed (at least 1; 0 is taken as 1). With
     /// more, the search stops and the list is marked truncated
@@ -256,7 +260,8 @@ impl Solutions {
 /// solves the cube), if it is a solution of its own length: `None` if its
 /// moves merge or cancel once commuting moves are reordered (`U D U'`: a
 /// shorter solution spelled longer), or if it has a detour (`has_detour`).
-/// Lengths are in `metric`: in QTM `U U` is `U2`, of the same length.
+/// Lengths are in `metric`: in QTM `U U` is `U2`, of the same length, and
+/// in ATM so is every run of turns of one axis (but one that does nothing).
 #[must_use]
 pub fn canonical(metric: Metric, raw: &[u8]) -> Option<Vec<u8>> {
     let canonical = simplify(raw);
@@ -288,7 +293,8 @@ fn partial_turns(metric: Metric, mv: u8) -> ([Option<u8>; 4], usize) {
 /// run of moves of one axis (one or two moves, in a canonical sequence),
 /// times every combination of amounts of the run's moves. Two of these
 /// cubes are equal only at different cuts of one sequence order (within a
-/// run they all differ), so a detour is a repeated cube.
+/// run they all differ), so a detour is a repeated cube. In ATM the run is
+/// one move: no cut within it.
 #[must_use]
 pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
     let turn = |cube: CubieCube, mv: Option<u8>| match mv.and_then(|mv| Move::from_index(mv.into()))
@@ -296,6 +302,7 @@ pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
         Some(mv) => cube.apply_move(mv),
         None => cube,
     };
+    let axial = metric == Metric::Atm;
     // (A few dozen cubes at most: compared one by one.)
     let mut seen: Vec<CubieCube> = Vec::with_capacity(4 * moves.len() + 1);
     seen.push(CubieCube::SOLVED);
@@ -312,7 +319,8 @@ pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
         for (i, &a) in first_turns.iter().take(n_first).enumerate() {
             for (j, &b) in second_turns.iter().take(n_second).enumerate() {
                 // (Nothing of either: the cut before the run, seen already.)
-                if (i, j) == (0, 0) {
+                let whole = i + 1 == n_first && j + 1 == n_second;
+                if (i, j) == (0, 0) || (axial && !whole) {
                     continue;
                 }
                 let cube = turn(turn(before, a), b);

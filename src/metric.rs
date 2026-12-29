@@ -2,23 +2,30 @@
 //!
 //! * HTM (half-turn metric, the default): any turn of a face is one move.
 //! * QTM (quarter-turn metric): a quarter turn is one move, a half turn two.
+//! * ATM (axial-turn metric): the turns of two opposite faces together are
+//!   one move, by any amounts (`U`, `U2 D`, `R' L`): the length is the
+//!   number of runs of turns about one axis.
 //!
-//! The search is the same in both: the 18 face turns, in canonical order
-//! (`solver::ALLOWED_AFTER`), with a half turn charged two moves of the
-//! target in QTM. A QTM-optimal solution has a canonical form of the same
-//! QTM length: `X X` is `X2`, and three turns of one axis (`U D U`) are two
-//! (`U2 D`). God's number is 20 in HTM and 26 in QTM.
+//! The search is the same in HTM and QTM: the 18 face turns, in canonical
+//! order (`solver::ALLOWED_AFTER`), with a half turn charged two moves of
+//! the target in QTM. A QTM-optimal solution has a canonical form of the
+//! same QTM length: `X X` is `X2`, and three turns of one axis (`U D U`) are
+//! two (`U2 D`). God's number is 20 in HTM and 26 in QTM. ATM has a search
+//! of its own, over the 45 turns of an axis (`atm`); its God's number is
+//! at most HTM's.
 //!
 //! Every quarter turn is an odd permutation of the corners (a 4-cycle), and
 //! a half turn an even one, so the QTM length of every solution of a cube has
 //! the parity of its corner permutation: QTM iterations step by two.
 //!
-//! Table values of one metric are lower bounds for the other only one way:
-//! an HTM distance is at most the QTM distance (a half turn is one HTM move
-//! but two QTM moves), so HTM tables can bound a QTM search, and QTM tables
-//! cannot bound an HTM search.
+//! Table values of one metric are lower bounds for another only one way: an
+//! ATM distance is at most the HTM distance (a face turn is one ATM move),
+//! which is at most the QTM distance (a half turn is one HTM move but two
+//! QTM moves). So ATM tables can bound a search in every metric, HTM tables
+//! one in HTM or QTM, and QTM tables only one in QTM.
 
-/// A move metric (see the module docs). (In JSON: `"htm"` or `"qtm"`.)
+/// A move metric (see the module docs). (In JSON: `"htm"`, `"qtm"` or
+/// `"atm"`.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "cli",
@@ -31,22 +38,46 @@ pub enum Metric {
     Htm,
     /// Quarter-turn metric: a half turn is two moves.
     Qtm,
+    /// Axial-turn metric: turning two opposite faces together is one move.
+    Atm,
 }
 
 impl Metric {
-    /// Both metrics.
-    pub const ALL: [Metric; 2] = [Metric::Htm, Metric::Qtm];
+    /// Every metric.
+    pub const ALL: [Metric; 3] = [Metric::Htm, Metric::Qtm, Metric::Atm];
 
-    /// The metric's name: `htm` or `qtm`.
+    /// The metric's name: `htm`, `qtm` or `atm`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Metric::Htm => "htm",
             Metric::Qtm => "qtm",
+            Metric::Atm => "atm",
         }
     }
 
-    /// The metric named `name` (`htm` or `qtm`, any case).
+    /// What follows a table's name in messages: nothing for an HTM table,
+    /// else the metric (" qtm").
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Metric::Htm => "",
+            Metric::Qtm => " qtm",
+            Metric::Atm => " atm",
+        }
+    }
+
+    /// The metric's name in words.
+    #[must_use]
+    pub const fn long_name(self) -> &'static str {
+        match self {
+            Metric::Htm => "half-turn metric",
+            Metric::Qtm => "quarter-turn metric",
+            Metric::Atm => "axial-turn metric",
+        }
+    }
+
+    /// The metric named `name` (`htm`, `qtm` or `atm`, any case).
     #[must_use]
     pub fn parse(name: &str) -> Option<Metric> {
         Metric::ALL
@@ -54,12 +85,14 @@ impl Metric {
             .find(|metric| metric.name().eq_ignore_ascii_case(name.trim()))
     }
 
-    /// The suffix of a length in this metric, as in "18f" and "22q".
+    /// The suffix of a length in this metric, as in "18f", "22q" and
+    /// "14a".
     #[must_use]
     pub const fn suffix(self) -> char {
         match self {
             Metric::Htm => 'f',
             Metric::Qtm => 'q',
+            Metric::Atm => 'a',
         }
     }
 
@@ -69,28 +102,26 @@ impl Metric {
         matches!(self, Metric::Qtm)
     }
 
-    /// The cost of move `mv` (numbered as `cubie::Move`).
-    #[must_use]
-    #[inline(always)]
-    pub const fn move_cost(self, mv: u8) -> u8 {
-        move_cost(self.is_qtm(), mv)
-    }
-
-    /// The length of a move sequence in this metric.
+    /// The length of a move sequence (of moves numbered as `cubie::Move`)
+    /// in this metric.
     #[must_use]
     pub fn length(self, moves: &[u8]) -> usize {
-        moves
-            .iter()
-            .map(|&mv| usize::from(self.move_cost(mv)))
-            .sum()
+        match self {
+            Metric::Htm => moves.len(),
+            Metric::Qtm => moves
+                .iter()
+                .map(|&mv| usize::from(move_cost(true, mv)))
+                .sum(),
+            Metric::Atm => moves.chunk_by(|a, b| a / 6 == b / 6).count(),
+        }
     }
 
-    /// God's number: the largest distance of any position (20 in HTM, 26
-    /// in QTM), the last target a search tries.
+    /// The last target a search tries: no position needs more moves. God's
+    /// number in HTM (20) and QTM (26); in ATM HTM's, an upper bound.
     #[must_use]
     pub const fn max_target(self) -> u8 {
         match self {
-            Metric::Htm => crate::solver::MAX_TARGET,
+            Metric::Htm | Metric::Atm => crate::solver::MAX_TARGET,
             Metric::Qtm => crate::solver::MAX_TARGET_QTM,
         }
     }
@@ -99,7 +130,11 @@ impl Metric {
     /// bounds in this metric: a table of `of` can bound a search in `self`.
     #[must_use]
     pub const fn admits(self, of: Metric) -> bool {
-        matches!((self, of), (Metric::Qtm, _) | (Metric::Htm, Metric::Htm))
+        match self {
+            Metric::Qtm => true,
+            Metric::Htm => matches!(of, Metric::Htm | Metric::Atm),
+            Metric::Atm => matches!(of, Metric::Atm),
+        }
     }
 }
 
@@ -113,7 +148,8 @@ impl std::str::FromStr for Metric {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Metric, String> {
-        Metric::parse(text).ok_or_else(|| format!("unknown metric {text:?}: expected htm or qtm"))
+        Metric::parse(text)
+            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm or atm"))
     }
 }
 
@@ -179,12 +215,25 @@ mod tests {
     fn costs_and_lengths() {
         assert_eq!(Metric::Htm.length(&moves("R U2 F' B2")), 4);
         assert_eq!(Metric::Qtm.length(&moves("R U2 F' B2")), 6);
+        for (text, length) in [
+            ("", 0),
+            ("R", 1),
+            ("R L'", 1),
+            ("L2 R L", 1),
+            ("R U2 F' B2", 3),
+            ("U D R L U D", 3),
+        ] {
+            assert_eq!(Metric::Atm.length(&moves(text)), length, "{text}");
+        }
         assert_eq!(Metric::parse("QTM"), Some(Metric::Qtm));
+        assert_eq!(Metric::parse("Atm"), Some(Metric::Atm));
         assert_eq!(Metric::parse("htm"), Some(Metric::Htm));
         assert_eq!(Metric::parse("stm"), None);
         assert_eq!(Metric::default(), Metric::Htm);
         assert!(Metric::Qtm.admits(Metric::Htm) && Metric::Qtm.admits(Metric::Qtm));
         assert!(Metric::Htm.admits(Metric::Htm) && !Metric::Htm.admits(Metric::Qtm));
+        assert!(Metric::ALL.iter().all(|metric| metric.admits(Metric::Atm)));
+        assert!(!Metric::Atm.admits(Metric::Htm) && !Metric::Atm.admits(Metric::Qtm));
         for mv in 0..18u8 {
             assert_eq!(move_cost(false, mv), 1);
             assert_eq!(move_cost(true, mv), if mv % 3 == 1 { 2 } else { 1 });
@@ -208,7 +257,7 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(simplify(&moves(input)), moves(want), "{input}");
         }
-        // Random sequences: the same cube, canonical, no longer in either
+        // Random sequences: the same cube, canonical, no longer in any
         // metric.
         let mut rng = Rng(3);
         for _ in 0..2000 {

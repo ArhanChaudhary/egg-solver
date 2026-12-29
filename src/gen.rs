@@ -17,17 +17,19 @@
 //!
 //! A QTM table (`Generator::metric`) is the same BFS over the 12 quarter
 //! turns only: a half turn is two quarter turns, so the levels are the QTM
-//! distances of the cosets. (The move set is closed under inverses in both
-//! metrics, as the backward steps need.)
+//! distances of the cosets. An ATM table is the BFS over the 45 turns of an
+//! axis (`atm::moves`). (The move set is closed under inverses in every
+//! metric, as the backward steps need.)
 
 pub mod collapse;
 pub mod dfs;
 pub mod progress;
 
+use crate::atm::moves as axis;
 use crate::coord::{
     cocsep, cube_from_edge_key_internal, h11_key, index_sym, reduce_key, split_index, IndexShape,
 };
-use crate::cubie::{Move, N_MOVES};
+use crate::cubie::Move;
 use crate::metric::Metric;
 use crate::simd::Cube;
 use crate::tables::{
@@ -54,7 +56,46 @@ pub struct Generator<'a> {
 
 /// Entries whose neighbors a backward step looks up together.
 const BACKWARD_BATCH: usize = 32;
+
+/// Neighbors of an entry that a backward step looks up at once: one by each
+/// face, in ATM three by each axis.
 const FACES: usize = 6;
+const AXIS_BATCH: usize = 9;
+
+/// A move of a BFS step.
+pub trait Step: Copy + Send + Sync + 'static {
+    /// `cube` followed by this move.
+    fn apply(self, cube: Cube) -> Cube;
+}
+
+impl Step for Move {
+    #[inline(always)]
+    fn apply(self, cube: Cube) -> Cube {
+        cube.apply_move(self)
+    }
+}
+
+/// A turn of an axis (`atm::moves`), a step in ATM.
+#[derive(Clone, Copy, Debug)]
+pub struct AxisTurn(u8);
+
+impl Step for AxisTurn {
+    #[inline(always)]
+    fn apply(self, cube: Cube) -> Cube {
+        axis::apply(cube, usize::from(self.0))
+    }
+}
+
+/// The 45 turns of an axis, in the order of `atm::moves`.
+pub static AXIS_MOVES: [AxisTurn; axis::N_MOVES] = {
+    let mut moves = [AxisTurn(0); axis::N_MOVES];
+    let mut mv = 0u8;
+    while (mv as usize) < axis::N_MOVES {
+        moves[mv as usize] = AxisTurn(mv);
+        mv += 1;
+    }
+    moves
+};
 
 /// The 12 quarter turns.
 pub const QUARTER_MOVES: [Move; 12] = [
@@ -72,17 +113,6 @@ pub const QUARTER_MOVES: [Move; 12] = [
     Move::B3,
 ];
 
-/// The moves of a step of a BFS in `metric`: all 18, or the 12 quarter
-/// turns in QTM.
-#[must_use]
-pub fn bfs_moves(metric: Metric) -> &'static [Move] {
-    if metric.is_qtm() {
-        &QUARTER_MOVES
-    } else {
-        &Move::ALL
-    }
-}
-
 /// A cube of table entry `index`.
 #[inline(always)]
 fn decode_index(corners: &Cocsep, k: u32, index: u64) -> Cube {
@@ -99,31 +129,37 @@ fn decode_entry(corners: &Cocsep, k: u32, index: u64) -> (usize, Cube) {
 }
 
 /// The corner entries (`Cocsep::entries`) of a class's representative after
-/// each move: those of the neighbors of all the class's table entries, which
-/// follow each other in the table.
-struct NeighborCorners {
+/// each of `steps`: those of the neighbors of all the class's table entries,
+/// which follow each other in the table.
+struct NeighborCorners<'s, S> {
+    steps: &'s [S],
     class: usize,
-    entries: [u32; N_MOVES],
+    entries: [u32; axis::N_MOVES],
 }
 
-impl NeighborCorners {
+impl<'s, S: Step> NeighborCorners<'s, S> {
     #[inline(never)]
-    fn new(corners: &Cocsep, class: usize) -> Self {
+    fn new(corners: &Cocsep, steps: &'s [S], class: usize) -> Self {
         let representative = corners.representatives[class];
+        let mut entries = [0; axis::N_MOVES];
+        for (entry, step) in entries.iter_mut().zip(steps) {
+            *entry = corners.entries[cocsep(step.apply(representative))];
+        }
         NeighborCorners {
+            steps,
             class,
-            entries: Move::ALL.map(|mv| corners.entries[cocsep(representative.apply_move(mv))]),
+            entries,
         }
     }
 
-    /// The corner entries for `class`, kept from the last call if it is the
-    /// same.
+    /// The steps, each with its corner entry for `class` (kept from the last
+    /// call if it is the same).
     #[inline(always)]
-    fn of(&mut self, corners: &Cocsep, class: usize) -> &[u32; N_MOVES] {
+    fn of(&mut self, corners: &Cocsep, class: usize) -> impl Iterator<Item = (S, u32)> + '_ {
         if class != self.class {
-            *self = NeighborCorners::new(corners, class);
+            *self = NeighborCorners::new(corners, self.steps, class);
         }
-        &self.entries
+        self.steps.iter().copied().zip(self.entries)
     }
 }
 
@@ -271,6 +307,26 @@ impl Generator<'_> {
     /// If `k` is not 0 or 11 (the BFS needs a true coordinate), a memory is
     /// smaller than its table, or a thread panicked.
     pub unsafe fn run(&self, memory: &Memory) -> Result<Vec<u64>, TableError> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            match self.metric {
+                Metric::Htm => self.run_steps::<_, FACES>(memory, &Move::ALL),
+                Metric::Qtm => self.run_steps::<_, FACES>(memory, &QUARTER_MOVES),
+                Metric::Atm => self.run_steps::<_, AXIS_BATCH>(memory, &AXIS_MOVES),
+            }
+        }
+    }
+
+    /// `run` over the moves `steps`, `WIDTH` of them at once in a backward
+    /// step.
+    ///
+    /// # Safety
+    /// As `run`.
+    unsafe fn run_steps<S: Step, const WIDTH: usize>(
+        &self,
+        memory: &Memory,
+        steps: &[S],
+    ) -> Result<Vec<u64>, TableError> {
         if self.k != 0 && self.k != 11 {
             return Err(TableError::Generate(format!(
                 "BFS only on true coordinates (h0, h11), not h{}",
@@ -338,17 +394,17 @@ impl Generator<'_> {
             let unvisited = entries - total;
             // Forward costs ~18 neighbors per frontier entry, backward up
             // to 18 lookups per unvisited one, but stops at the first hit.
-            // (12 of each in QTM.)
+            // (12 of each in QTM, 45 in ATM.)
             let forward = frontier.saturating_mul(18) < unvisited.saturating_mul(4);
             let level_start = Instant::now();
             if forward {
                 self.for_word_chunks(n_words, |first, end| {
-                    self.expand_forward(words, first, end);
+                    self.expand_forward(words, first, end, steps);
                     progress::advance(1);
                 })?;
             } else {
                 self.for_word_chunks(n_words, |first, end| {
-                    self.expand_backward(words, first, end);
+                    self.expand_backward::<S, WIDTH>(words, first, end, steps);
                     progress::advance(1);
                 })?;
             }
@@ -386,9 +442,9 @@ impl Generator<'_> {
 
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
     /// words `first..end` as new (code 2).
-    fn expand_forward(&self, words: &[AtomicU64], first: usize, end: usize) {
+    fn expand_forward<S: Step>(&self, words: &[AtomicU64], first: usize, end: usize, steps: &[S]) {
         let mut marks = Marks::new(words);
-        let mut neighbor_corners = NeighborCorners::new(self.corners, 0);
+        let mut neighbor_corners = NeighborCorners::new(self.corners, steps, 0);
         for (w, word) in (first as u64..).zip(&words[first..end]) {
             let bits = word.load(Relaxed);
             let mask = entry_low_bits(w);
@@ -399,10 +455,8 @@ impl Generator<'_> {
                 let bit = u64::from(frontier.trailing_zeros());
                 frontier ^= frontier.isolate_lowest_one();
                 let (class, cube) = decode_entry(self.corners, self.k, w * 32 + bit / 2);
-                let entries = neighbor_corners.of(self.corners, class);
-                for &mv in bfs_moves(self.metric) {
-                    let neighbor = cube.apply_move(mv);
-                    self.for_each_index(neighbor, entries[mv.index()], |i| marks.push(i));
+                for (step, entry) in neighbor_corners.of(self.corners, class) {
+                    self.for_each_index(step.apply(cube), entry, |i| marks.push(i));
                 }
             }
         }
@@ -411,10 +465,16 @@ impl Generator<'_> {
 
     /// Mark the unvisited (code 3) entries in words `first..end` that have a
     /// frontier neighbor as new (code 2).
-    fn expand_backward(&self, words: &[AtomicU64], first: usize, end: usize) {
+    fn expand_backward<S: Step, const WIDTH: usize>(
+        &self,
+        words: &[AtomicU64],
+        first: usize,
+        end: usize,
+        steps: &[S],
+    ) {
         let mut pending = [0u64; BACKWARD_BATCH];
         let mut n_pending = 0;
-        let mut neighbor_corners = NeighborCorners::new(self.corners, 0);
+        let mut neighbor_corners = NeighborCorners::new(self.corners, steps, 0);
         for (w, word) in (first as u64..).zip(&words[first..end]) {
             let bits = word.load(Relaxed);
             let mut unvisited = bits & (bits >> 1) & entry_low_bits(w); // code 3
@@ -424,39 +484,38 @@ impl Generator<'_> {
                 pending[n_pending] = w * 32 + bit / 2;
                 n_pending += 1;
                 if n_pending == BACKWARD_BATCH {
-                    self.mark_next_to_frontier(words, &pending, &mut neighbor_corners);
+                    self.mark_next_to_frontier::<S, WIDTH>(words, &pending, &mut neighbor_corners);
                     n_pending = 0;
                 }
             }
         }
-        self.mark_next_to_frontier(words, &pending[..n_pending], &mut neighbor_corners);
+        self.mark_next_to_frontier::<S, WIDTH>(words, &pending[..n_pending], &mut neighbor_corners);
     }
 
     /// Mark those of the unvisited `entries` (at most `BACKWARD_BATCH`) that
-    /// have a frontier neighbor. The neighbors by one turn of each face are
-    /// looked up first (prefetched for all entries), then those by the next
-    /// turn for the entries without a hit: on the levels that run backward
-    /// most entries have one among the first six.
-    fn mark_next_to_frontier(
+    /// have a frontier neighbor. `WIDTH` neighbors, by one turn of each face
+    /// (in ATM three of each axis), are looked up first (prefetched for all
+    /// entries), then those by the next turns for the entries without a hit:
+    /// on the levels that run backward most entries have one among the first.
+    fn mark_next_to_frontier<S: Step, const WIDTH: usize>(
         &self,
         words: &[AtomicU64],
         entries: &[u64],
-        neighbor_corners: &mut NeighborCorners,
+        neighbor_corners: &mut NeighborCorners<S>,
     ) {
-        let moves = bfs_moves(self.metric);
-        // (The moves of a face follow each other.)
-        let turns = moves.len() / FACES;
+        // (The moves of a face, or an axis, follow each other.)
+        let turns = neighbor_corners.steps.len() / WIDTH;
         let mut open = [(0u64, (0, Cube::solved())); BACKWARD_BATCH];
         for (slot, &index) in open.iter_mut().zip(entries) {
             *slot = (index, decode_entry(self.corners, self.k, index));
         }
         let mut n_open = entries.len().min(BACKWARD_BATCH);
-        let mut neighbors = [[0u64; FACES]; BACKWARD_BATCH];
+        let mut neighbors = [[0u64; WIDTH]; BACKWARD_BATCH];
         for turn in 0..turns {
             for ((_, (class, cube)), row) in open[..n_open].iter().zip(&mut neighbors) {
-                let corner_entries = neighbor_corners.of(self.corners, *class);
-                for (&mv, slot) in moves.iter().skip(turn).step_by(turns).zip(row) {
-                    let i = self.index(cube.apply_move(mv), corner_entries[mv.index()]);
+                let steps = neighbor_corners.of(self.corners, *class);
+                for ((step, entry), slot) in steps.skip(turn).step_by(turns).zip(row) {
+                    let i = self.index(step.apply(*cube), entry);
                     *slot = i;
                     let (w, _) = entry_position(i);
                     crate::prefetch::read(words.as_ptr().wrapping_add(w));
@@ -464,7 +523,7 @@ impl Generator<'_> {
             }
             let mut left = 0;
             for (entry, row) in neighbors[..n_open].iter().enumerate() {
-                // (All six: where the first hit is cannot be predicted.)
+                // (All of them: where the first hit is cannot be predicted.)
                 let hit = row
                     .iter()
                     .fold(false, |hit, &i| hit | (code_at(words, i) == 1));

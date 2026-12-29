@@ -26,8 +26,10 @@
 //! JSON lines (`Line`).
 //!
 //! `--metric qtm` solves in the quarter-turn metric (a half turn is two
-//! moves; `metric`): lengths are QTM lengths, and each solution is followed
-//! by its length marked as such, e.g. `(22q)`.
+//! moves) and `--metric atm` in the axial-turn metric (turns of two opposite
+//! faces together are one move; `metric`): lengths are of that metric, and
+//! each solution is followed by its length marked as such, e.g. `(22q)` or
+//! `(14a)`.
 //!
 //! `solve --fast --table TABLE [SCRAMBLE]...` uses all selected threads on
 //! one cube. Without arguments it reads one scramble from stdin. Warm-up
@@ -132,8 +134,8 @@ fn solve_all_pinned(
 }
 
 /// Solve Rubik's cube scrambles from stdin optimally (fewest moves: any
-/// face turn is one move, or with --metric qtm a quarter turn is one and a
-/// half turn two).
+/// face turn is one move; with --metric qtm a quarter turn is one and a half
+/// turn two; with --metric atm turns of two opposite faces together are one).
 #[derive(Parser, Debug)]
 #[command(
     name = "solve",
@@ -270,9 +272,9 @@ Output, one line per cube in completion order, then a summary:
   total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> concurrency <c>
 <seconds> is the cube's time from its start to its solution (with -c 1, its
 latency). Every solution is verified: a wrong one is reported as BAD <index>
-and makes the exit status 1. With --metric qtm, <length> is the QTM length,
-each solution is followed by it as (<length>q), and the summary ends with
-metric qtm. With --json, the same as JSON lines (\"length\" in the metric):
+and makes the exit status 1. With --metric qtm or atm, <length> is of that
+metric, each solution is followed by it as (<length>q) or (<length>a), and the
+summary ends with metric qtm or metric atm. With --json, the same as JSON lines (\"length\" in the metric):
   {\"type\":\"solved\",\"index\":..,\"moves\":..,\"length\":..,\"metric\":\"htm\",\"nodes\":..,\"lookups\":..,\"seconds\":..,\"ok\":true}
   {\"type\":\"total\",\"cubes\":..,\"wall\":..,\"wall_per_cube\":..,\"nodes_per_cube\":..,\"threads\":..,\"lanes\":..,\"concurrency\":..,\"metric\":\"htm\"}
 
@@ -283,7 +285,7 @@ With --fast:
   solution <moves>
   length   <n> moves (optimal, verified)
   time     <ms> ms   (<n> M nodes, <rate> M nodes/s)
-(with --metric qtm: length <n>q; with --json one object: table, threads,
+(with --metric qtm: length <n>q, atm: <n>a; with --json one object: table, threads,
 lanes, scramble, solution, length, metric, nodes, lookups, seconds, ms,
 nodes_per_second).
 
@@ -510,7 +512,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
             metric,
         })?;
     } else {
-        let metric_note = if metric.is_qtm() { " metric qtm" } else { "" };
+        let metric_note = metric_note(metric);
         println!(
             "total {n} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
         );
@@ -557,18 +559,25 @@ fn fast_scramble(args: &Args) -> anyhow::Result<String> {
     })
 }
 
-/// What follows a solution in the text output: nothing in HTM (the output
-/// before QTM), its length marked as QTM in QTM (` (22q)`).
+/// What follows a solution in the text output: nothing in HTM, else its
+/// length marked with the metric (` (22q)`).
 fn length_mark(metric: Metric, solution: &[u8]) -> String {
-    if metric.is_qtm() {
-        format!(" ({})", cli::length_label(metric, solution))
-    } else {
-        String::new()
+    match metric {
+        Metric::Htm => String::new(),
+        _ => format!(" ({})", cli::length_label(metric, solution)),
+    }
+}
+
+/// The end of the summary line: nothing in HTM, else the metric.
+fn metric_note(metric: Metric) -> String {
+    match metric {
+        Metric::Htm => String::new(),
+        _ => format!(" metric {metric}"),
     }
 }
 
 /// The solver of `metric` on `table` (at `path`), with `corners` (of that
-/// metric): an error for an HTM search on a QTM table.
+/// metric): an error if the table cannot bound that metric.
 fn solver_of<'a>(
     corners: &'a Cocsep,
     table: &'a egg_solver::tables::H48Table,
@@ -682,13 +691,13 @@ fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
         })?;
     } else {
         println!("solution {}", format_moves(&solution));
-        if metric.is_qtm() {
-            println!(
-                "length   {} (quarter-turn metric; optimal, verified)",
-                cli::length_label(metric, &solution)
-            );
-        } else {
-            println!("length   {} moves (optimal, verified)", solution.len());
+        match metric {
+            Metric::Htm => println!("length   {} moves (optimal, verified)", solution.len()),
+            _ => println!(
+                "length   {} ({}; optimal, verified)",
+                cli::length_label(metric, &solution),
+                metric.long_name()
+            ),
         }
         println!(
             "time     {:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
@@ -850,12 +859,12 @@ fn list_ok(cube: Option<&CubieCube>, list: &Solutions, metric: Metric) -> bool {
     list.solutions.iter().all(solves) && (list.optimal.is_some() || none_possible)
 }
 
-/// A length as `--fast`'s text names it: `18 moves`, in QTM `22q`.
+/// A length as `--fast`'s text names it: `18 moves`, in QTM `22q`, in ATM
+/// `14a`.
 fn length_text(metric: Metric, length: usize) -> String {
-    if metric.is_qtm() {
-        format!("{length}q")
-    } else {
-        format!("{length} moves")
+    match metric {
+        Metric::Htm => format!("{length} moves"),
+        _ => cli::length_text(metric, length),
     }
 }
 
@@ -956,7 +965,7 @@ fn list_batch(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
             metric,
         })?;
     } else {
-        let metric_note = if metric.is_qtm() { " metric qtm" } else { "" };
+        let metric_note = metric_note(metric);
         println!(
             "total {n} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
         );

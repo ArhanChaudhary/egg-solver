@@ -5,6 +5,7 @@
 //   await solver.loadTable('/path/to/h6');        // or await generateTable(4)
 //   solver.solve("R U R' U' F2 D L2");             // { moves, length, nodes, ... }
 //   solver.solve("R U R' U'", { metric: 'qtm' });  // quarter-turn metric
+//   // ('atm', the axial-turn metric, on a table of generateTable(4, 0, { metric: 'atm' }))
 //   solver.solveAll("R U R' U' F2", { plus: 1 });  // every solution up to optimal + 1
 //   cancel(solver.cancelHandle);                   // from another thread: stop a running solveAll
 //   progress(solver.progressHandle);               // from another thread: how far a table or a search is
@@ -35,13 +36,14 @@ const slotBase = (i) => 4 + 4 * i;
 
 /**
  * The module's `metric` argument for a metric option: undefined for the
- * table's metric (HTM for HTM tables), 'htm' or 'qtm' (the quarter-turn
- * metric: a half turn is two moves).
+ * table's metric (HTM for HTM tables), 'htm', 'qtm' (the quarter-turn
+ * metric: a half turn is two moves) or 'atm' (the axial-turn metric: turns
+ * of two opposite faces together are one move).
  */
 function metricCode(metric) {
   if (metric === undefined) return 0;
-  const code = { htm: 1, qtm: 2 }[String(metric).toLowerCase()];
-  if (code === undefined) throw new Error(`egg-solver: unknown metric ${metric}: 'htm' or 'qtm'`);
+  const code = { htm: 1, qtm: 2, atm: 3 }[String(metric).toLowerCase()];
+  if (code === undefined) throw new Error(`egg-solver: unknown metric ${metric}: 'htm', 'qtm' or 'atm'`);
   return code;
 }
 
@@ -419,7 +421,7 @@ export class EggSolver {
    * The file is copied straight into the module's memory (no second copy).
    * `verify` checks the data against the checksum in the file's trailer.
    * Returns `{ k, base, bytes, metric }` (metric 'qtm' for a table made by
-   * `gen --metric qtm`).
+   * `gen --metric qtm`, 'atm' by `gen --metric atm`).
    */
   async loadTable(source, { verify = false, onProgress } = {}) {
     let size;
@@ -480,7 +482,9 @@ export class EggSolver {
    * Generate table hk in memory (base 0: the default for k and the
    * metric). h0..h4 take from seconds to a minute or two on one thread
    * (more threads: faster). `metric: 'qtm'` makes a quarter-turn-metric
-   * table (tighter bounds for QTM solves; it cannot serve HTM solves).
+   * table (tighter bounds for QTM solves; it cannot serve HTM solves),
+   * `metric: 'atm'` an axial-turn-metric table (which ATM solves need; its
+   * bounds serve HTM and QTM solves too, but weakly).
    */
   async generateTable(k, base = 0, { metric = 'htm' } = {}) {
     this.table = null;
@@ -492,9 +496,11 @@ export class EggSolver {
   /**
    * Solve one cube: a scramble ("R U2 F' ...") or a facelet string (54
    * stickers in the order U R F D L B, any six symbols). All lanes of all
-   * threads work on it. `metric`: 'htm' (any face turn is one move) or
-   * 'qtm' (a half turn is two), by default the table's (HTM for HTM tables).
-   * A QTM solve can use an HTM table; an HTM solve cannot use a QTM table.
+   * threads work on it. `metric`: 'htm' (any face turn is one move), 'qtm'
+   * (a half turn is two) or 'atm' (turns of two opposite faces together are
+   * one), by default the table's (HTM for HTM tables). A QTM solve can use
+   * any table, an HTM solve an HTM or ATM table, an ATM solve only an ATM
+   * table.
    * Returns `{ moves, length, metric, nodes, lookups, seconds }` (`length`
    * in that metric).
    */

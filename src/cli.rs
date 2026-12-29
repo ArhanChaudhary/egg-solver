@@ -54,13 +54,14 @@ impl Verbosity {
 /// `--metric`: how solution lengths are counted.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct MetricArgs {
-    /// The metric of the search: `htm` (any face turn is one move) or `qtm`
-    /// (quarter-turn metric: a half turn is two moves). QTM searches can
-    /// use HTM tables (weaker bounds) or QTM tables (`gen --metric qtm`);
-    /// an HTM search cannot use a QTM table.
+    /// The metric of the search: `htm` (any face turn is one move), `qtm`
+    /// (quarter-turn metric: a half turn is two moves) or `atm` (axial-turn
+    /// metric: turns of two opposite faces together are one move). A QTM
+    /// search can use any table (a QTM one bounds it best), an HTM search
+    /// an HTM or ATM one, an ATM search only an ATM one (`gen --metric atm`).
     #[arg(
         long,
-        value_name = "htm|qtm",
+        value_name = "htm|qtm|atm",
         default_value = "htm",
         value_parser = parse_metric,
         display_order = 80
@@ -83,17 +84,24 @@ pub fn input_cube(text: &str) -> Result<crate::cubie::CubieCube, String> {
 /// `--metric`.
 ///
 /// # Errors
-/// If `text` is not `htm` or `qtm`.
+/// If `text` is not `htm`, `qtm` or `atm`.
 pub fn parse_metric(text: &str) -> Result<crate::metric::Metric, String> {
     text.parse()
 }
 
-/// A solution's length in `metric`, as printed: `18` in HTM, `22q` in QTM.
+/// A solution's length in `metric`, as printed: `18` in HTM, `22q` in QTM,
+/// `14a` in ATM.
 #[must_use]
 pub fn length_label(metric: crate::metric::Metric, moves: &[u8]) -> String {
+    length_text(metric, metric.length(moves))
+}
+
+/// `length_label` of a length.
+#[must_use]
+pub fn length_text(metric: crate::metric::Metric, length: usize) -> String {
     match metric {
-        crate::metric::Metric::Htm => moves.len().to_string(),
-        crate::metric::Metric::Qtm => format!("{}q", crate::metric::Metric::Qtm.length(moves)),
+        crate::metric::Metric::Htm => length.to_string(),
+        _ => format!("{length}{}", metric.suffix()),
     }
 }
 

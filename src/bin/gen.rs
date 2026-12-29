@@ -10,9 +10,9 @@
 //!     k:base:path), other k by depth-first passes (`gen::dfs`; --dfs uses
 //!     them for h0 too, a check of one generator against the other).
 //!     `--metric qtm` makes a quarter-turn-metric table (for `solve
-//!     --metric qtm`; its trailer's layout is `h48-qtm`). (`gen generate
-//!     ...` is the same.)
-//! gen stamp <path> <k> <base> [--metric qtm]
+//!     --metric qtm`; its trailer's layout is `h48-qtm`), `--metric atm` an
+//!     axial-turn-metric one (`h48-atm`). (`gen generate ...` is the same.)
+//! gen stamp <path> <k> <base> [--metric qtm|atm]
 //!     Add a trailer to a table file made before trailers (in place: the
 //!     trailer goes after the data, which is never written).
 //! gen check <path> [--json]
@@ -84,8 +84,9 @@ enum Command {
         /// Its base (0..12).
         #[arg(value_parser = clap::value_parser!(u8).range(0..=12))]
         base: u8,
-        /// The metric of its distances (`qtm`: made by `gen --metric qtm`).
-        #[arg(long, value_name = "htm|qtm", default_value = "htm", value_parser = cli::parse_metric)]
+        /// The metric of its distances (what `gen --metric` was when it was
+        /// made).
+        #[arg(long, value_name = "htm|qtm|atm", default_value = "htm", value_parser = cli::parse_metric)]
         metric: Metric,
     },
     /// Recompute a table's distribution and checksum and compare them with
@@ -130,11 +131,12 @@ struct GenerateArgs {
     /// metric).
     #[arg(value_name = "BASE|auto", value_parser = parse_base)]
     base: Base,
-    /// The metric of the distances: `htm` (any face turn is one move), or
+    /// The metric of the distances: `htm` (any face turn is one move),
     /// `qtm` (the quarter-turn metric: a half turn is two moves) for `solve
-    /// --metric qtm`. (A field, not `cli::MetricArgs` flattened: clap's
+    /// --metric qtm`, or `atm` (the axial-turn metric: turns of two opposite
+    /// faces together are one move) for `solve --metric atm`. (A field, not `cli::MetricArgs` flattened: clap's
     /// optional flattened `GenerateArgs` would not see its arguments.)
-    #[arg(long, value_name = "htm|qtm", default_value = "htm", value_parser = cli::parse_metric)]
+    #[arg(long, value_name = "htm|qtm|atm", default_value = "htm", value_parser = cli::parse_metric)]
     metric: Metric,
     /// The table file to write (data, then a trailer with K, base,
     /// distribution and checksum).
@@ -369,9 +371,9 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     if let Some(bar) = &bar {
         progress::install(Box::new(BarReporter(bar.clone())));
     }
-    let qtm = qtm_label(metric);
+    let label = metric.label();
     progress::line(format_args!(
-        "[gen] h{k} base {base}{qtm}: {:.2} GiB, {threads} threads{}",
+        "[gen] h{k} base {base}{label}: {:.2} GiB, {threads} threads{}",
         gib(h48_bytes(k)),
         if parts > 1 {
             format!(", {parts} parts")
@@ -429,19 +431,10 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let peak = peak_rss_gib().map_or_else(String::new, |p| format!(", peak memory {p:.2} GiB"));
     eprintln!("generated in {:.1}s{peak}", t.elapsed().as_secs_f64());
     eprintln!(
-        "h{k} base {base}{qtm} distribution {:?}",
+        "h{k} base {base}{label} distribution {:?}",
         trailer.distribution.unwrap_or_default()
     );
     Ok(ExitCode::SUCCESS)
-}
-
-/// " qtm" after a QTM table's name in messages (nothing for HTM tables).
-fn qtm_label(metric: Metric) -> &'static str {
-    if metric.is_qtm() {
-        " qtm"
-    } else {
-        ""
-    }
 }
 
 /// `gen::dfs` in `parts` row ranges, each in anonymous memory, written into
@@ -715,12 +708,7 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
             ok,
         })?;
     } else {
-        println!(
-            "{path}: h{} base {}{}",
-            got.k,
-            got.base,
-            qtm_label(got.metric)
-        );
+        println!("{path}: h{} base {}{}", got.k, got.base, got.metric.label());
         println!("distribution {distribution:?}");
         if !distribution_ok {
             println!("MISMATCH distribution: trailer {:?}", want.distribution);

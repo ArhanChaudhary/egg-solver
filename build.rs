@@ -213,6 +213,22 @@ fn main() -> Result<(), Error> {
         writeln!(s, "  {},", aligned32(&simd_bytes(inverse)))?;
     }
     writeln!(s, "];")?;
+    // The turns of an axis (`atm::moves`): a quarter turns of its first face,
+    // then b of its second one.
+    writeln!(s, "pub static AXIS_TURNS: [Aligned32; 45] = [")?;
+    for axis in 0..3usize {
+        for turn in 1..16usize {
+            let mut cube = cubie::CubieCube::SOLVED;
+            for (face, amount) in [(2 * axis, turn % 4), (2 * axis + 1, turn / 4)] {
+                if let Some(kind) = amount.checked_sub(1) {
+                    let mv = moves.get(3 * face + kind).ok_or("no such move")?;
+                    cube = cube.compose(mv);
+                }
+            }
+            writeln!(s, "  {},", aligned32(&simd_bytes(&cube)))?;
+        }
+    }
+    writeln!(s, "];")?;
     writeln!(s, "pub static SYM_CUBES: [Aligned32; 48] = [")?;
     for sym in &syms {
         writeln!(s, "  {},", aligned32(&simd_bytes(&sym.cube)))?;
