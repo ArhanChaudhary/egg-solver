@@ -11,6 +11,7 @@ Use the native solver with a table you generate once and keep in RAM. The comman
 | Find a command or option | [User guide](reference/USER_GUIDE.md) |
 | Solve in the quarter-turn metric (a half turn is two moves) | [User guide: quarter-turn metric](reference/USER_GUIDE.md#quarter-turn-metric) |
 | Solve in the axial-turn metric (turns of two opposite faces together are one move) | [User guide: axial-turn metric](reference/USER_GUIDE.md#axial-turn-metric) |
+| Solve with clockwise quarter turns only | [User guide: clockwise turns only](reference/USER_GUIDE.md#clockwise-turns-only) |
 | List every optimal solution, or every solution up to a length | [User guide: all solutions](reference/USER_GUIDE.md#all-solutions) |
 | Compare measured solver performance | [Benchmarks](comparisons/README.md) |
 | See how fast egg-solver is (time and nodes per solve, ns per node) | [Speed](performance/SPEED.md) |

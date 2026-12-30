@@ -46,13 +46,14 @@ A cube can also be given as its 54 stickers instead of a scramble, wherever a sc
 | Option | Meaning |
 |---|---|
 | `-t N` / `--threads N` | Worker threads; default is the program's detected thread count |
-| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 |
+| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (8 with `--metric cw`) |
 | `-c 0` | Allow the complete input batch in progress; the default |
 | `-c 1` | Complete one input before starting the next; workers still cooperate within a cube |
 | `-n N` | Read at most N scrambles in batch mode |
 | `--json` | Per-cube JSON and a batch total; `--fast` emits one JSON result |
 | `--metric qtm` | Solve in the [quarter-turn metric](#quarter-turn-metric); the default `htm` counts every face turn as one move |
 | `--metric atm` | Solve in the [axial-turn metric](#axial-turn-metric), on a table made for it |
+| `--metric cw` | Solve with [clockwise quarter turns only](#clockwise-turns-only) |
 | `--all-optimal`, `--plus K`, `--max-length N` | List [every distinct solution](#all-solutions) up to a length instead of one optimal solution |
 | `-v` | Loading and configuration diagnostics on stderr |
 
@@ -72,15 +73,16 @@ target/release/gen 7 auto tables/h7q --metric qtm
 target/release/solve --table tables/h7q --metric qtm < testdata/random_state.txt
 ```
 
-| Table | `--metric htm` (default) | `--metric qtm` | `--metric atm` |
-|---|---|---|---|
-| HTM table (`gen K BASE OUT`) | Yes | Yes: an HTM distance is at most the QTM distance | Refused |
-| QTM table (`gen K BASE OUT --metric qtm`) | Refused | Yes | Refused |
-| ATM table (`gen K BASE OUT --metric atm`) | Yes, but much weaker than an HTM table | Yes, but much weaker | Yes |
+| Table | `--metric htm` (default) | `--metric qtm` | `--metric atm` | `--metric cw` |
+|---|---|---|---|---|
+| HTM table (`gen K BASE OUT`) | Yes | Yes: an HTM distance is at most the QTM distance | Refused | Yes, but much weaker than a CW table |
+| QTM table (`gen K BASE OUT --metric qtm`) | Refused | Yes | Refused | Yes, but much weaker |
+| ATM table (`gen K BASE OUT --metric atm`) | Yes, but much weaker than an HTM table | Yes, but much weaker | Yes | Yes, but much weaker |
+| CW table (`gen K BASE OUT --metric cw`) | Refused | Refused | Refused | Yes |
 
 A QTM table is generated with the same tools and has the same size as the HTM table of its k. `auto` picks a base two above the HTM one for the same k (h0: 9, h7: 11), from the QTM depth distributions; it was not tuned by solve speed. Its trailer records the metric as the layout `h48-qtm`, so a build without QTM support refuses the table instead of treating its values as HTM bounds. A metadata sidecar for a QTM table reads `k base qtm`. `gen check`, `gen derive` and `gen compare` keep and compare the metric.
 
-In QTM, each `solved` line reports the QTM length and ends with it, for example `(22q)`, and the summary line ends with `metric qtm`; `--fast` prints the length as `22q`. JSON output reports `length` in the search's metric and adds a `metric` field (`"htm"`, `"qtm"` or `"atm"`) in every metric. The search keeps the 18 face turns in canonical order, charges a half turn two moves, and tries only lengths of the parity of the cube's corner permutation. A solution is printed in canonical form: two equal quarter turns where the two search directions meet become one half turn of the same QTM length.
+In QTM, each `solved` line reports the QTM length and ends with it, for example `(22q)`, and the summary line ends with `metric qtm`; `--fast` prints the length as `22q`. JSON output reports `length` in the search's metric and adds a `metric` field (`"htm"`, `"qtm"`, `"atm"` or `"cw"`) in every metric. The search keeps the 18 face turns in canonical order, charges a half turn two moves, and tries only lengths of the parity of the cube's corner permutation. A solution is printed in canonical form: two equal quarter turns where the two search directions meet become one half turn of the same QTM length.
 
 God's number is 20 in HTM and 26 in QTM: the superflip needs 24 quarter turns, and the superflip composed with the four-spot pattern needs 26.
 
@@ -95,7 +97,7 @@ target/release/gen 7 auto tables/h7a --metric atm
 target/release/solve --fast --table tables/h7a --metric atm "R U R' U' F2"
 ```
 
-An ATM search needs an ATM table. ATM distances are at most the HTM distances, so an HTM or QTM table would claim too much and miss solutions; `solve` refuses it. The other way round is valid: an ATM table bounds the searches of every metric (the table [above](#quarter-turn-metric)), only less tightly than a table of that metric. An ATM table has the size of the HTM table of its k and the trailer layout `h48-atm`. `auto` picks base 6 for h0 to h4, 7 for h5 to h9 and 8 for h10 and h11: each length has about 28 times the positions of the one before, so a base one higher takes much longer to generate (8 times at h7, 15 to 30 times for small tables). The bases for h0 to h4 were chosen by counting table lookups, those for h5 to h7 by solve time (base 7 took 12%, 23% and 46% less than base 6); those above are extrapolated.
+An ATM search needs an ATM table. ATM distances are at most the HTM distances, so an HTM or QTM table would claim too much and miss solutions; `solve` refuses it. The other way round is valid: an ATM table bounds every search (the table [above](#quarter-turn-metric)), only less tightly than a table of that metric. An ATM table has the size of the HTM table of its k and the trailer layout `h48-atm`. `auto` picks base 6 for h0 to h4, 7 for h5 to h9 and 8 for h10 and h11: each length has about 28 times the positions of the one before, so a base one higher takes much longer to generate (8 times at h7, 15 to 30 times for small tables). The bases for h0 to h4 were chosen by counting table lookups, those for h5 to h7 by solve time (base 7 took 12%, 23% and 46% less than base 6); those above are extrapolated.
 
 Output is as in QTM, with `a` for ATM: a `solved` line ends with the ATM length, for example `(14a)`, the summary line with `metric atm`, and JSON has `"metric":"atm"`. Solutions are written as face turns, `U` before `D`, `R` before `L`, `F` before `B`. A shortest solution in ATM can have more face turns than an HTM-optimal one: only the axial turns are fewest.
 
@@ -104,6 +106,29 @@ Every position has an ATM solution of at most 20 moves, since an HTM solution ha
 Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-28, single runs, not benchmarks): an ATM h7 (base 7) was generated in 53 s, and `solve -c 1` on it took 58 ms per state on average over those 50 (65 M nodes per cube). The superflip took 11.6 s: 14 axial turns. On an h3 (base 6, 232 MiB, generated in 17 s) with 4 threads of an 8-core Apple M2 shared with other work, 12 other random states took 2.3 s each.
 
 The ATM search (`src/atm.rs`) tries the 45 axial turns, not single faces. It was checked against brute force: lengths up to 7, all solutions up to 6 moves of short scrambles, and the tables of small bases.
+
+## Clockwise turns only
+
+With `--metric cw`, `solve` and `bench` use the six clockwise quarter turns `U D R L F B` and nothing else: a half turn is two moves (`U U`), a counterclockwise turn three (`U U U`), and the solution has the fewest such turns.
+
+```sh
+target/release/gen 7 auto tables/h7c --metric cw
+target/release/solve --fast --table tables/h7c --metric cw "R U R' U' F2"
+```
+
+This is not a metric in the mathematical sense: the way from one position to another is not as long as the way back. The scramble `U` needs three turns, `U'` one. So a CW table is generated with counterclockwise turns from the solved cube, and holds the number of clockwise turns back to it. A cube and its inverse are not equally far from solved here, but a cube and the mirror image of its inverse are, which lets the search still work from both ends.
+
+A CW table gives CW searches the best bounds, and serves no other search. The tables of the other metrics are valid for a CW search too, since a clockwise turn is a move in each of them, but much weaker. A CW table has the size of the HTM table of its k and the trailer layout `h48-cw`. Its base can be up to 16 (12 in the other metrics). `auto` picks base 11 for h0, 12 for h1 and h2, 13 for h3 and h4, 14 for h5 to h7, 15 for h8 to h10 and 16 for h11; those up to h7 were chosen by solve time, the others are extrapolated. A base more takes 4 to 5 times as long to generate, and a CW table is always made by depth-first passes, h0 and h11 included.
+
+Output is as in QTM, with `c` for CW: a `solved` line ends with the length, for example `(27c)`, the summary line with `metric cw`, and JSON has `"metric":"cw"`. Solutions are written turn by turn, `U` before `D`, `R` before `L`, `F` before `B`.
+
+Every position has a CW solution of at most 60 turns, since an HTM solution has at most 20 moves of at most three turns each. Searches and `--max-length` therefore go up to 60; the exact maximum is not known to this project, and is likely far lower. The 500 states of `testdata/random_state.txt` took 23 to 29 turns, 27.1 on average. The superflip takes 28: its 672 solutions are a single one, made on the cube held in any of 24 ways and begun at any of its 28 turns.
+
+Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-29, single runs, not benchmarks): a CW h7 (base 14) was generated in 47 s, and `solve -c 1` on it took 377 ms per state on average over those 500 (median 228 ms, at most 3.3 s; 193 M nodes per cube), and 92 ms for the superflip. On two Xeon X5650 with 24 threads the same table took 469 s, and the first 50 states 3.6 s each. The best number of lanes is smaller than in the other metrics, so the default is 8 without a tune record.
+
+Expect a CW solve to take several times as long as one in another metric on a table of the same size (six times HTM on those 500 states and h7). To search two turns deeper takes about 29 times as long. On the ATM h7, a state that took 2.4 s with the CW h7 was not solved in 40 s.
+
+The CW search (`src/cw.rs`) was checked against brute force: lengths up to 14, all solutions up to 10 turns, and the tables of small bases.
 
 ## All solutions
 
@@ -209,7 +234,7 @@ stopped: the time limit was reached; complete up to 14 moves
 
 ### Limits and cost
 
-Searches go up to 20 moves, God's number, to 26 quarter turns with `--metric qtm` and to 20 axial turns with `--metric atm`; `--max-length` above that is refused, and `--plus K` stops there. In QTM the lengths are QTM lengths, all solutions of a cube have the same parity, and a half turn is written as one move (`U2`, never `U U`). In ATM the lengths are ATM lengths, and a loop is a run of whole axial turns that changes nothing.
+Searches go up to 20 moves, God's number, to 26 quarter turns with `--metric qtm`, to 20 axial turns with `--metric atm` and to 60 clockwise turns with `--metric cw`; `--max-length` above that is refused, and `--plus K` stops there. In QTM the lengths are QTM lengths, all solutions of a cube have the same parity, and a half turn is written as one move (`U2`, never `U U`). In ATM the lengths are ATM lengths, and a loop is a run of whole axial turns that changes nothing. In CW the lengths are counts of clockwise quarter turns, a half turn is written as two (`U U`), and all solutions of a cube have the same parity, as in QTM.
 
 A list costs more than one solution, because the search cannot stop at the first solution: it must finish the optimal length, and then each further length takes about 13 times the nodes of the one before. The table shows the 25 scrambles of each optimal length from the nissy benchmark sets on h7: nodes per cube, and the solutions of all 25 cubes together.
 
@@ -246,7 +271,7 @@ The historical positional benchmark syntax remains supported. Use `bench --help`
 
 ## Table files
 
-A table has pruning data and a 4 KiB metadata trailer containing k, base, distribution and checksum (and, for a [QTM](#quarter-turn-metric) or [ATM table](#axial-turn-metric), the metric). Padding can separate data and trailer. `gen check TABLE` verifies stored integrity; a checksum alone does not prove that every bound is admissible.
+A table has pruning data and a 4 KiB metadata trailer containing k, base, distribution and checksum (and, for a [QTM](#quarter-turn-metric), [ATM](#axial-turn-metric) or [CW table](#clockwise-turns-only), the metric). Padding can separate data and trailer. `gen check TABLE` verifies stored integrity; a checksum alone does not prove that every bound is admissible.
 
 | Load mode | Storage used during search | Notes |
 |---|---|---|
@@ -273,7 +298,7 @@ A segment persists until removal or reboot. An existing matching segment avoids 
 
 A segment holds the table file's bytes, with the file's trailer (k, base, size, distribution and checksum) in its last 4 KiB. The trailer is written last, after the copied data's checksum is checked, so a segment without one is still loading or was interrupted. `--load auto` passes over a segment that does not match the table file and loads the file instead. A loaded segment is read-only: `ipcs -m` shows perms `400` (`600` while loading).
 
-The segment key is the ASCII bytes "co" (`0x636f`, a legacy prefix kept for compatibility), then the table's k and base, one byte each: `ipcs -m` shows h7 base 9 as `0x636f0709` and h11 base 10 as `0x636f0b0a`. A QTM table's key has the top bit of the k byte set (`0x636f870b` for QTM h7 base 11), and an ATM table's the bit below it (`0x636f4707` for ATM h7 base 7), so tables of all metrics can be loaded at once. `--shm-key` (or `EGG_SOLVER_SHM_KEY`) selects another key, for example for two tables with the same k and base.
+The segment key is the ASCII bytes "co" (`0x636f`, a legacy prefix kept for compatibility), then the table's k and base, one byte each: `ipcs -m` shows h7 base 9 as `0x636f0709` and h11 base 10 as `0x636f0b0a`. A QTM table's key has the top bit of the k byte set (`0x636f870b` for QTM h7 base 11), an ATM table's the bit below it (`0x636f4707` for ATM h7 base 7), and a CW table's both (`0x636fc70e` for CW h7 base 14), so tables of all metrics can be loaded at once. `--shm-key` (or `EGG_SOLVER_SHM_KEY`) selects another key, for example for two tables with the same k and base.
 
 `--shm-pages 1g` requests only 1 GiB pages and fails if unavailable. The default page preference is `1g,2m,4k`; `-v` reports the selected size and fallback reasons. Huge-page allocation needs both permission (the configured huge-page group or `CAP_IPC_LOCK`) and enough free reserved pages. The program's preflight reports relevant limits: `kernel.shmmax`, `kernel.shmall` and `kernel.shmmni`, then the huge-page permission and free pool pages, or free memory for 4 KiB pages. Attaching an existing segment needs no free memory.
 
@@ -343,13 +368,13 @@ Open the local URL printed by the server, or the public site, <https://egg-solve
 
 On load the page starts with every core the browser reports and prepares its table, with no choice to make: h4 with base 8 (464 MiB) on desktops, h3 (232 MiB) on phones, tablets and devices reporting 4 GB of memory or less; if one cannot be prepared it falls back to a smaller table, down to h2 and h0. A prepared table is exported as a table file (`EggSolver.exportTable`) and kept in the browser's IndexedDB, so later visits load it, checksum checked, in about a second instead of generating it again; tables of other kinds that earlier versions of the page kept are deleted. With the WebAssembly build in Bun at 14 threads on the EPYC VM, 12 random states (all 18 moves) took a median of 3.5 s each with h4 base 8, 2.1 s with h4 base 9, 4.9 s with h3 and 7.8 s with h2; base 9 took about 90 s to build against 9 s for base 8, which is why the page uses base 8. [The h4 study](../comparisons/TABLE_ANALYSIS.md) records the base tradeoff. Most cubes take seconds; the few that need 19 or 20 moves can take minutes. While a solve runs the button reads **Stop**, which ends the solver's worker and starts a new one that reloads the saved table.
 
-A thin bar under the selectors shows how far the page is, and only ever fills. While a table is prepared it runs once from empty to full, following the generator's steps, each weighted by the share of the time it took on an h4 table (measured in Bun with 8 threads, where the bar stayed within 4% of the share of the time; in Chromium, counting the start of the module, within 8%). While a saved table loads it follows the bytes read. While a cube is solved, the line under it names the length being tried (once the search has started on one), and the bar is an estimate, since nobody can know in advance at which length a search ends, or when in that length it finds a solution. The search tries one length after another; each takes about 14 times as long as the one before (about 300 times for two quarter turns, 28 times for an axial turn), and the length with the solution usually has it after a small share of its jobs (a median 7%, but up to 68% in the 18 measured cubes). The bar is the time so far against that plus an estimate of what is left: the rest of the current length, and the lengths up to the usual length of a random cube (18 moves, 21 quarter turns, 14 axial turns) up to where solutions are usually found, each length's time measured as it runs. For most random cubes it reaches 70 to 75% and then fills when the solution comes; for the few that are found late in their last length it waits near 75% for longer. The single-thread build calls out to the page whenever it has made progress (the module's `egg_solver.progress` import, `solver.onProgress` in the wrapper), and the threads build is read in its shared memory (`progress(solver.progressHandle)`), so the bar works with and without threads.
+A thin bar under the selectors shows how far the page is, and only ever fills. While a table is prepared it runs once from empty to full, following the generator's steps, each weighted by the share of the time it took on an h4 table (measured in Bun with 8 threads, where the bar stayed within 4% of the share of the time; in Chromium, counting the start of the module, within 8%). While a saved table loads it follows the bytes read. While a cube is solved, the line under it names the length being tried (once the search has started on one), and the bar is an estimate, since nobody can know in advance at which length a search ends, or when in that length it finds a solution. The search tries one length after another; each takes about 14 times as long as the one before (about 300 times for two quarter turns, 28 times for an axial turn, 29 times for two clockwise turns), and the length with the solution usually has it after a small share of its jobs (a median 7%, but up to 68% in the 18 measured cubes). The bar is the time so far against that plus an estimate of what is left: the rest of the current length, and the lengths up to the usual length of a random cube (18 moves, 21 quarter turns, 14 axial turns, 27 clockwise turns) up to where solutions are usually found, each length's time measured as it runs. For most random cubes it reaches 70 to 75% and then fills when the solution comes; for the few that are found late in their last length it waits near 75% for longer. The single-thread build calls out to the page whenever it has made progress (the module's `egg_solver.progress` import, `solver.onProgress` in the wrapper), and the threads build is read in its shared memory (`progress(solver.progressHandle)`), so the bar works with and without threads.
 
 Every solution is checked on the page's own sticker model (`wasm/cube-model.mjs`), which also explains why a painted cube cannot be solved (a wrong count of a colour, an impossible piece, a twisted corner, a flipped edge or two swapped pieces) and outlines the stickers concerned. The 3D picture (`wasm/cube-3d.mjs`) is drawn in SVG without a library; `wasm/test.mjs` checks that the way it turns a layer agrees with the sticker model for all 18 moves.
 
-Two selectors under the field say what to search for. The first is how moves are counted: the half-turn metric, the [quarter-turn metric](#quarter-turn-metric) or the [axial-turn metric](#axial-turn-metric). The last two have tables of their own (h4 with base 10 and base 6, or h3 or h2 on smaller devices), prepared when first chosen and kept separately, so a browser used for all three keeps three tables (1.4 GiB on desktops). The second is which solutions to find: one shortest solution, [all shortest solutions](#all-solutions), or all of up to 1 or 2 moves more than the shortest. In quarter turns it offers up to 2 quarter turns more instead: all solutions of a cube are odd or all are even there, so 1 more would list nothing new. A list holds up to 2000 solutions, says how many there are of each length, and any of them can be chosen and replayed. **Stop** ends a list and keeps what it found, with the length up to which it is complete (through the module's cancel word, `cancel(solver.cancelHandle)`; without threads nothing can reach a running list, so it ends by itself after a minute).
+Two selectors under the field say what to search for. The first is how moves are counted: the half-turn metric, the [quarter-turn metric](#quarter-turn-metric), the [axial-turn metric](#axial-turn-metric) or [clockwise turns only](#clockwise-turns-only). The last three have tables of their own (h4 with base 10, 6 and 12, or h3 or h2 on smaller devices), prepared when first chosen and kept separately, so a browser used for all four keeps four tables (1.8 GiB on desktops). The second is which solutions to find: one shortest solution, [all shortest solutions](#all-solutions), or all of up to 1 or 2 moves more than the shortest. In quarter turns, clockwise only or not, it offers up to 2 more instead: all solutions of a cube are odd or all are even there, so 1 more would list nothing new. A list holds up to 2000 solutions, says how many there are of each length, and any of them can be chosen and replayed. **Stop** ends a list and keeps what it found, with the length up to which it is complete (through the module's cancel word, `cancel(solver.cancelHandle)`; without threads nothing can reach a running list, so it ends by itself after a minute).
 
-The page leaves out the rest of what the module can do: several cubes at once, a chosen thread count, other table sizes and loading a table file. Those are in the module's API (above) and in the command-line programs. In Bun with 8 threads on an 8-core Apple M2 (2026-11-16, single runs, nothing else running), QTM tables h3, h4 and h5 of base 10 took 85–91 s each to generate, against 14 s for HTM h4 base 8; QTM h4 base 11 was still generating after 7 minutes. On six random states they took 3.1–54 s (h3), 1.7–17 s (h4) and 0.6–15 s (h5) per state, against 1.9–6.9 s for HTM solves on HTM h4 base 8; a QTM solve on that HTM table took 47 s on the state the QTM h4 solved in 1.7 s.
+The page leaves out the rest of what the module can do: several cubes at once, a chosen thread count, other table sizes and loading a table file. Those are in the module's API (above) and in the command-line programs. In Bun with 8 threads on an 8-core Apple M2 (2026-11-16, single runs, nothing else running), QTM tables h3, h4 and h5 of base 10 took 85–91 s each to generate, against 14 s for HTM h4 base 8; QTM h4 base 11 was still generating after 7 minutes. On six random states they took 3.1–54 s (h3), 1.7–17 s (h4) and 0.6–15 s (h5) per state, against 1.9–6.9 s for HTM solves on HTM h4 base 8; a QTM solve on that HTM table took 47 s on the state the QTM h4 solved in 1.7 s. In the same setup (2026-12-29), CW tables h4 and h3 of base 12 took 8 s and 7 s to generate, and four random states 1.1–14 s (h4) and 1.2–49 s (h3) each. CW h4 of base 13 took 41 s, and the states 0.8–7.1 s; the page uses base 12 for the shorter wait.
 
 ### Tables
 
