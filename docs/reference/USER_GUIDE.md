@@ -104,7 +104,7 @@ Output is as in QTM, with `a` for ATM: a `solved` line ends with the ATM length,
 
 Every position has an ATM solution of at most 20 moves, since an HTM solution has at most that many. Searches and `--max-length` therefore go up to 20; the exact maximum is not known to this project, and is likely lower. The first 50 states of `testdata/random_state.txt` took 13 (eight), 14 (41) or 15 (one) axial turns.
 
-Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-28, single runs, not benchmarks): an ATM h7 (base 7, the `min` layout) was generated in 53 s, and `solve -c 1` on it took 58 ms per state on average over those 50 (65 M nodes per cube). The superflip took 11.6 s: 14 axial turns. (On a dense h7 it takes 0.06 s.) On an h3 (base 6, 232 MiB, generated in 17 s) with 4 threads of an 8-core Apple M2 shared with other work, 12 other random states took 2.3 s each.
+Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks): an ATM h7 (base 7, dense) was generated in 63 s (53 s with `--codes min`), and `solve -c 1` on it took 12 ms per state on average over those 50 (13 M nodes per cube). The superflip took 0.06 s: 14 axial turns. On an h3 (base 6, 232 MiB, generated in 8.5 s) with 4 threads of an 8-core Apple M2, 12 other random states took 0.12 s each.
 
 The ATM search (`src/atm.rs`) tries the 45 axial turns, not single faces. It was checked against brute force: lengths up to 7, all solutions up to 6 moves of short scrambles, and the tables of small bases.
 
