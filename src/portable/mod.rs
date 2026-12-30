@@ -37,11 +37,6 @@ mod v16_scalar;
 #[derive(Clone, Copy)]
 pub struct Aligned32(pub [u8; 32]);
 
-/// 64 bytes on one cache line.
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-pub struct Aligned64(pub [u8; 64]);
-
 /// One symmetry's edge-conjugation vectors in the x86 layout (as build.rs
 /// generates them; see `coord::edge_parts_sym`): the piece classes of T, the
 /// position permutation Tinv, and Tinv's eo by source position.
@@ -204,17 +199,6 @@ const fn map_halves<const N: usize>(table: &[Aligned32; N], index: bool) -> [Hal
     result
 }
 
-/// Times 3, for `HotTables::co_low_x3` and `co_high_x3`.
-const fn times3<const N: usize>(table: [u32; N]) -> [u32; N] {
-    let mut result = [0u32; N];
-    let mut i = 0;
-    while i < N {
-        result[i] = 3 * table[i];
-        i += 1;
-    }
-    result
-}
-
 pub static HOT_TABLES: HotTables = HotTables {
     moves: map_halves(&MOVES, true),
     move_orients: map_halves(&MOVE_ORIENTS, false),
@@ -238,29 +222,10 @@ pub static HOT_TABLES: HotTables = HotTables {
     sym_cube_inverses: map_halves(&SYM_CUBE_INVERSES, false),
     co_low: crate::coord::CO_LOW,
     co_high: crate::coord::CO_HIGH,
-    co_low_x3: times3(crate::coord::CO_LOW),
-    co_high_x3: times3(crate::coord::CO_HIGH),
-    tetrads_x3: {
-        // (Only masks of 4 corners occur; the others keep the 0xFF marker.)
-        let mut result = [0xFFu8; 256];
-        let mut i = 0;
-        while i < 256 {
-            if crate::coord::RANK8_CONST[i] != 0xFF {
-                result[i] = 3 * crate::coord::RANK8_CONST[i];
-            }
-            i += 1;
-        }
-        result
-    },
-    eslot_complement: {
-        let mut result = [0u16; 4096];
-        let mut mask = 0;
-        while mask < 4096 {
-            result[mask] = crate::coord::ESLOT_CONST[mask ^ 0xFFF];
-            mask += 1;
-        }
-        result
-    },
+    co_low_x3: crate::coord::CO_LOW_X3,
+    co_high_x3: crate::coord::CO_HIGH_X3,
+    tetrads_x3: crate::coord::TETRADS_X3,
+    eslot_complement: crate::coord::ESLOT_COMPLEMENT,
     rank8: crate::coord::RANK8_CONST,
     pext6: {
         let mut result = [[0u8; 64]; 64];
@@ -298,51 +263,11 @@ pub static HOT_TABLES: HotTables = HotTables {
     },
     stat_pairs: crate::lanes::STAT_PAIRS,
     qtm_keep: crate::lanes::QTM_KEEP,
-    qtm_cost: {
-        let mut result = [0u8; 18];
-        let mut mv = 0u8;
-        while mv < 18 {
-            result[mv as usize] = crate::metric::move_cost(true, mv);
-            mv += 1;
-        }
-        result
-    },
-    allowed_after: {
-        let mut result = [0u32; 18];
-        let mut mv = 0;
-        while mv < 18 {
-            result[mv] = crate::solver::ALLOWED_AFTER_CONST[mv / 3];
-            mv += 1;
-        }
-        result
-    },
-    move_kind: {
-        let mut result = [0u8; 18];
-        let mut mv = 0u8;
-        while mv < 18 {
-            result[mv as usize] = mv % 3;
-            mv += 1;
-        }
-        result
-    },
-    move_keep: {
-        let mut result = [0u32; 18];
-        let mut mv = 0;
-        while mv < 18 {
-            result[mv] = !(7 << (3 * (mv / 3)));
-            mv += 1;
-        }
-        result
-    },
-    x_move_mask: {
-        let mut result = [0u32; 18];
-        let mut mv = 0;
-        while mv < 18 {
-            result[mv] = if mv.is_multiple_of(3) { !0 } else { 0 };
-            mv += 1;
-        }
-        result
-    },
+    qtm_cost: crate::coord::BY_MOVE.qtm_cost,
+    allowed_after: crate::coord::BY_MOVE.allowed_after,
+    move_kind: crate::coord::BY_MOVE.kind,
+    move_keep: crate::coord::BY_MOVE.keep,
+    x_move_mask: crate::coord::BY_MOVE.x_mask,
 };
 
 /// A cube state: corners in `corners` (bytes 0..8), edges in `edges`

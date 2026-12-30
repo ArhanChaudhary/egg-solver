@@ -145,26 +145,6 @@ const fn unrank8_table() -> [u8; 70] {
     }
 }
 
-/// Base-3 value of `n` corner orientations given as 2-bit fields (as
-/// gathered by `pext`), times `scale`.
-const fn co_rank_table(scale: u16, n: usize) -> [u16; 256] {
-    let mut table = [0u16; 256];
-    let mut fields: u16 = 0;
-    while fields < (1 << (2 * n)) {
-        let mut rank = 0;
-        let mut power = 1;
-        let mut i = 0;
-        while i < n {
-            rank += ((fields >> (2 * i)) & 3) * power;
-            power *= 3;
-            i += 1;
-        }
-        table[fields as usize] = rank * scale;
-        fields += 1;
-    }
-    table
-}
-
 /// Compile-time copy of `ESLOT` (consts cannot read statics).
 pub(crate) const ESLOT_CONST: [u16; 4096] = ESLOT_TABLES.0;
 /// Compile-time copy of `RANK8`.
@@ -178,32 +158,100 @@ pub static RANK8: [u8; 256] = RANK8_CONST;
 /// Inverse of `RANK8`.
 pub static UNRANK8: [u8; 70] = unrank8_table();
 
-/// `co_rank_table` pre-multiplied by `N_CSEP` (saves a multiply on the
-/// cube -> cocsep data dependency chain; part of m1-micro's +2.2% at 48T).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "`N_CSEP` is 70 (no `try_from` in const fns)"
-)]
-const fn co_rank_table_x70(scale: u32, n: usize) -> [u32; 256] {
-    let ranks = co_rank_table(1, n);
-    let mut table = [0u32; 256];
+// ---------------------------------------------------------------------------
+// What the `HOT_TABLES` of both backends (`simd.rs`, `portable`) hold
+// ---------------------------------------------------------------------------
+
+/// Base-3 value of corner orientations given as 2-bit fields (as gathered by
+/// `pext`), the lowest one worth `unit`.
+const fn co_rank_table<const N: usize>(unit: u32) -> [u32; N] {
+    let mut table = [0; N];
     let mut i = 0;
-    while i < 256 {
-        table[i] = ranks[i] as u32 * scale * N_CSEP as u32;
+    while i < N {
+        let mut fields = i;
+        let mut value = unit;
+        while fields > 0 {
+            table[i] += (fields & 3) as u32 * value;
+            fields >>= 2;
+            value *= 3;
+        }
         i += 1;
     }
     table
 }
-/// cocsep part of the orientations of corners 0..4.
-pub(crate) const CO_LOW: [u32; 256] = co_rank_table_x70(1, 4);
-/// cocsep part of the orientations of corners 4..7 (3^4 times higher).
-pub(crate) const CO_HIGH: [u32; 64] = {
-    let full = co_rank_table_x70(81, 3);
-    let mut table = [0u32; 64];
+
+const fn times3<const N: usize>(mut table: [u32; N]) -> [u32; N] {
     let mut i = 0;
-    while i < 64 {
-        table[i] = full[i];
+    while i < N {
+        table[i] *= 3;
         i += 1;
+    }
+    table
+}
+
+/// cocsep part of the orientations of corners 0..4 (each step is worth
+/// `N_CSEP` tetrad ranks).
+pub(crate) const CO_LOW: [u32; 256] = co_rank_table(N_CSEP as u32);
+/// cocsep part of the orientations of corners 4..7 (3^4 times higher).
+pub(crate) const CO_HIGH: [u32; 64] = co_rank_table(81 * N_CSEP as u32);
+/// `CO_LOW`, `CO_HIGH` and `RANK8` times 3: the byte offset of a packed
+/// cocsep entry (`cocsep_x3`).
+pub(crate) const CO_LOW_X3: [u32; 256] = times3(CO_LOW);
+pub(crate) const CO_HIGH_X3: [u32; 64] = times3(CO_HIGH);
+pub(crate) const TETRADS_X3: [u8; 256] = {
+    let mut table = RANK8_CONST;
+    let mut i = 0;
+    while i < 256 {
+        // (Only masks of 4 corners occur; the others keep the 0xFF marker.)
+        if table[i] != 0xFF {
+            table[i] *= 3;
+        }
+        i += 1;
+    }
+    table
+};
+/// `ESLOT` indexed by the complement (in 12 bits) of the mask.
+pub(crate) const ESLOT_COMPLEMENT: [u16; 4096] = {
+    let mut table = [0; 4096];
+    let mut mask = 0;
+    while mask < 4096 {
+        table[mask] = ESLOT_CONST[mask ^ 0xFFF];
+        mask += 1;
+    }
+    table
+};
+
+/// Properties of each move that the searches look up.
+pub(crate) struct ByMove {
+    /// `mv % 3`.
+    pub(crate) kind: [u8; 18],
+    /// All moves but those of the move's face.
+    pub(crate) keep: [u32; 18],
+    /// All ones for the clockwise quarter turns, else 0.
+    pub(crate) x_mask: [u32; 18],
+    /// `metric::move_cost` in QTM.
+    pub(crate) qtm_cost: [u8; 18],
+    /// `solver::ALLOWED_AFTER` of the move's face.
+    pub(crate) allowed_after: [u32; 18],
+}
+
+pub(crate) const BY_MOVE: ByMove = {
+    let mut table = ByMove {
+        kind: [0; 18],
+        keep: [0; 18],
+        x_mask: [0; 18],
+        qtm_cost: [0; 18],
+        allowed_after: [0; 18],
+    };
+    let mut mv = 0u8;
+    while mv < 18 {
+        let (i, face) = (mv as usize, mv / 3);
+        table.kind[i] = mv % 3;
+        table.keep[i] = !(7 << (3 * face));
+        table.x_mask[i] = if mv.is_multiple_of(3) { !0 } else { 0 };
+        table.qtm_cost[i] = crate::metric::move_cost(true, mv);
+        table.allowed_after[i] = crate::solver::ALLOWED_AFTER_CONST[face as usize];
+        mv += 1;
     }
     table
 };
