@@ -94,12 +94,17 @@ impl Metric {
         }
     }
 
-    /// The metric named `name` (`htm`, `qtm`, `atm` or `cw`, any case).
+    /// The metric named `name` (`htm`, `qtm`, `atm` or `cw`, also called `ctm`,
+    /// the clockwise-turn metric; any case).
     #[must_use]
     pub fn parse(name: &str) -> Option<Metric> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("ctm") {
+            return Some(Metric::Cw);
+        }
         Metric::ALL
             .into_iter()
-            .find(|metric| metric.name().eq_ignore_ascii_case(name.trim()))
+            .find(|metric| metric.name().eq_ignore_ascii_case(name))
     }
 
     /// The suffix of a length in this metric, as in "18f", "22q",
