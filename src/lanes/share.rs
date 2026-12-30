@@ -160,12 +160,9 @@ pub type Done<'d> = dyn FnMut(usize, Option<Vec<u8>>, Stats, f64) + 'd;
 pub type AllDone<'d> = dyn Fn(usize, Solutions, Stats, f64) + Sync + 'd;
 
 /// A search for all solutions (`crate::solutions`) on a pool: what to
-/// list, the lists so far and where they go. Its workers have it
-/// (`Worker::all`); the pool's and the cubes' state is that of a search for
-/// one solution, whose types and code this mode leaves as they are. (A
-/// cube's list is touched when a solution is found, when an iteration ends
-/// and when the cube is reported: rarely. A B-tree, as `Collector`'s set:
-/// hash tables share code with those of the search for one solution.)
+/// list, the lists so far and where they go. (A cube's list is touched when
+/// a solution is found, when an iteration ends and when the cube is
+/// reported: rarely.)
 struct AllMode<'a> {
     options: Options<'a>,
     done: &'a AllDone<'a>,
@@ -173,34 +170,11 @@ struct AllMode<'a> {
     lists: Mutex<BTreeMap<usize, Collector>>,
 }
 
-/// What a worker keeps of its search for all solutions, by its `ALL`
-/// (`WorkerMode`): `ModeOf<true>` the `AllMode`, `ModeOf<false>` nothing,
-/// so that a worker for one solution is as without the mode, field for
-/// field.
-struct ModeOf<const ALL: bool>;
-
-/// See `ModeOf`.
-trait WorkerMode {
-    /// `Worker::all`.
-    type All<'w>: Copy;
-    /// The mode of a worker for all solutions.
-    fn mode(all: Self::All<'_>) -> Option<&AllMode<'_>>;
-}
-
-impl WorkerMode for ModeOf<false> {
-    type All<'w> = ();
-    #[inline(always)]
-    fn mode((): Self::All<'_>) -> Option<&AllMode<'_>> {
-        None
-    }
-}
-
-impl WorkerMode for ModeOf<true> {
-    type All<'w> = &'w AllMode<'w>;
-    #[inline(always)]
-    fn mode(all: Self::All<'_>) -> Option<&AllMode<'_>> {
-        Some(all)
-    }
+/// Where a worker's results go: `One` in a search for one solution of each
+/// cube, `All` (with `Worker`'s `ALL`) in one for all of them.
+enum Output<'w> {
+    One(&'w mut Done<'w>),
+    All(&'w AllMode<'w>),
 }
 
 /// What an iteration's jobs are sorted by.
@@ -992,29 +966,29 @@ impl<'a> Pool<'a> {
         mode: &AllMode,
     ) {
         let id = self.next_thread_id.fetch_add(1, Relaxed);
-        // (Never called: the lists go to `AllMode::done`.)
-        let mut done = |_: usize, _: Option<Vec<u8>>, _: Stats, _: f64| {};
-        let mut worker = Worker::<QTM, true> {
-            pool: self,
-            solver,
-            id,
-            done: &mut done,
-            lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
-            active_lanes: 0,
-            locals: Vec::new(),
-            bufs: Bufs::own(),
-            epoch: 0,
-            solved: 0,
-            split_wait: 0,
-            split_backoff: 0,
-            donate_wait: 0,
-            donate_backoff: 0,
-            counts: [0; NCOUNT],
-            all: mode,
-        };
+        let mut worker = Worker::<QTM, true>::new(self, solver, nlanes, id, Output::All(mode));
         worker.run(stop);
+        self.add_counts(&worker.counts);
+    }
+
+    /// The next thread's id. The first `WARM_BUFFERS` threads make the
+    /// buffers of a cube and of a staged build for later.
+    fn next_thread(&self) -> usize {
+        let id = self.next_thread_id.fetch_add(1, Relaxed);
+        if id < WARM_BUFFERS {
+            let inner = Inner::touched();
+            let mut bufs = Bufs::sized();
+            bufs.pooled = true;
+            self.spare.lock().push(inner);
+            self.bufs.lock().push(bufs);
+        }
+        id
+    }
+
+    /// Add a thread's event counters.
+    fn add_counts(&self, counts: &[u64; NCOUNT]) {
         let mut counters = self.counters.lock();
-        for (sum, count) in counters.iter_mut().zip(worker.counts) {
+        for (sum, count) in counters.iter_mut().zip(counts) {
             *sum += count;
         }
     }
@@ -1057,42 +1031,10 @@ impl<'a> Pool<'a> {
         stop: &AtomicBool,
         mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
     ) -> Stats {
-        let id = self.next_thread_id.fetch_add(1, Relaxed);
-        if id < WARM_BUFFERS {
-            let inner = Inner::touched();
-            let mut bufs = Bufs::sized();
-            bufs.pooled = true;
-            self.spare.lock().push(inner);
-            self.bufs.lock().push(bufs);
-        }
-        // (Built here, not by a `Worker::new`: that shrank this thread's
-        // stack frame by 320 bytes, with `rounds` unchanged, and took solve
-        // -c 1 on 17-move scrambles from 0.59 to 0.64 ms at 48T, depth-17
-        // states from 0.65 to 0.72 ms (r8, 4 paired holds).)
-        let mut worker = Worker::<QTM> {
-            pool: self,
-            solver,
-            id,
-            done: &mut done,
-            lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
-            active_lanes: 0,
-            locals: Vec::new(),
-            bufs: Bufs::own(),
-            epoch: 0,
-            solved: 0,
-            split_wait: 0,
-            split_backoff: 0,
-            donate_wait: 0,
-            donate_backoff: 0,
-            counts: [0; NCOUNT],
-            all: (),
-        };
+        let id = self.next_thread();
+        let mut worker = Worker::<QTM>::new(self, solver, nlanes, id, Output::One(&mut done));
         worker.run(stop);
-        let mut counters = self.counters.lock();
-        for (sum, count) in counters.iter_mut().zip(worker.counts) {
-            *sum += count;
-        }
-        drop(counters);
+        self.add_counts(&worker.counts);
         worker.work()
     }
 
@@ -1403,15 +1345,12 @@ enum AllStep {
 /// in QTM if `QTM`, for all solutions of each cube if `ALL`
 /// (`Pool::run_all`; the code for one solution is the same as without the
 /// parameter: `ALL` is a constant, its branches fold away).
-struct Worker<'w, 'a, const QTM: bool, const ALL: bool = false>
-where
-    ModeOf<ALL>: WorkerMode,
-{
+struct Worker<'w, 'a, const QTM: bool, const ALL: bool = false> {
     pool: &'w Pool<'a>,
     solver: &'w Solver<'w>,
     /// Mailbox index (none if beyond `Pool::nthreads`).
     id: usize,
-    done: &'w mut Done<'w>,
+    output: Output<'w>,
     /// The active lanes are `lanes[..active_lanes]`.
     lanes: Vec<SharedLane<QTM, ALL>>,
     active_lanes: usize,
@@ -1431,8 +1370,6 @@ where
     donate_backoff: u32,
     /// Event counters (`COUNT_NAMES`), summed into the pool's at the end.
     counts: [u64; NCOUNT],
-    /// With `ALL`: the search for all solutions (else nothing).
-    all: <ModeOf<ALL> as WorkerMode>::All<'w>,
 }
 
 /// Build the next iteration of `ctx` (the first one if `first`), with the
@@ -2759,14 +2696,42 @@ impl Worker<'_, '_, true> {
     }
 }
 
-impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL>
-where
-    ModeOf<ALL>: WorkerMode,
-{
-    /// (All solutions.) The worker's mode; `None` for one solution.
+impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
+    /// A worker of `pool` with `nlanes` lanes (at least one).
+    // (Inlined: the frame of the function that runs it is the worker's.)
     #[inline(always)]
+    fn new(
+        pool: &'w Pool<'a>,
+        solver: &'w Solver<'w>,
+        nlanes: usize,
+        id: usize,
+        output: Output<'w>,
+    ) -> Self {
+        Worker {
+            pool,
+            solver,
+            id,
+            output,
+            lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
+            active_lanes: 0,
+            locals: Vec::new(),
+            bufs: Bufs::own(),
+            epoch: 0,
+            solved: 0,
+            split_wait: 0,
+            split_backoff: 0,
+            donate_wait: 0,
+            donate_backoff: 0,
+            counts: [0; NCOUNT],
+        }
+    }
+
+    /// (All solutions.) The worker's mode; `None` for one solution.
     fn mode(&self) -> Option<&'w AllMode<'w>> {
-        <ModeOf<ALL> as WorkerMode>::mode(self.all)
+        match self.output {
+            Output::All(mode) => Some(mode),
+            Output::One(_) => None,
+        }
     }
 
     /// The round loop of this worker's metric: `rounds` of
@@ -3707,7 +3672,14 @@ where
                 self.report_all(&ctx, stats, seconds);
                 return;
             }
-            (self.done)(ctx.index, solution, stats, seconds);
+            self.done(ctx.index, solution, stats, seconds);
+        }
+    }
+
+    /// (One solution.) Report a cube's result (see `Done`).
+    fn done(&mut self, index: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64) {
+        if let Output::One(done) = &mut self.output {
+            done(index, solution, stats, seconds);
         }
     }
 
@@ -3844,7 +3816,7 @@ where
                     }
                     continue;
                 }
-                (self.done)(index, Some(vec![]), Stats::default(), 0.0);
+                self.done(index, Some(vec![]), Stats::default(), 0.0);
                 continue;
             }
             let root_inverse = root.inverse();
@@ -4399,32 +4371,8 @@ impl Pool<'_> {
         stop: &AtomicBool,
         mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
     ) {
-        let id = self.next_thread_id.fetch_add(1, Relaxed);
-        if id < WARM_BUFFERS {
-            let inner = Inner::touched();
-            let mut bufs = Bufs::sized();
-            bufs.pooled = true;
-            self.spare.lock().push(inner);
-            self.bufs.lock().push(bufs);
-        }
-        let worker = Worker::<QTM> {
-            pool: self,
-            solver,
-            id,
-            done: &mut done,
-            lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
-            active_lanes: 0,
-            locals: Vec::new(),
-            bufs: Bufs::own(),
-            epoch: 0,
-            solved: 0,
-            split_wait: 0,
-            split_backoff: 0,
-            donate_wait: 0,
-            donate_backoff: 0,
-            counts: [0; NCOUNT],
-            all: (),
-        };
+        let id = self.next_thread();
+        let worker = Worker::<QTM>::new(self, solver, nlanes, id, Output::One(&mut done));
         // The worker in a page-aligned slot of this frame (realigned to a
         // page), its loops' frames `WORKER_DEPTH` deeper.
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -4445,10 +4393,7 @@ impl Pool<'_> {
             worker.run(stop);
             worker.counts
         };
-        let mut counters = self.counters.lock();
-        for (sum, count) in counters.iter_mut().zip(counts) {
-            *sum += count;
-        }
+        self.add_counts(&counts);
     }
 }
 
@@ -5279,35 +5224,6 @@ mod tests {
         assert_eq!(inner.feasible, first + want.iter().filter(|w| !w.0).count());
     }
 
-    /// Thread `id` of `pool` with `nlanes` lanes, driven by hand (as
-    /// `Pool::run` makes them).
-    fn hand_worker<'w, 'a>(
-        pool: &'w Pool<'a>,
-        solver: &'w Solver<'w>,
-        id: usize,
-        nlanes: usize,
-        done: &'w mut Done<'w>,
-    ) -> Worker<'w, 'a, false> {
-        Worker {
-            pool,
-            solver,
-            id,
-            done,
-            lanes: (0..nlanes).map(|_| SharedLane::new()).collect(),
-            active_lanes: 0,
-            locals: Vec::new(),
-            bufs: Bufs::own(),
-            epoch: 0,
-            solved: 0,
-            split_wait: 0,
-            split_backoff: 0,
-            donate_wait: 0,
-            donate_backoff: 0,
-            counts: [0; NCOUNT],
-            all: (),
-        }
-    }
-
     /// A cube whose first build is a first pass of at least 3 phases (with
     /// the tiny search of the tests above).
     fn first_pass_cube(solver: &Solver) -> CubieCube {
@@ -5380,8 +5296,8 @@ mod tests {
         let reported = Mutex::new(Vec::new());
         let mut report = |i, solution, _, _| reported.lock().push((i, solution));
         let mut report_too = |i, solution, _, _| reported.lock().push((i, solution));
-        let mut first = hand_worker(&pool, &solver, 0, 2, &mut report);
-        let mut second = hand_worker(&pool, &solver, 1, 2, &mut report_too);
+        let mut first = Worker::<false>::new(&pool, &solver, 2, 0, Output::One(&mut report));
+        let mut second = Worker::<false>::new(&pool, &solver, 2, 1, Output::One(&mut report_too));
         // The first worker runs an entry of phase 0, ...
         assert!(first.fresh(0));
         first.active_lanes = 1;
@@ -5437,7 +5353,7 @@ mod tests {
         let get = |i: usize| (i == 0).then_some(cube);
         let pool = Pool::new(&get, 1, 2);
         let mut report = |_, _, _, _| {};
-        let mut worker = hand_worker(&pool, &solver, 0, 1, &mut report);
+        let mut worker = Worker::<false>::new(&pool, &solver, 1, 0, Output::One(&mut report));
         assert!(worker.fresh(0));
         worker.active_lanes = 1;
         let slot = worker.lanes[0].slot;
