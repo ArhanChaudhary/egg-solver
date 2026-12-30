@@ -222,7 +222,10 @@ fn parse_base(text: &str) -> Result<Base, String> {
         "auto" => Ok(Base::Auto),
         _ => match text.parse::<u8>() {
             Ok(base @ 0..=generator_table::MAX_BASE) => Ok(Base::Fixed(base)),
-            _ => Err("expected 0..12 (0..16 with --metric cw) or auto".to_string()),
+            _ => Err(
+                "expected 0..12 (0..16 with --metric cw, 0..200 with --generators) or auto"
+                    .to_string(),
+            ),
         },
     }
 }

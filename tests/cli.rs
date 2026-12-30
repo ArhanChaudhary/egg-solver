@@ -1158,6 +1158,200 @@ fn cw_metric() {
     }
 }
 
+/// The options of `solve` and `gen` for the generators U L and F R B, which
+/// generate the whole cube group.
+const TWO: [&str; 2] = ["--generators", "U L, F R B"];
+
+/// The tables of `TWO` that `gen` makes, by metric.
+fn two_generators_table(metric: &str) -> String {
+    let path = scratch_file(&format!("two-{metric}"));
+    let args = ["1", "auto", &path, "-t", "4", "--metric", metric];
+    let out = run(GEN, &[&args, &TWO[..]].concat(), "");
+    ok(&out);
+    let log = text(&out.stderr);
+    assert!(
+        log.contains("(U L) of order 105, (F R B) of order 90"),
+        "{log}"
+    );
+    assert!(log.contains("\ngenerated in "), "{log}");
+    path
+}
+
+/// `--generators`: `gen` makes a table for them, which `gen check` takes, and
+/// `solve` solves with them, in a batch and with `--fast`, as text and as JSON.
+#[test]
+fn generators() {
+    let table = two_generators_table("qtm");
+    let checked = ok(&run(GEN, &["check", &table], ""));
+    assert!(
+        checked.ends_with("for the generators U L, F R B (qtm)\nok\n"),
+        "{checked}"
+    );
+    let on_table = ["--table", &table, "--metric", "qtm", "-t", "2"];
+    let solve =
+        |more: &[&str], stdin: &str| run(SOLVE, &[&on_table, &TWO[..], more].concat(), stdin);
+    // (With groups and counts in the scrambles, and without.)
+    let cubes = "U L U L F R B\n(U L)3 (F R B)' U L\n\nU L B' R' F' U L U L\n";
+    let solutions = [
+        "(F R B)' (U L)2'",
+        "(U L)' (F R B) (U L)3'",
+        "(U L)2' (F R B) (U L)'",
+    ];
+    let lengths = [3, 5, 4];
+    let output = ok(&solve(&[], cubes));
+    let mut rows: Vec<&str> = output.lines().collect();
+    let total = "total 3 cubes wall # wall/cube # nodes/cube # threads 2 lanes 8 concurrency 0 \
+                 metric qtm";
+    assert!(matches(rows.pop().unwrap(), total), "{output}");
+    rows.sort_unstable();
+    for (i, row) in rows.iter().enumerate() {
+        let (length, solution) = (lengths[i], solutions[i]);
+        let pattern = format!("solved {i} {length} # # {solution} ({length}q)");
+        assert!(matches(row, &pattern), "{output}");
+    }
+    let mut lines = json_lines(&solve(&["--json"], cubes));
+    assert_eq!(lines.pop().unwrap()["generators"], "U L, F R B");
+    lines.sort_unstable_by_key(|line| line["index"].as_u64());
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line["moves"], solutions[i]);
+        assert_eq!(line["length"], lengths[i]);
+        assert_eq!(line["ok"], true);
+    }
+    assert_eq!(lines[0]["turns"], "B' R' F' L' U' L' U'");
+    check_lines(
+        &ok(&solve(&["--fast", "(U L)'"], "")),
+        &[
+            &format!("table    {table}"),
+            "generators U L, F R B",
+            "threads  2 (all on this one cube)",
+            "scramble (U L)'",
+            "solution (U L)",
+            "turns    U L",
+            "length   1q (quarter-turn metric; optimal, verified)",
+            "time     # ms   *",
+        ],
+    );
+    let found = json(&solve(&["--fast", "--json", "--plus", "2", "(U L)'"], ""));
+    assert_eq!(found["generators"], "U L, F R B");
+    assert_eq!(found["max_length"], 3);
+    assert_eq!(found["solutions"][0]["moves"], "(U L)");
+    assert_eq!(found["solutions"][0]["turns"], "U L");
+}
+
+/// The three metrics on the moves of one generator, of order 105: an inverse
+/// is one move in QTM and HTM, and 104 moves in CTM. So few positions need no
+/// table.
+#[test]
+fn generators_of_a_small_group() {
+    let solve = |metric: &str, scramble: &str| {
+        let one = [
+            "--fast",
+            "--json",
+            "--generators",
+            "U L",
+            "--metric",
+            metric,
+        ];
+        json(&run(SOLVE, &[&one, &[scramble][..]].concat(), ""))
+    };
+    for (metric, scramble, solution, length) in [
+        ("ctm", "U L", "(U L)104", 104),
+        ("cw", "(U L)'", "(U L)", 1),
+        ("qtm", "U L", "(U L)'", 1),
+        ("qtm", "(U L)10", "(U L)10'", 10),
+        ("htm", "(U L)10", "(U L)10'", 1),
+        ("htm", "(U L)105", "", 0),
+    ] {
+        let found = solve(metric, scramble);
+        assert_eq!(found["solution"], solution, "{metric} {scramble}");
+        assert_eq!(found["length"], length, "{metric} {scramble}");
+        assert_eq!(found["table"], Value::Null);
+    }
+    let two = ["--generators", "U2, R2", "--metric", "qtm", "--all-optimal"];
+    let output = ok(&run(SOLVE, &two, "U2 R2 U2 R2 U2 R2\nU2\n"));
+    let (lists, _) = parse_lists(&output, 2);
+    let text = |length: usize, moves: &str| (length, moves.to_string());
+    let three_each = ["U2 R2 U2 R2 U2 R2", "R2 U2 R2 U2 R2 U2"].map(|moves| text(6, moves));
+    assert_eq!(listed(&lists), [&three_each[..], &[text(1, "U2")]]);
+}
+
+/// The turns of the six faces as generators are solved as without
+/// `--generators`, on the same tables, and `gen` makes those.
+#[test]
+fn generators_that_are_the_six_faces() {
+    let faces = ["--generators", "R', U, D, L, F, (B)"];
+    let args = [h0(), "-t", "2", "-c", "1"];
+    let plain = run(SOLVE, &args, SCRAMBLES);
+    let named = run(SOLVE, &[&args, &faces[..]].concat(), SCRAMBLES);
+    assert_eq!(lengths_of(&ok(&named)), lengths_of(&ok(&plain)));
+    // (Groups are read all the same.)
+    let grouped = run(SOLVE, &[&args, &faces[..]].concat(), "(R U)2\n");
+    let line = "solved 0 4 # # U' R' U' R'";
+    let output = ok(&grouped);
+    assert!(matches(output.lines().next().unwrap(), line), "{output}");
+    let path = scratch_file("six-faces");
+    ok(&run(
+        GEN,
+        &[&["0", "8", &path, "-t", "4"], &faces[..]].concat(),
+        "",
+    ));
+    assert!(std::fs::read(&path).unwrap() == std::fs::read(h0()).unwrap());
+}
+
+/// What does not go with `--generators` is refused, with what to do instead.
+#[test]
+fn generators_refused() {
+    let qtm = ["--metric", "qtm"];
+    let table = scratch_file("no-table");
+    let make = |more: &[&str]| run(GEN, &[&["1", "auto", &table], more].concat(), "");
+    let atm = ["--metric", "atm"];
+    check_refused(&make(&[&TWO, &atm[..]].concat()), "no axial-turn metric");
+    check_refused(
+        &make(&["--generators", "U L, M2"]),
+        "`M` (character 1) is not a move",
+    );
+    check_refused(
+        &make(&["--generators", "U2, R2"]),
+        "reach only 12 positions",
+    );
+    check_refused(
+        &make(&[&TWO, &["--parts", "2"][..]].concat()),
+        "goes with none of --parts",
+    );
+    let solve = |more: &[&str], stdin: &str| run(SOLVE, &[more, &TWO, &qtm].concat(), stdin);
+    check_refused(
+        &solve(&[], "U\n"),
+        "make one with `gen --generators \"U L, F R B\"",
+    );
+    check_refused(&solve(&[h0()], "U\n"), "is no table of generators");
+    check_refused(
+        &solve(&[h0(), "--shm"], "U\n"),
+        "have no shared memory segments",
+    );
+    check_refused(&solve(&[h0(), "--max-length", "251"], "U\n"), "at most 250");
+    let two = two_generators_table("ctm");
+    check_refused(
+        &solve(&[&two], "U\n"),
+        "for --generators \"U L, F R B\" --metric cw",
+    );
+    let face_turns = run(SOLVE, &[&two], "U\n");
+    check_refused(&face_turns, "use --generators \"U L, F R B\" --metric cw");
+    let small = ["--generators", "U L", "--metric", "htm"];
+    let unsolvable = run(SOLVE, &small, "U L\nR\n");
+    check_refused(
+        &unsolvable,
+        "line 2: \"R\" cannot be solved with these generators",
+    );
+    // (A damaged table is found out by `gen check`.)
+    let mut bytes = std::fs::read(&two).unwrap();
+    bytes[1000] ^= 1;
+    let damaged = scratch_file("two-damaged");
+    std::fs::write(&damaged, bytes).unwrap();
+    let out = run(GEN, &["check", &damaged], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("MISMATCH checksum"));
+}
+
 /// A cube's list in `solve`'s text output with `--all-optimal`, `--plus` or
 /// `--max-length`.
 #[derive(Clone, Default)]
