@@ -35,6 +35,7 @@
 //! `Solver::solve` lead here for a solver of CW. A solution is written as
 //! clockwise quarter turns, in canonical order (`Metric::write`).
 
+mod batch;
 pub(crate) mod lane;
 mod reference;
 

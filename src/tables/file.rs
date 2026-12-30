@@ -724,10 +724,10 @@ pub fn save_tuned_lanes(table: &str, best: &[(TuneMode, usize, usize)]) -> std::
 /// stream`'s search, where 40 lanes were up to 10% faster than 24 on h7:
 /// its lanes are smaller than the work-sharing mode's.)
 ///
-/// In CW `lanes::DEFAULT_LANES_CW`, 8: a lane has up to six loads under way
-/// there. On h7, `-c 1`, seconds per cube with 4, 8, 16, 24 lanes: 0.341,
-/// 0.334, 0.359, 0.367 on Zen 5 (16 threads, 20 random cubes), 2.04, 2.25,
-/// 2.40, 2.30 on a Xeon X5650 (24 threads, 6 cubes).
+/// In CW `lanes::DEFAULT_LANES_CW`, 16: the lookups of 8 lanes are made
+/// together (`cw::batch`), up to six a lane, and read right away if there are
+/// no others. On h7, `-c 1`, 20 random cubes on Zen 5 (16 threads), seconds
+/// per cube with 8, 16, 24 lanes: 0.391, 0.332, 0.340.
 #[must_use]
 pub fn untuned_lanes(metric: Metric) -> usize {
     match metric {
