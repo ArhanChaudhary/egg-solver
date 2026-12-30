@@ -3041,7 +3041,7 @@ where
             // SAFETY: `i < lanes.len()` (an active lane, or the first idle
             // one in `fill_idle`).
             let lane = unsafe { &mut self.lanes.get_unchecked_mut(i).lane };
-            let mut found = match lane.advance_cold(self.solver) {
+            let mut found = match lane.advance_after(self.solver, 0) {
                 Step::Pending => return true,
                 step => matches!(step, Step::Found),
             };
@@ -3098,7 +3098,7 @@ where
             }
             // SAFETY: `i < lanes.len()` (see `restart`).
             let lane = unsafe { &mut self.lanes.get_unchecked_mut(i).lane };
-            match lane.advance_cold(self.solver) {
+            match lane.advance_after(self.solver, 0) {
                 Step::Pending => return AllStep::Pending,
                 Step::Found => {}
                 Step::JobDone | Step::Unsolved => return AllStep::JobDone,

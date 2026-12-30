@@ -51,7 +51,7 @@ use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::{move_cost, Metric};
 use crate::simd::{Cube, HOT_TABLES};
 use crate::solver::{
-    Solver, Stats, ALLOWED_AFTER, ALL_MOVES, MAX_TARGET, MAX_TARGET_QTM, QUARTER_TURNS,
+    useful_moves, Solver, Stats, ALLOWED_AFTER, ALL_MOVES, MAX_TARGET, MAX_TARGET_QTM,
 };
 use crate::symstart::SymFilter;
 
@@ -79,25 +79,21 @@ const fn max_target(qtm: bool) -> u8 {
     }
 }
 
+/// The largest bound a lookup can give (`Solver::max_value`).
+#[inline(always)]
+fn max_value<const QTM: bool>(solver: &Solver) -> u8 {
+    if QTM {
+        solver.max_value
+    } else {
+        solver.base + 3
+    }
+}
+
 /// The step between targets: 2 in QTM (they keep the parity of the cube's
 /// corner permutation), else 1.
 #[inline(always)]
 const fn target_step(qtm: bool) -> u8 {
     1 + qtm as u8
-}
-
-/// Whether half turns on one side are left out, the other side's bound
-/// being `bound` with `remaining` moves left after the move: HTM when the
-/// bound is tight (`bound == remaining`; it is at most `remaining`), QTM
-/// when it is within one (a half turn costs two moves and keeps the other
-/// side's bound).
-#[inline(always)]
-fn tight<const QTM: bool>(bound: u8, remaining: u8) -> bool {
-    if QTM {
-        bound + 1 >= remaining
-    } else {
-        bound == remaining
-    }
 }
 
 /// QTM sibling pruning: the later same-face siblings of the child of move
@@ -138,6 +134,24 @@ pub(crate) const QTM_KEEP: [[u32; 4]; 18] = {
     }
     table
 };
+
+/// The moves that stay in `todo` at a node with `remaining` moves left, a
+/// lower bound `value` on the child of move `mv` being known (see
+/// `Lane::note`).
+///
+/// # Safety
+/// `mv < 18`.
+#[inline(always)]
+unsafe fn kept_siblings<const QTM: bool>(mv: usize, value: u8, remaining: u8) -> u32 {
+    if QTM {
+        // SAFETY: the caller's contract.
+        unsafe { qtm_keep(mv, value, remaining) }
+    } else {
+        // SAFETY: the caller's contract.
+        let face_keep = unsafe { *HOT_TABLES.move_keep.get_unchecked(mv) };
+        std::hint::select_unpredictable(value > remaining, face_keep, !0)
+    }
+}
 
 /// `move_cost` of move `mv` by table (no division).
 ///
@@ -1144,7 +1158,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // job. (The writes below go through a raw pointer, after which
             // the length would be reloaded and checked.)
             let order = unsafe { self.run_state.child_orders.get_unchecked(job) };
-            let remaining = unsafe { self.side_moves_unchecked(job) } & !done_now(order, tag);
+            let remaining =
+                moves_after(unsafe { self.jobs.get_unchecked(job) }) & !done_now(order, tag);
             if remaining != 0 {
                 // The job's best code of all its children, not only of those
                 // left (-0.5% nodes on 20K random and 33K depth-18 cubes, c8).
@@ -1175,22 +1190,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.run_state.run_pos = 0;
     }
 
-    /// The root children of job `job` in a split iteration (normal side).
-    #[inline(always)]
-    fn side_moves(&self, job: usize) -> u32 {
-        moves_after(&self.jobs[job])
-    }
-
-    /// `side_moves` without the bounds check.
-    ///
-    /// # Safety
-    /// `job < self.jobs.len()`.
-    #[inline(always)]
-    unsafe fn side_moves_unchecked(&self, job: usize) -> u32 {
-        // SAFETY: the caller's contract.
-        moves_after(unsafe { self.jobs.get_unchecked(job) })
-    }
-
     /// Whether every child of every feasible job root was run in this
     /// iteration (split iterations; for debug assertions at their end).
     fn iteration_covered(&self) -> bool {
@@ -1198,9 +1197,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             return true;
         }
         let tag = u32::from(self.target) << 24;
-        (0..self.run_state.child_orders.len()).all(|job| {
-            self.side_moves(job) & !done_now(&self.run_state.child_orders[job], tag) == 0
-        })
+        let orders = &self.run_state.child_orders;
+        (self.jobs.iter().zip(orders))
+            .all(|(job, order)| moves_after(job) & !done_now(order, tag) == 0)
     }
 
     /// Record the run just finished: the job's statistic, and when the jobs
@@ -1223,7 +1222,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // the mid-ranked children instead of last (with the rest key of
             // `build_rest`: -1.0% nodes on 20K random and 33K depth-18
             // cubes, +0.6% at 48T, 1T within noise when added, c8).
-            let allowed = unsafe { self.side_moves_unchecked(job) };
+            let allowed = moves_after(unsafe { self.jobs.get_unchecked(job) });
             // (A QTM root on the inverse side, `normal_root`: its statistics
             // and twin values are of inverse-side moves.)
             let inverse_root = QTM && !root.normal;
@@ -1330,7 +1329,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             debug_assert!(job_index < self.run_state.child_orders.len());
             let order = *unsafe { self.run_state.child_orders.get_unchecked(job_index) };
             let done = done_now(&order, tag);
-            let allowed = unsafe { self.side_moves_unchecked(job_index) };
+            let allowed = moves_after(unsafe { self.jobs.get_unchecked(job_index) });
             let mut children;
             if mv == RUN_ALL {
                 children = allowed & !done;
@@ -1362,7 +1361,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 continue;
             }
             // Tight bounds leave out half turns, as in `setup_job`.
-            let (normal_moves, inverse_moves) = root_moves::<QTM>(&job, allowed, remaining_depth);
+            let bounds = (job.normal_bound, job.inverse_bound);
+            let (normal_moves, inverse_moves) =
+                useful_moves::<QTM>((allowed, ALL_MOVES), bounds, remaining_depth);
             let (cube, inverse) = self.job_cubes(&job);
             self.child_stats = [0.0; 18];
             self.run_state.current_job = job_index;
@@ -1461,8 +1462,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             }
             self.run_state.current_job = self.job_pos;
             self.run_state.current_children = ALL_MOVES;
+            let bounds = (job.normal_bound, job.inverse_bound);
             let (normal_moves, inverse_moves) =
-                root_moves::<QTM>(&job, moves_after(&job), remaining_depth);
+                useful_moves::<QTM>((moves_after(&job), ALL_MOVES), bounds, remaining_depth);
             self.depth = 0;
             self.stack[0] = if self.run_state.full
                 && normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth)
@@ -1532,14 +1534,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         if job.len > 0 && cube.is_solved() {
             return false;
         }
-        let mut normal_moves = moves_after(job);
-        let mut inverse_moves = ALL_MOVES;
-        if tight::<QTM>(job.inverse_bound, remaining_depth) {
-            normal_moves &= QUARTER_TURNS;
-        }
-        if tight::<QTM>(job.normal_bound, remaining_depth) {
-            inverse_moves &= QUARTER_TURNS;
-        }
+        let bounds = (job.normal_bound, job.inverse_bound);
+        let (normal_moves, inverse_moves) =
+            useful_moves::<QTM>((moves_after(job), ALL_MOVES), bounds, remaining_depth);
         // SAFETY: the caller's contract; the slot is not one of the cube's
         // jobs (`job` is a shared reference, `self` an exclusive one).
         unsafe { std::ptr::copy_nonoverlapping(job, self.jobs.as_mut_ptr(), 1) };
@@ -1584,11 +1581,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     )]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
     fn advance(&mut self, solver: &Solver, mut learned: u8) -> Step {
-        let max_value = if QTM {
-            solver.max_value
-        } else {
-            solver.base + 3
-        };
+        let max_value = max_value::<QTM>(solver);
         let mut depth = self.depth;
         // SAFETY (every `get_unchecked(depth)` of `stack` below): the depth
         // stays below the target, and `start_iteration` asserts that the
@@ -1632,19 +1625,9 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 let bound = learned.saturating_sub(1);
                 // SAFETY: moves are below 18.
                 learned = unsafe { learned_from::<QTM>(mv, bound) };
-                let keep = if QTM {
-                    // (See `note_value_qtm`.)
-                    // SAFETY: moves are below 18.
-                    unsafe { qtm_keep(usize::from(mv), bound, parent.remaining_depth) }
-                } else {
-                    // Sibling-face pruning on the child's bound (see
-                    // `note_value`), with the face's mask by move (no
-                    // division; part of m7's µop stack: +1.5% at 1T averaged
-                    // over code offsets, even at 48T).
-                    // SAFETY: moves are below 18.
-                    let face_keep = unsafe { *HOT_TABLES.move_keep.get_unchecked(usize::from(mv)) };
-                    std::hint::select_unpredictable(bound > parent.remaining_depth, face_keep, !0)
-                };
+                // SAFETY: moves are below 18.
+                let keep =
+                    unsafe { kept_siblings::<QTM>(usize::from(mv), bound, parent.remaining_depth) };
                 remaining_depth = parent.remaining_depth;
                 todo = parent.todo & keep;
                 parent.todo = todo;
@@ -1795,58 +1778,30 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         false
     }
 
-    /// Record a value learned for the child of move `mv` of the top node.
+    /// Note a lower bound `value` for the child of move `mv` of the top node:
+    /// the same-face siblings that it prunes are dropped from `todo`. Returns
+    /// what it says about the node (`learned_from`).
     ///
-    /// Sibling-face pruning: if `value > remaining_depth`, the face's other
-    /// children are at least `value - 1 > remaining_depth - 1` away and are
-    /// dropped from `todo`. (Only `value` matters, not the face's earlier
-    /// values: they were all at most `remaining_depth`, else the face would
-    /// have been dropped before this child was generated; and nothing is
-    /// learned on a face after it is dropped.) (Dropping the per-face
-    /// maxima for this: +2.6% at 48T, +1.0% at 1T when added; the face cut as
-    /// a select of a table's mask: part of m6's small-tables patch, +1.4% at 1T and
-    /// -0.1% at 48T; both m6-micro.)
-    #[inline(always)]
-    fn note_value(&mut self, mv: usize, value: u8) {
-        // SAFETY: the depth is below MAXD (see `advance`); moves are below
-        // 18.
-        let (node, face_keep) = unsafe {
-            (
-                self.stack.get_unchecked_mut(self.depth),
-                *HOT_TABLES.move_keep.get_unchecked(mv),
-            )
-        };
-        node.todo &= std::hint::select_unpredictable(value > node.remaining_depth, face_keep, !0);
-    }
-
-    /// `note_value` in QTM, for the child of move `mv`: the later same-face
-    /// siblings that `value` prunes are dropped (`qtm_keep`).
-    #[inline(always)]
-    fn note_value_qtm(&mut self, mv: usize, value: u8) {
-        // SAFETY: the depth is below MAXD (see `advance`).
-        let node = unsafe { self.stack.get_unchecked_mut(self.depth) };
-        // SAFETY: `mv` is a move, below 18.
-        node.todo &= unsafe { qtm_keep(mv, value, node.remaining_depth) };
-    }
-
-    /// `note_value`, or `note_value_qtm` in QTM, for the child of move `mv`.
-    /// Returns what it says about the node (`learned_from`).
+    /// In HTM, with `value > remaining_depth` the face's other children are at
+    /// least `value - 1 > remaining_depth - 1` away. (Only `value` matters,
+    /// not the face's earlier values: with one of them above
+    /// `remaining_depth` the face would have been dropped before this child
+    /// was generated.) In QTM see `qtm_keep`.
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
     fn note(&mut self, mv: usize, value: u8) -> u8 {
-        if QTM {
-            self.note_value_qtm(mv, value);
-        } else {
-            self.note_value(mv, value);
-        }
+        // SAFETY: the depth is below MAXD (see `advance`).
+        let node = unsafe { self.stack.get_unchecked_mut(self.depth) };
         // SAFETY: `mv` is a move, below 18.
+        node.todo &= unsafe { kept_siblings::<QTM>(mv, value, node.remaining_depth) };
+        // SAFETY: as above.
         unsafe { learned_from::<QTM>(mv as u8, value) }
     }
 
     /// `note` for an X child `mv` that its other-side `value` pruned (`value`
     /// is at least the node's `remaining_depth`). The X' sibling shares the
     /// value (its twin value) and is pruned too. X2 is pruned in HTM as in
-    /// `note_value`; in QTM always, by its distance from X (`qtm_siblings`).
+    /// `note`; in QTM always, by its distance from X (`qtm_keep`).
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
     fn note_pruned_x(&mut self, mv: usize, value: u8) -> u8 {
@@ -1875,7 +1830,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     #[inline(always)]
     fn resolve_other(&mut self, other_bound: u8, solver: &Solver) -> Option<u8> {
         // SAFETY: see `advance`. (A hint, not `get_unchecked` at the two
-        // indexes below: the facts also reach the inlined `note_value` and
+        // indexes below: the facts also reach the inlined `note` and
         // `note_pruned_x`; with `get_unchecked` here the share loop had 39 more
         // instructions and 9 more stack operands, the stream loop 11 and 5.)
         unsafe {
@@ -1937,12 +1892,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.push_advance(moved_bound, other_bound, solver)
     }
 
-    /// `advance_after` with nothing learned.
-    #[inline(always)]
-    fn advance_cold(&mut self, solver: &Solver) -> Step {
-        self.advance_after(solver, 0)
-    }
-
     /// `advance` out of line, for rare paths (and a lane's first lookup; no
     /// idle phase: part of p5-sched's +3.2% at 48T, +1.6% at 1T).
     #[inline(never)]
@@ -1977,15 +1926,10 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let child_remaining = node.remaining_depth.wrapping_sub(1);
         // (Rare kinds as in `advance`: `child_remaining` 0 or above the
         // largest table value.)
-        let max_value = if QTM {
-            solver.max_value
-        } else {
-            solver.base + 3
-        };
-        if todo == 0 || child_remaining.wrapping_sub(1) >= max_value {
+        if todo == 0 || child_remaining.wrapping_sub(1) >= max_value::<QTM>(solver) {
             // SAFETY: the child's depth is at most the target, below MAXD.
             unsafe { *self.stack.get_unchecked_mut(self.depth) = node };
-            return self.advance_cold(solver);
+            return self.advance_after(solver, 0);
         }
         // (Below 18: move masks are subsets of ALL_MOVES.)
         let mv = todo.trailing_zeros() as usize;
@@ -2042,18 +1986,16 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let parent_normal = parent.normal;
         // Allowed moves on the moved side and on the other side.
         // SAFETY: the pending move is below 18.
-        let mut moved_moves = unsafe {
+        let allowed = unsafe {
             *HOT_TABLES
                 .allowed_after
                 .get_unchecked(usize::from(self.pending_move))
         };
-        let mut other_side_moves = parent.other_moves;
-        if tight::<QTM>(other_bound, child_remaining) {
-            moved_moves &= QUARTER_TURNS;
-        }
-        if tight::<QTM>(moved_bound, child_remaining) {
-            other_side_moves &= QUARTER_TURNS;
-        }
+        let (moved_moves, other_side_moves) = useful_moves::<QTM>(
+            (allowed, parent.other_moves),
+            (moved_bound, other_bound),
+            child_remaining,
+        );
         // Whether the child generates its children on the moved side, as
         // `make_node` chooses (fewer moves; ties go to the normal cube; with
         // one move left the normal cube, with the moves allowed on both
@@ -2084,33 +2026,17 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         };
         #[cfg(debug_assertions)]
         {
-            let allowed = HOT_TABLES.allowed_after[usize::from(self.pending_move)];
-            let (cube, inverse, normal_bound, inverse_bound, mut normal_moves, mut inverse_moves) =
-                if parent_normal {
-                    (
-                        moved,
-                        other,
-                        moved_bound,
-                        other_bound,
-                        allowed,
-                        parent.other_moves,
-                    )
+            /// The values of the normal and the inverse side.
+            fn sides<T>(moved_normal: bool, moved: T, other: T) -> (T, T) {
+                if moved_normal {
+                    (moved, other)
                 } else {
-                    (
-                        other,
-                        moved,
-                        other_bound,
-                        moved_bound,
-                        parent.other_moves,
-                        allowed,
-                    )
-                };
-            if tight::<QTM>(inverse_bound, child_remaining) {
-                normal_moves &= QUARTER_TURNS;
+                    (other, moved)
+                }
             }
-            if tight::<QTM>(normal_bound, child_remaining) {
-                inverse_moves &= QUARTER_TURNS;
-            }
+            let (cube, inverse) = sides(parent_normal, moved, other);
+            let (normal_bound, inverse_bound) = sides(parent_normal, moved_bound, other_bound);
+            let (normal_moves, inverse_moves) = sides(parent_normal, moved_moves, other_side_moves);
             let reference = make_node(
                 cube,
                 inverse,
@@ -2171,21 +2097,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
 unsafe fn learned_from<const QTM: bool>(mv: u8, value: u8) -> u8 {
     // SAFETY: the caller's contract.
     value.saturating_sub(unsafe { cost_of::<QTM>(usize::from(mv)) } - 1)
-}
-
-/// The moves of a job root on the normal side (from `allowed`) and on the
-/// inverse side, less half turns where the other side's bound is tight.
-#[inline(always)]
-fn root_moves<const QTM: bool>(job: &Job, allowed: u32, remaining_depth: u8) -> (u32, u32) {
-    let mut normal_moves = allowed;
-    let mut inverse_moves = ALL_MOVES;
-    if tight::<QTM>(job.inverse_bound, remaining_depth) {
-        normal_moves &= QUARTER_TURNS;
-    }
-    if tight::<QTM>(job.normal_bound, remaining_depth) {
-        inverse_moves &= QUARTER_TURNS;
-    }
-    (normal_moves, inverse_moves)
 }
 
 /// The statistics of a QTM root's `children`. Those without one of their own
@@ -2429,7 +2340,7 @@ pub fn run_lanes_metric<const QTM: bool>(
             if !fetch(lane, done) {
                 return false;
             }
-            let solution = match lane.advance_cold(solver) {
+            let solution = match lane.advance_after(solver, 0) {
                 Step::Pending => return true,
                 Step::Unsolved => None,
                 Step::Found | Step::JobDone => Some(lane.reconstruct()),
@@ -2503,6 +2414,7 @@ pub fn run_lanes_metric<const QTM: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::{tight, QUARTER_TURNS};
 
     /// `qtm_keep` drops the siblings that the distances between moves allow
     /// to drop, and `cost_of` is `move_cost`.
@@ -2633,8 +2545,10 @@ mod tests {
                         job_entry.normal_bound.max(job_entry.inverse_bound) <= remaining_depth;
                     assert!(feasible, "infeasible job run");
                     assert_eq!(root.todo & ran[job], 0, "child run twice");
+                    let bounds = (job_entry.normal_bound, job_entry.inverse_bound);
+                    let sides = (moves_after(&job_entry), ALL_MOVES);
                     let (normal_moves, inverse_moves) =
-                        root_moves::<QTM>(&job_entry, moves_after(&job_entry), remaining_depth);
+                        useful_moves::<QTM>(sides, bounds, remaining_depth);
                     let normal = normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth);
                     assert_eq!(root.normal, normal, "side");
                     let other_bound = if normal {
@@ -2648,12 +2562,18 @@ mod tests {
                     if iter > 0 && !normal {
                         // (QTM, inverse side: all of the job's children at once)
                         assert!(QTM);
-                        let children = lane.run_state.current_children & lane.side_moves(job);
-                        assert_eq!(children, lane.side_moves(job), "inverse root's children");
+                        let children =
+                            lane.run_state.current_children & moves_after(&lane.jobs[job]);
+                        assert_eq!(
+                            children,
+                            moves_after(&lane.jobs[job]),
+                            "inverse root's children"
+                        );
                         assert_eq!(covered[job], 0, "inverse root run twice");
                         covered[job] = children;
                     } else if iter > 0 {
-                        let children = lane.run_state.current_children & lane.side_moves(job);
+                        let children =
+                            lane.run_state.current_children & moves_after(&lane.jobs[job]);
                         assert_eq!(root.todo & !children, 0, "child not of the run");
                         assert_eq!(children & covered[job], 0, "child counted twice");
                         for face in 0..6 {
@@ -2703,7 +2623,11 @@ mod tests {
                     if iter == 0 {
                         assert_eq!(runs[job], usize::from(feasible));
                     } else if feasible {
-                        assert_eq!(covered[job], lane.side_moves(job), "children not run");
+                        assert_eq!(
+                            covered[job],
+                            moves_after(&lane.jobs[job]),
+                            "children not run"
+                        );
                     } else {
                         assert_eq!(runs[job], 0, "infeasible job run");
                     }

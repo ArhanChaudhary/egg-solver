@@ -280,25 +280,34 @@ impl Found for &RefCell<Collector> {
     }
 }
 
-/// The moves of each side (normal, inverse) less the half turns that cannot
-/// lead to a solution in the `remaining` moves left. A half turn keeps the
-/// other side's coset, hence its bound: with that bound tight, too few moves
-/// are left after it. (It costs one move, or two in QTM, where a bound one
-/// below `remaining` is tight as well.)
+/// Whether half turns on one side of a node with `remaining` moves left are
+/// of no use, `bound` (at most `remaining`) being the other side's bound: a
+/// half turn keeps the other side's coset, hence its bound, and leaves one
+/// move less (HTM) or two (QTM).
 #[inline(always)]
-fn useful_moves<const QTM: bool>(
-    (mut normal_moves, mut inverse_moves): (u32, u32),
-    (normal_bound, inverse_bound): (u8, u8),
+pub(crate) fn tight<const QTM: bool>(bound: u8, remaining: u8) -> bool {
+    if QTM {
+        bound + 1 >= remaining
+    } else {
+        bound == remaining
+    }
+}
+
+/// The moves of each side of a node with `remaining` moves left, less the
+/// half turns that are of no use (`tight`), the sides' bounds being `bounds`.
+#[inline(always)]
+pub(crate) fn useful_moves<const QTM: bool>(
+    mut moves: (u32, u32),
+    bounds: (u8, u8),
     remaining: u8,
 ) -> (u32, u32) {
-    let slack = u8::from(QTM);
-    if inverse_bound + slack >= remaining {
-        normal_moves &= QUARTER_TURNS;
+    if tight::<QTM>(bounds.1, remaining) {
+        moves.0 &= QUARTER_TURNS;
     }
-    if normal_bound + slack >= remaining {
-        inverse_moves &= QUARTER_TURNS;
+    if tight::<QTM>(bounds.0, remaining) {
+        moves.1 &= QUARTER_TURNS;
     }
-    (normal_moves, inverse_moves)
+    moves
 }
 
 /// Lower bounds learned for the children of a node, for sibling pruning
