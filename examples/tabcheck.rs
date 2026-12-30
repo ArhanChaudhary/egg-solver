@@ -65,7 +65,7 @@ fn main() {
     let counts = Counts::default();
     std::thread::scope(|s| {
         for t in 0..threads {
-            let (corners, table, counts, report) = (&corners, &table, &counts, &report);
+            let (corners, table, counts) = (&corners, &table, &counts);
             s.spawn(move || {
                 let mut rng = Rng(seed ^ (t << 40));
                 for _ in 0..samples / threads {

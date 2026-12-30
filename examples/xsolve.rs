@@ -100,7 +100,6 @@ impl Reference<'_> {
 /// The cube set of a `set` argument (see the module doc).
 fn load_set(spec: &str) -> Vec<CubieCube> {
     let numbers = |s: &str| -> Vec<u64> { s.split(':').map(|x| x.parse().unwrap()).collect() };
-    let random_move = |rng: &mut Rng| u8::try_from(rng.below(18)).unwrap();
     if let Some(s) = spec.strip_prefix("random:") {
         let v = numbers(s);
         let mut rng = Rng(v[1]);
@@ -111,7 +110,7 @@ fn load_set(spec: &str) -> Vec<CubieCube> {
         let mut rng = Rng(v[2]);
         return (0..v[0])
             .map(|_| {
-                let moves: Vec<u8> = (0..v[1]).map(|_| random_move(&mut rng)).collect();
+                let moves: Vec<u8> = (0..v[1]).map(|_| rng.below_u8(18)).collect();
                 CubieCube::SOLVED.apply_moves(&moves).unwrap()
             })
             .collect();

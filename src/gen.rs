@@ -12,8 +12,7 @@
 //!
 //! Each level runs forward (expand the frontier's neighbors) while the
 //! frontier is small, and backward (search each unvisited entry's
-//! neighbors for a frontier entry) once most entries are reached (not
-//! measured separately).
+//! neighbors for a frontier entry) once most entries are reached.
 //!
 //! A QTM table (`Generator::metric`) is the same BFS over the 12 quarter
 //! turns only: a half turn is two quarter turns, so the levels are the QTM
@@ -338,12 +337,6 @@ impl Generator<'_> {
         }
     }
 
-    /// `for_each_index` of the solved cube.
-    fn for_each_solved_index(&self, f: impl FnMut(u64)) {
-        let solved = Cube::solved();
-        self.for_each_index(solved, self.corners.entries[cocsep(solved)], f);
-    }
-
     /// The index of `cube`, whose corner entry is `entry`.
     #[inline(always)]
     fn index(&self, cube: Cube, entry: u32) -> u64 {
@@ -404,14 +397,14 @@ impl Generator<'_> {
         }
         // depth 0
         let mut start = Vec::new();
-        self.for_each_solved_index(|i| start.push(i));
+        dfs::for_each_entry(self.corners, Cube::solved(), |entry, _, _| {
+            start.push(reduce_key(entry, self.k));
+        });
         start.sort_unstable();
         start.dedup();
         for &i in &start {
             let (w, shift) = entry_position(i);
-            if code_at(words, i) == 3 {
-                words[w].fetch_and(!(2u64 << shift), Relaxed); // 3 -> 1
-            }
+            words[w].fetch_and(!(2u64 << shift), Relaxed); // 3 -> 1
             lower_group_min(words, w, 0);
             for (meta, derived_words) in &self.derived {
                 lower_derived(derived_words, reduce_index(i, self.k, meta.k), 0, 0);
