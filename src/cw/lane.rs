@@ -109,12 +109,13 @@ pub(crate) struct Lane {
     nodes: [Node; MAX_NODES],
 }
 
-/// What an evaluated child of bound `value` adds to its job's statistic:
-/// 2^2.5 times as much for each move closer to solved (as far as sums fit),
-/// about as many times as there are more positions a move further away.
+/// What a child with `left` moves left adds to its job's statistic: twice as
+/// much for each move further down the search. (By this order the solutions
+/// of whole last iterations, 387 of 40 random cubes, lie on average at 38.5%
+/// of the nodes, by the children's bounds at 41.8%.)
 #[inline(always)]
-fn weight(value: u8) -> u64 {
-    1 << (5 * (19 - u32::from(value.clamp(3, 19))) / 2)
+fn weight(left: u8) -> u64 {
+    1 << (24 - left.min(24))
 }
 
 /// The faces of `set`, from the lowest.
@@ -307,10 +308,11 @@ impl Lane {
         let left = node.remaining.saturating_sub(1);
         let moved = node.todo != 0;
         let mut allowed = 0;
-        for face in faces(node.todo | node.other_todo) {
+        let asked = node.todo | node.other_todo;
+        self.outcome.stat += u64::from(asked.count_ones()) * weight(left);
+        for face in faces(asked) {
             let lookup = self.lookups[face];
             let value = solver.value(lookup.index, lookup.corner_bound);
-            self.outcome.stat += weight(value);
             if moved {
                 node.moved_bounds[face] = value;
             } else {
