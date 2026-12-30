@@ -2,4 +2,6 @@
 //! `U L` and `F R B`, takes the place of the face turns.
 
 pub mod group;
+pub mod order;
+pub mod set;
 pub mod word;

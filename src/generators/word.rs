@@ -2,7 +2,7 @@
 //! `F'`), groups in parentheses, and a count and a prime after either:
 //! `(U L)10`, `(F R B)6'`, `(R U R' U')3`.
 
-use crate::cubie::{CubieCube, Move, FACE_NAMES};
+use crate::cubie::{inverse_move, CubieCube, Move, FACE_NAMES};
 
 /// The longest sequence, in face turns.
 const MAX_TURNS: usize = 100_000;
@@ -102,7 +102,7 @@ impl Parser {
                 })?;
                 vec![3 * face]
             };
-            let part = self.repeated(part)?;
+            let part = self.suffixed(&part)?;
             if turns.len() + part.len() > MAX_TURNS {
                 return Err(WordError::TooLong);
             }
@@ -113,7 +113,7 @@ impl Parser {
 
     /// `part` as often as the count after it says, backwards if there is a
     /// prime.
-    fn repeated(&mut self, part: Vec<u8>) -> Result<Vec<u8>, WordError> {
+    fn suffixed(&mut self, part: &[u8]) -> Result<Vec<u8>, WordError> {
         let digits = self.text[self.next..].iter();
         let digits: String = digits.take_while(|c| c.is_ascii_digit()).collect();
         self.next += digits.len();
@@ -126,28 +126,30 @@ impl Parser {
             .get(self.next)
             .is_some_and(|&c| matches!(c, '\'' | '’'));
         self.next += usize::from(inverse);
-        let part = if inverse { inverted(&part) } else { part };
-        if let [turn] = part[..] {
-            // (One turn, of a quarter turn as often: none if they cancel.)
-            let quarters = u8::try_from(count % 4).unwrap_or(0) * (turn % 3 + 1) % 4;
-            return Ok(quarters
-                .checked_sub(1)
-                .map_or(vec![], |amount| vec![turn - turn % 3 + amount]));
-        }
-        if part.len().saturating_mul(count) > MAX_TURNS {
+        if part.len() > 1 && part.len().saturating_mul(count) > MAX_TURNS {
             return Err(WordError::TooLong);
         }
-        Ok(part.repeat(count))
+        Ok(repeated(part, count, inverse))
     }
 }
 
-/// The turns that undo `turns`.
+/// `turns` repeated `count` times, or what undoes that. (Of a single face
+/// one turn at most.)
 #[must_use]
-pub fn inverted(turns: &[u8]) -> Vec<u8> {
-    let turns = turns.iter().rev();
-    turns
-        .map(|&turn| crate::cubie::inverse_move(turn))
-        .collect()
+pub fn repeated(turns: &[u8], count: usize, inverse: bool) -> Vec<u8> {
+    let turns: Vec<u8> = if inverse {
+        turns.iter().rev().map(|&turn| inverse_move(turn)).collect()
+    } else {
+        turns.to_vec()
+    };
+    let [turn] = turns[..] else {
+        return turns.repeat(count);
+    };
+    let quarters = u8::try_from(count % 4).unwrap_or(0) * (turn % 3 + 1) % 4;
+    match quarters {
+        0 => vec![],
+        _ => vec![turn - turn % 3 + quarters - 1],
+    }
 }
 
 #[cfg(test)]
