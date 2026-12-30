@@ -175,7 +175,7 @@ fn main() -> Result<(), Error> {
     }
     let backend = backend(has);
     println!("cargo::rustc-cfg=backend=\"{backend}\"");
-    // AVX-512 versions of parts of `simd.rs` and `lanes.rs`.
+    // AVX-512 versions of parts of `simd.rs`, `lanes.rs` and `lanes/stats.rs`.
     if backend == "x86" && has("avx512f") && has("avx512bw") && has("avx512vl") {
         println!("cargo::rustc-cfg=avx512");
     }

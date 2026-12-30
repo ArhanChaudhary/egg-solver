@@ -29,7 +29,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 thiserror = "2"
 
 # parking_lot only where it can park a thread on stable Rust (not on wasm:
-# see lanes/share.rs).
+# see lanes/share/sync.rs).
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 parking_lot = "0.12"
 
