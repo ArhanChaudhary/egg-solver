@@ -46,7 +46,7 @@ A cube can also be given as its 54 stickers instead of a scramble, wherever a sc
 | Option | Meaning |
 |---|---|
 | `-t N` / `--threads N` | Worker threads; default is the program's detected thread count |
-| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (8 with `--metric cw`) |
+| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with `--metric cw`) |
 | `-c 0` | Allow the complete input batch in progress; the default |
 | `-c 1` | Complete one input before starting the next; workers still cooperate within a cube |
 | `-n N` | Read at most N scrambles in batch mode |
@@ -124,9 +124,9 @@ Output is as in QTM, with `c` for CW: a `solved` line ends with the length, for 
 
 Every position has a CW solution of at most 60 turns, since an HTM solution has at most 20 moves of at most three turns each. Searches and `--max-length` therefore go up to 60; the exact maximum is not known to this project, and is likely far lower. The 500 states of `testdata/random_state.txt` took 23 to 29 turns, 27.1 on average. The superflip takes 28: its 672 solutions are a single one, made on the cube held in any of 24 ways and begun at any of its 28 turns.
 
-Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-29, single runs, not benchmarks): a CW h7 (base 14) was generated in 47 s, and `solve -c 1` on it took 377 ms per state on average over those 500 (median 228 ms, at most 3.3 s; 193 M nodes per cube), and 92 ms for the superflip. On two Xeon X5650 with 24 threads the same table took 469 s, and the first 50 states 3.6 s each. The best number of lanes is smaller than in the other metrics, so the default is 8 without a tune record.
+Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks): a CW h7 (base 14) was generated in 47 s, and `solve -c 1` on it took 290 ms per state on average over those 500 (median 181 ms, at most 3.0 s; 176 M nodes per cube), and 148 ms for the superflip. On two Xeon X5650 with 24 threads the same table took 469 s. The best number of lanes is smaller than in the other metrics, so the default is 16 without a tune record. With that many threads the table's memory is the limit: a CW search reads it more than once per node.
 
-Expect a CW solve to take several times as long as one in another metric on a table of the same size (six times HTM on those 500 states and h7). To search two turns deeper takes about 29 times as long. On the ATM h7, a state that took 2.4 s with the CW h7 was not solved in 40 s.
+Expect a CW solve to take several times as long as one in another metric on a table of the same size (four to five times HTM on those 500 states and h7). To search two turns deeper takes about 29 times as long. On an ATM h7, a state that took 2.4 s with the CW h7 was not solved in 40 s.
 
 The CW search (`src/cw.rs`) was checked against brute force: lengths up to 14, all solutions up to 10 turns, and the tables of small bases.
 
