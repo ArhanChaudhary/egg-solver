@@ -2,11 +2,13 @@
 //!
 //! It finds a shortest move sequence (in the half-turn metric: any turn of
 //! a face is one move; in the quarter-turn metric, where a half turn is two;
-//! or in the axial-turn metric, where turns of two opposite faces together
-//! are one: see `metric`) with IDA*: depth-first searches with an increasing
-//! depth limit, pruned by lower bounds on the distance to solved read from
-//! precomputed tables. Each search runs on the cube and on its inverse at
-//! once, moving whichever side has fewer moves to try.
+//! in the axial-turn metric, where turns of two opposite faces together are
+//! one; or with clockwise quarter turns only: see `metric`) with IDA*:
+//! depth-first searches with an increasing depth limit, pruned by lower
+//! bounds on the distance to solved read from precomputed tables. Each
+//! search runs on the cube and on its inverse (with clockwise turns only,
+//! the inverse's mirror image) at once, moving whichever side has fewer
+//! moves to try.
 //!
 //! Modules, from the bottom up:
 //! * `cubie`: the reference cube model (pieces and their orientations).
@@ -16,14 +18,13 @@
 //! * `tables`: the corner table and the big H48 table (and its files,
 //!   `tables::file`); `gen` builds the latter, for any k.
 //! * `metric`: the half-turn (HTM, default), quarter-turn (QTM) and
-//!   axial-turn (ATM) metrics.
+//!   axial-turn (ATM) metrics, and clockwise turns only (CW).
 //! * `solver`: a plain recursive IDA*, the reference search.
 //! * `lanes`: the fast search: many cubes per thread, interleaved so that
 //!   table loads overlap; `lanes::share` lets all threads work on a few
 //!   cubes.
-//! * `atm`: the searches in ATM, which `solver` and `lanes` start (`pool`:
-//!   their threads; `reference`: the frame of the plain one).
-//! * `cw`: the mirror image that keeps turns clockwise.
+//! * `atm`, `cw`: the searches in ATM and CW, which `solver` and `lanes`
+//!   start (`pool`, `reference`: what they share).
 //! * `symstart`: for cubes with a symmetry, one job of each class of
 //!   equivalent job prefixes.
 //! * `solutions`: every distinct solution up to a length (all optimal
@@ -111,8 +112,9 @@ pub unsafe fn generate(
 /// written to it.
 ///
 /// # Errors
-/// If `k` is not 0 or 11, a derived `k` is above `k`, memory cannot be
-/// allocated, or a table file cannot be created or written.
+/// If `k` is not 0 or 11, a derived `k` is above `k`, the metric is CW
+/// (`gen::dfs` makes those tables), memory cannot be allocated, or a table
+/// file cannot be created or written.
 /// # Safety
 /// Output files must not be accessed through other handles or mappings during
 /// generation, or changed or truncated while any returned table uses them.
@@ -131,7 +133,8 @@ pub unsafe fn generate_metric(
             "BFS only on true coordinates (h0, h11), not h{k}"
         )));
     }
-    if base > 12 || derived.iter().any(|(dk, db, _)| *dk > k || *db > 12) {
+    let max_base = metric.max_base();
+    if base > max_base || derived.iter().any(|(dk, db, _)| *dk > k || *db > max_base) {
         return Err(TableError::Generate("invalid generation metadata".into()));
     }
     let allocate = |k: u32, path: Option<&str>| -> Result<Memory, TableError> {
@@ -229,11 +232,11 @@ pub fn generate_table(
 }
 
 /// Generate hk of any k (0..=11) of `metric` in anonymous memory: by BFS
-/// for the true coordinates h0 and h11, else by `gen::dfs`.
+/// where there is one (`gen::has_bfs`), else by `gen::dfs`.
 ///
 /// # Errors
-/// If `k` is above 11 or `base` above 12, memory cannot be allocated, or a
-/// thread panicked.
+/// If `k` is above 11 or `base` above `Metric::max_base`, memory cannot be
+/// allocated, or a thread panicked.
 pub fn generate_table_metric(
     corners: &Cocsep,
     k: u32,
@@ -242,7 +245,7 @@ pub fn generate_table_metric(
     threads: usize,
     verbose: bool,
 ) -> Result<H48Table, TableError> {
-    if k == 0 || k == 11 {
+    if gen::has_bfs(k, metric) {
         // SAFETY: no output files; all memory is privately owned.
         return Ok(unsafe { generate_metric(corners, k, base, metric, None, &[], threads) }?.0);
     }

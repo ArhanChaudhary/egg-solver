@@ -139,6 +139,7 @@ fn run(
                         Metric::Htm => stream_thread,
                         Metric::Qtm => stream_thread_qtm,
                         Metric::Atm => stream_thread_atm,
+                        Metric::Cw => stream_thread_cw,
                     };
                     stream(solver, cubes, &next, &stop, lanes, record);
                 } else {
@@ -254,6 +255,19 @@ fn stream_thread_atm(
     record: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
     egg_solver::lanes::run_lanes_atm(solver, cubes, next, stop, lanes, record);
+}
+
+/// `stream_thread` in CW.
+#[inline(never)]
+fn stream_thread_cw(
+    solver: &Solver,
+    cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+    next: &AtomicUsize,
+    stop: &AtomicBool,
+    lanes: usize,
+    record: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+) {
+    egg_solver::lanes::run_lanes_cw(solver, cubes, next, stop, lanes, record);
 }
 
 /// One measurement of `tune`: the search speed of the work-sharing mode,

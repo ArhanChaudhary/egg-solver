@@ -1,10 +1,20 @@
-//! Move metrics: how the length of a solution is counted.
+//! Move metrics: how the length of a solution is counted, and with which
+//! moves.
 //!
 //! * HTM (half-turn metric, the default): any turn of a face is one move.
 //! * QTM (quarter-turn metric): a quarter turn is one move, a half turn two.
 //! * ATM (axial-turn metric): the turns of two opposite faces together are
 //!   one move, by any amounts (`U`, `U2 D`, `R' L`): the length is the
 //!   number of runs of turns about one axis.
+//! * CW (clockwise turns only): the moves are the six clockwise quarter
+//!   turns. `U2` is written `U U` and `U'` is `U U U`: a turn of a face
+//!   costs one, two or three.
+//!
+//! CW is no metric in the mathematical sense: the way from one position to
+//! another is not as long as the way back (`U` one way, `U U U` the other).
+//! So a cube and its inverse are not equally far from solved, nor a cube and
+//! its mirror image; but a cube and the mirror image of its inverse are, and
+//! so are a cube and its rotations (`cw`).
 //!
 //! The search is the same in HTM and QTM: the 18 face turns, in canonical
 //! order (`solver::ALLOWED_AFTER`), with a half turn charged two moves of
@@ -12,20 +22,22 @@
 //! same QTM length: `X X` is `X2`, and three turns of one axis (`U D U`) are
 //! two (`U2 D`). God's number is 20 in HTM and 26 in QTM. ATM has a search
 //! of its own, over the 45 turns of an axis (`atm`); its God's number is
-//! at most HTM's.
+//! at most HTM's. CW has one too, over its six moves (`cw`); 60 moves are
+//! enough there (three for each of 20 face turns), far fewer suffice.
 //!
 //! Every quarter turn is an odd permutation of the corners (a 4-cycle), and
-//! a half turn an even one, so the QTM length of every solution of a cube has
-//! the parity of its corner permutation: QTM iterations step by two.
+//! a half turn an even one, so the QTM and CW lengths of every solution of a
+//! cube have the parity of its corner permutation: iterations step by two.
 //!
 //! Table values of one metric are lower bounds for another only one way: an
 //! ATM distance is at most the HTM distance (a face turn is one ATM move),
 //! which is at most the QTM distance (a half turn is one HTM move but two
-//! QTM moves). So ATM tables can bound a search in every metric, HTM tables
-//! one in HTM or QTM, and QTM tables only one in QTM.
+//! QTM moves), which is at most the CW distance (a clockwise turn is a
+//! quarter turn). So ATM tables can bound a search in every metric, HTM
+//! tables all but ATM, QTM tables QTM and CW, and CW tables only CW.
 
-/// A move metric (see the module docs). (In JSON: `"htm"`, `"qtm"` or
-/// `"atm"`.)
+/// A move metric (see the module docs). (In JSON: `"htm"`, `"qtm"`,
+/// `"atm"` or `"cw"`.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "cli",
@@ -40,19 +52,22 @@ pub enum Metric {
     Qtm,
     /// Axial-turn metric: turning two opposite faces together is one move.
     Atm,
+    /// Clockwise quarter turns only.
+    Cw,
 }
 
 impl Metric {
     /// Every metric.
-    pub const ALL: [Metric; 3] = [Metric::Htm, Metric::Qtm, Metric::Atm];
+    pub const ALL: [Metric; 4] = [Metric::Htm, Metric::Qtm, Metric::Atm, Metric::Cw];
 
-    /// The metric's name: `htm`, `qtm` or `atm`.
+    /// The metric's name: `htm`, `qtm`, `atm` or `cw`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Metric::Htm => "htm",
             Metric::Qtm => "qtm",
             Metric::Atm => "atm",
+            Metric::Cw => "cw",
         }
     }
 
@@ -64,6 +79,7 @@ impl Metric {
             Metric::Htm => "",
             Metric::Qtm => " qtm",
             Metric::Atm => " atm",
+            Metric::Cw => " cw",
         }
     }
 
@@ -74,10 +90,11 @@ impl Metric {
             Metric::Htm => "half-turn metric",
             Metric::Qtm => "quarter-turn metric",
             Metric::Atm => "axial-turn metric",
+            Metric::Cw => "clockwise quarter turns only",
         }
     }
 
-    /// The metric named `name` (`htm`, `qtm` or `atm`, any case).
+    /// The metric named `name` (`htm`, `qtm`, `atm` or `cw`, any case).
     #[must_use]
     pub fn parse(name: &str) -> Option<Metric> {
         Metric::ALL
@@ -85,14 +102,15 @@ impl Metric {
             .find(|metric| metric.name().eq_ignore_ascii_case(name.trim()))
     }
 
-    /// The suffix of a length in this metric, as in "18f", "22q" and
-    /// "14a".
+    /// The suffix of a length in this metric, as in "18f", "22q",
+    /// "14a" and "27c".
     #[must_use]
     pub const fn suffix(self) -> char {
         match self {
             Metric::Htm => 'f',
             Metric::Qtm => 'q',
             Metric::Atm => 'a',
+            Metric::Cw => 'c',
         }
     }
 
@@ -113,16 +131,50 @@ impl Metric {
                 .map(|&mv| usize::from(move_cost(true, mv)))
                 .sum(),
             Metric::Atm => moves.chunk_by(|a, b| a / 6 == b / 6).count(),
+            Metric::Cw => moves.iter().map(|&mv| usize::from(mv % 3 + 1)).sum(),
         }
     }
 
+    /// `moves` as solutions of this metric are written: in canonical form
+    /// (`simplify`), in CW with every turn as clockwise quarter turns.
+    #[must_use]
+    pub fn write(self, moves: &[u8]) -> Vec<u8> {
+        let canonical = simplify(moves);
+        match self {
+            Metric::Cw => canonical
+                .iter()
+                .flat_map(|&mv| std::iter::repeat_n(mv - mv % 3, usize::from(mv % 3 + 1)))
+                .collect(),
+            _ => canonical,
+        }
+    }
+
+    /// Whether every move is an odd permutation of the corners, so that all
+    /// solutions of a cube have lengths of the same parity.
+    #[must_use]
+    pub const fn has_parity(self) -> bool {
+        matches!(self, Metric::Qtm | Metric::Cw)
+    }
+
     /// The last target a search tries: no position needs more moves. God's
-    /// number in HTM (20) and QTM (26); in ATM HTM's, an upper bound.
+    /// number in HTM (20) and QTM (26); in ATM HTM's and in CW three times
+    /// that, upper bounds.
     #[must_use]
     pub const fn max_target(self) -> u8 {
         match self {
             Metric::Htm | Metric::Atm => crate::solver::MAX_TARGET,
             Metric::Qtm => crate::solver::MAX_TARGET_QTM,
+            Metric::Cw => 3 * crate::solver::MAX_TARGET,
+        }
+    }
+
+    /// The largest base of a table. (The HTM and QTM searches need bounds, up
+    /// to `base + 3`, below 16.)
+    #[must_use]
+    pub const fn max_base(self) -> u8 {
+        match self {
+            Metric::Cw => 16,
+            _ => 12,
         }
     }
 
@@ -131,7 +183,8 @@ impl Metric {
     #[must_use]
     pub const fn admits(self, of: Metric) -> bool {
         match self {
-            Metric::Qtm => true,
+            Metric::Cw => true,
+            Metric::Qtm => !matches!(of, Metric::Cw),
             Metric::Htm => matches!(of, Metric::Htm | Metric::Atm),
             Metric::Atm => matches!(of, Metric::Atm),
         }
@@ -149,7 +202,7 @@ impl std::str::FromStr for Metric {
 
     fn from_str(text: &str) -> Result<Metric, String> {
         Metric::parse(text)
-            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm or atm"))
+            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm, atm or cw"))
     }
 }
 
@@ -227,12 +280,20 @@ mod tests {
         }
         assert_eq!(Metric::parse("QTM"), Some(Metric::Qtm));
         assert_eq!(Metric::parse("Atm"), Some(Metric::Atm));
+        assert_eq!(Metric::parse("CW"), Some(Metric::Cw));
+        assert_eq!(Metric::Cw.length(&moves("R U2 F' B2")), 8);
+        assert_eq!(Metric::Cw.write(&moves("D U D R' R2")), moves("U D D R"));
+        assert_eq!(Metric::Cw.write(&moves("F' R2")), moves("F F F R R"));
         assert_eq!(Metric::parse("htm"), Some(Metric::Htm));
         assert_eq!(Metric::parse("stm"), None);
         assert_eq!(Metric::default(), Metric::Htm);
         assert!(Metric::Qtm.admits(Metric::Htm) && Metric::Qtm.admits(Metric::Qtm));
         assert!(Metric::Htm.admits(Metric::Htm) && !Metric::Htm.admits(Metric::Qtm));
         assert!(Metric::ALL.iter().all(|metric| metric.admits(Metric::Atm)));
+        for metric in Metric::ALL {
+            assert!(Metric::Cw.admits(metric));
+            assert_eq!(metric.admits(Metric::Cw), metric == Metric::Cw);
+        }
         assert!(!Metric::Atm.admits(Metric::Htm) && !Metric::Atm.admits(Metric::Qtm));
         for mv in 0..18u8 {
             assert_eq!(move_cost(false, mv), 1);

@@ -50,7 +50,7 @@
 //! and a first pass's phases step by 2, and so does the step from an
 //! iteration that records leads to the split one that reads them.
 //!
-//! In ATM a pool has other workers, those of `crate::pool`:
+//! In ATM and CW a pool has other workers, those of `crate::pool`:
 //! `Pool::run`, `solve_all` and `all_solutions` lead there.
 //!
 //! All solutions of each cube up to a length (`all_solutions`,
@@ -831,8 +831,10 @@ pub struct Pool<'a> {
     /// can solve and report it before its creator goes on.
     #[cfg(test)]
     pause_after_publish: bool,
-    /// The state of a pool in ATM (its cubes are `cubes` and `next`).
+    /// The state of a pool in ATM and in CW (its cubes are `cubes` and
+    /// `next`).
     atm: Box<crate::pool::Shared<crate::atm::lane::Lane>>,
+    cw: Box<crate::pool::Shared<crate::cw::lane::Lane>>,
 }
 
 /// `CUBE_TRACE` bits: nodes, jobs, splits and donations per iteration (atomics
@@ -928,11 +930,12 @@ impl<'a> Pool<'a> {
             #[cfg(test)]
             pause_after_publish: false,
             atm: Box::new(crate::pool::Shared::new(max_active, nthreads)),
+            cw: Box::new(crate::pool::Shared::new(max_active, nthreads)),
         }
     }
 
-    /// `run` in ATM, whose state is `shared`, for one solution or for all of
-    /// them.
+    /// `run` in ATM or CW, whose state is `shared`, for one solution or for
+    /// all of them.
     fn run_shared<L: crate::pool::Lane>(
         &self,
         shared: &crate::pool::Shared<L>,
@@ -973,6 +976,10 @@ impl<'a> Pool<'a> {
             Metric::Atm => {
                 let output = crate::pool::Output::All(&mode.options, mode.done);
                 self.run_shared(&self.atm, solver, nlanes, stop, output);
+            }
+            Metric::Cw => {
+                let output = crate::pool::Output::All(&mode.options, mode.done);
+                self.run_shared(&self.cw, solver, nlanes, stop, output);
             }
         }
     }
@@ -1037,6 +1044,10 @@ impl<'a> Pool<'a> {
             Metric::Atm => {
                 let output = crate::pool::Output::One(&mut done);
                 self.run_shared(&self.atm, solver, nlanes, stop, output)
+            }
+            Metric::Cw => {
+                let output = crate::pool::Output::One(&mut done);
+                self.run_shared(&self.cw, solver, nlanes, stop, output)
             }
         }
     }
@@ -4461,7 +4472,7 @@ impl Pool<'_> {
             Metric::Htm => self.run_pinned_metric::<false>(solver, nlanes, stop, done),
             Metric::Qtm => self.run_pinned_metric::<true>(solver, nlanes, stop, done),
             // (Not pinned: that is for the other metrics' round loop.)
-            Metric::Atm => {
+            Metric::Atm | Metric::Cw => {
                 self.run(solver, nlanes, stop, done);
             }
         }

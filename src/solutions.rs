@@ -116,7 +116,7 @@ pub struct Options<'a> {
     /// Moves above the optimal length (0: the optimal solutions only).
     pub plus: Option<u8>,
     /// The largest length listed (in the search's metric). Searches go up to
-    /// `Metric::max_target` at most (20 in HTM and ATM, 26 in QTM).
+    /// `Metric::max_target` at most (20 in HTM and ATM, 26 in QTM, 60 in CW).
     pub max_length: Option<u8>,
     /// The most solutions listed (at least 1; 0 is taken as 1). With
     /// more, the search stops and the list is marked truncated
@@ -215,8 +215,9 @@ impl Stopped {
 /// The distinct solutions of a cube (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Solutions {
-    /// The solutions, each in canonical form, by increasing length (in the
-    /// search's metric), then by their moves' numbers.
+    /// The solutions, each in canonical form (in CW as clockwise quarter
+    /// turns: `Metric::write`), by increasing length (in the search's
+    /// metric), then by their moves' numbers.
     pub solutions: Vec<Vec<u8>>,
     /// The optimal length: that of the shortest solution. `None` if the
     /// cube has no solution within `max_length`.
@@ -260,8 +261,9 @@ impl Solutions {
 /// solves the cube), if it is a solution of its own length: `None` if its
 /// moves merge or cancel once commuting moves are reordered (`U D U'`: a
 /// shorter solution spelled longer), or if it has a detour (`has_detour`).
-/// Lengths are in `metric`: in QTM `U U` is `U2`, of the same length, and
-/// in ATM so is every run of turns of one axis (but one that does nothing).
+/// Lengths are in `metric`: in QTM `U U` is `U2`, of the same length, in
+/// CW `U U U` is `U'`, and in ATM every run of turns of one axis has the
+/// same length (but one that does nothing).
 #[must_use]
 pub fn canonical(metric: Metric, raw: &[u8]) -> Option<Vec<u8>> {
     let canonical = simplify(raw);
@@ -271,30 +273,34 @@ pub fn canonical(metric: Metric, raw: &[u8]) -> Option<Vec<u8>> {
 
 /// The amounts of move `mv` that a contiguous part of a sequence can end
 /// with: nothing, or the move; in QTM a half turn is two quarter turns of
-/// either direction, so also each quarter turn of its face.
+/// either direction, so also each quarter turn of its face; in CW a move is
+/// one to three clockwise turns, so also fewer of them.
 fn partial_turns(metric: Metric, mv: u8) -> ([Option<u8>; 4], usize) {
-    if metric.is_qtm() && mv % 3 == 1 {
-        ([None, Some(mv - 1), Some(mv + 1), Some(mv)], 4)
-    } else {
-        ([None, Some(mv), None, None], 2)
+    let kind = mv % 3;
+    match metric {
+        Metric::Qtm if kind == 1 => ([None, Some(mv - 1), Some(mv + 1), Some(mv)], 4),
+        Metric::Cw if kind == 1 => ([None, Some(mv - 1), Some(mv), None], 3),
+        Metric::Cw if kind == 2 => ([None, Some(mv - 2), Some(mv - 1), Some(mv)], 4),
+        _ => ([None, Some(mv), None, None], 2),
     }
 }
 
 /// Whether the canonical sequence `moves` has a detour: a contiguous part,
 /// in some order of its adjacent commuting moves, that is the identity (in
-/// QTM in terms of quarter turns: a part can begin or end within a half
-/// turn). The sequence is then a shorter one with that loop inserted.
+/// QTM and CW in terms of quarter turns: a part can begin or end within a
+/// move of more than one). The sequence is then a shorter one with that loop
+/// inserted.
 ///
 /// A part is what lies between two cuts, and it is the identity if the
 /// moves up to the one cut and up to the other give the same cube. The
 /// cuts: before and after every move; within a pair of adjacent commuting
 /// moves after either one alone (the pair can be in either order); in QTM
-/// also within a half turn. So: the products of the moves before a maximal
-/// run of moves of one axis (one or two moves, in a canonical sequence),
-/// times every combination of amounts of the run's moves. Two of these
-/// cubes are equal only at different cuts of one sequence order (within a
-/// run they all differ), so a detour is a repeated cube. In ATM the run is
-/// one move: no cut within it.
+/// also within a half turn, in CW between any two quarter turns. So: the
+/// products of the moves before a maximal run of moves of one axis (one or
+/// two moves, in a canonical sequence), times every combination of amounts
+/// of the run's moves. Two of these cubes are equal only at different cuts
+/// of one sequence order (within a run they all differ), so a detour is a
+/// repeated cube. In ATM the run is one move: no cut within it.
 #[must_use]
 pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
     let turn = |cube: CubieCube, mv: Option<u8>| match mv.and_then(|mv| Move::from_index(mv.into()))
@@ -490,7 +496,8 @@ impl Collector {
     /// The list.
     pub(crate) fn finish(self) -> Solutions {
         let metric = self.metric;
-        let mut solutions: Vec<Vec<u8>> = self.found.into_iter().collect();
+        let written = self.found.iter().map(|moves| metric.write(moves));
+        let mut solutions: Vec<Vec<u8>> = written.collect();
         solutions.sort_unstable_by(|a, b| {
             (metric.length(a), a.as_slice()).cmp(&(metric.length(b), b.as_slice()))
         });

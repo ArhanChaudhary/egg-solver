@@ -73,6 +73,8 @@ pub const PREFIX_DEPTH_QTM: u8 = 10;
 /// `PREFIX_DEPTH` of ATM tables (ATM depth 6 has about as many entries as
 /// HTM depth 8).
 pub const PREFIX_DEPTH_ATM: u8 = 6;
+/// `PREFIX_DEPTH` of CW tables.
+pub const PREFIX_DEPTH_CW: u8 = 11;
 /// Fewest moves that the last pass walks from each root. A root costs its
 /// place in the prefix and 18 lookups per pass, as much as 50-300 leaves:
 /// little next to the ~2400 leaves of three moves, but not the ~180 of two.
@@ -101,6 +103,7 @@ impl Settings {
             Metric::Htm => PREFIX_DEPTH,
             Metric::Qtm => PREFIX_DEPTH_QTM,
             Metric::Atm => PREFIX_DEPTH_ATM,
+            Metric::Cw => PREFIX_DEPTH_CW,
         };
         let deepest = base.saturating_add(2).saturating_sub(LAST_PASS_MOVES);
         depth.min(deepest.max(1))
@@ -450,9 +453,10 @@ trait Costs {
     const ONE: u32;
 }
 
-/// `Costs` in HTM and in QTM.
+/// `Costs` in HTM, in QTM and by counterclockwise quarter turns.
 struct Htm;
 struct Qtm;
+struct Counterclockwise;
 
 impl Costs for Htm {
     #[inline(always)]
@@ -468,6 +472,14 @@ impl Costs for Qtm {
         move_cost(true, mv)
     }
     const ONE: u32 = QUARTER_TURNS;
+}
+
+impl Costs for Counterclockwise {
+    #[inline(always)]
+    fn of(mv: u8) -> u8 {
+        3 - mv % 3
+    }
+    const ONE: u32 = 0b100_100_100_100_100_100;
 }
 
 /// Generator state shared by the threads.
@@ -620,6 +632,9 @@ impl Run<'_, '_> {
                             Metric::Htm => self.walk::<Htm>(c, faces, remaining, &mut marker),
                             Metric::Qtm => self.walk::<Qtm>(c, faces, remaining, &mut marker),
                             Metric::Atm => self.walk_axes(c, moves, remaining, &mut marker),
+                            Metric::Cw => {
+                                self.walk::<Counterclockwise>(c, faces, remaining, &mut marker);
+                            }
                         }
                     }
                     done.fetch_add(chunk, Relaxed);
@@ -683,6 +698,7 @@ impl<'c> Generator<'c> {
             Metric::Htm => Prefix::build(corners, &by(&Move::ALL[..]), threads, verbose),
             Metric::Qtm => Prefix::build(corners, &by(&QUARTER_MOVES), threads, verbose),
             Metric::Atm => Prefix::build(corners, &axes, threads, verbose),
+            Metric::Cw => return Err(TableError::Generate("CW tables are not supported".into())),
         }?;
         if verbose {
             super::progress::line(format_args!(

@@ -313,12 +313,14 @@ impl<'a> Solver<'a> {
         self.table
     }
 
-    /// A solver with the tables' metric: QTM if the table or the corner
-    /// table holds QTM distances (which bound no other), ATM if both hold
-    /// ATM distances, else HTM. (`with_metric` chooses it.)
+    /// A solver with the tables' metric: CW if the table or the corner table
+    /// holds CW distances (which bound no other), else QTM if one holds QTM
+    /// distances (likewise), ATM if both hold ATM distances, else HTM.
+    /// (`with_metric` chooses it.)
     #[must_use]
     pub fn new(corners: &'a Cocsep, table: &'a H48Table) -> Solver<'a> {
         let metric = match (table.meta.metric, corners.metric()) {
+            (Metric::Cw, _) | (_, Metric::Cw) => Metric::Cw,
             (Metric::Qtm, _) | (_, Metric::Qtm) => Metric::Qtm,
             (Metric::Atm, Metric::Atm) => Metric::Atm,
             _ => Metric::Htm,
@@ -326,8 +328,8 @@ impl<'a> Solver<'a> {
         Solver::build(corners, table, metric)
     }
 
-    /// A solver of `metric`: QTM on any tables, HTM on HTM or ATM tables,
-    /// ATM on ATM tables (`Metric::admits`).
+    /// A solver of `metric`: CW on any tables, QTM on any but CW ones, HTM on
+    /// HTM or ATM tables, ATM on ATM tables (`Metric::admits`).
     ///
     /// # Errors
     /// `TableError::WrongMetric` for a table or corner table whose values are
@@ -360,7 +362,7 @@ impl<'a> Solver<'a> {
             base,
             max_value: match metric {
                 Metric::Htm => base + 3,
-                Metric::Qtm | Metric::Atm => (base + 3).max(corners.max_depth()),
+                Metric::Qtm | Metric::Atm | Metric::Cw => (base + 3).max(corners.max_depth()),
             },
             metric,
             sym_start: true,
@@ -375,25 +377,27 @@ impl<'a> Solver<'a> {
 
     /// The job filter of a cube (`symstart`), or none if `sym_start` is off.
     /// (In QTM without `dedup`: jobs of one length can differ in cost there,
-    /// and `symstart`'s argument for it assumes they do not.)
+    /// and `symstart`'s argument for it assumes they do not.) `other`: the
+    /// cube's inverse, in CW its twin (`cw`).
     #[must_use]
-    pub fn sym_filter(&self, cube: Cube, inverse: Cube) -> SymFilter {
+    pub fn sym_filter(&self, cube: Cube, other: Cube) -> SymFilter {
         if !self.sym_start {
-            SymFilter::NONE
-        } else if self.metric.is_qtm() {
-            SymFilter::new(cube, inverse).without_dedup()
-        } else {
-            SymFilter::new(cube, inverse)
+            return SymFilter::NONE;
+        }
+        match self.metric {
+            Metric::Htm | Metric::Atm => SymFilter::new(cube, other),
+            Metric::Qtm => SymFilter::new(cube, other).without_dedup(),
+            Metric::Cw => SymFilter::clockwise(cube, other),
         }
     }
 
     /// The first target of a search: at least the root's bounds, at least
-    /// 1 (the cube is not solved), and in QTM of the parity of its corner
-    /// permutation (`metric`).
+    /// 1 (the cube is not solved), and in QTM and CW of the parity of its
+    /// corner permutation (`metric`).
     #[must_use]
     pub(crate) fn first_target(&self, cube: Cube, normal_bound: u8, inverse_bound: u8) -> u8 {
         let target = normal_bound.max(inverse_bound).max(1);
-        if self.metric.is_qtm() {
+        if self.metric.has_parity() {
             #[expect(clippy::cast_possible_truncation, reason = "a parity, 0 or 1")]
             let parity = cube.to_cubie().corner_parity() as u8;
             target + ((target ^ parity) & 1)
@@ -402,10 +406,10 @@ impl<'a> Solver<'a> {
         }
     }
 
-    /// The step between targets: 1, in QTM 2 (`first_target`).
+    /// The step between targets: 1, in QTM and CW 2 (`first_target`).
     #[must_use]
     pub(crate) fn target_step(&self) -> u8 {
-        if self.metric.is_qtm() {
+        if self.metric.has_parity() {
             2
         } else {
             1
@@ -550,8 +554,8 @@ impl<'a> Solver<'a> {
 
     /// Find one optimal solution: `None` if there is none within
     /// `MAX_TARGET` moves (`MAX_TARGET_QTM` in QTM; an unsolvable cube, or
-    /// a table whose bounds are too high). A QTM or ATM solution is in
-    /// canonical form (`metric::simplify`).
+    /// a table whose bounds are too high). A QTM, ATM or CW solution is in
+    /// canonical form (`Metric::write`).
     #[must_use]
     pub fn solve(&self, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
         match self.metric {
@@ -561,6 +565,7 @@ impl<'a> Solver<'a> {
                 (solution.map(|moves| crate::metric::simplify(&moves)), stats)
             }
             Metric::Atm => self.solve_atm(cube),
+            Metric::Cw => self.solve_cw(cube),
         }
     }
 
@@ -686,6 +691,7 @@ impl<'a> Solver<'a> {
             Metric::Htm => self.all_metric::<false>(cube, options),
             Metric::Qtm => self.all_metric::<true>(cube, options),
             Metric::Atm => self.all_atm(cube, options),
+            Metric::Cw => self.all_cw(cube, options),
         }
     }
 

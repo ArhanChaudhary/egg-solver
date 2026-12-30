@@ -211,7 +211,9 @@ impl Cocsep {
     /// others the same classes and symmetries (which index the H48 tables of
     /// every metric) with the depths of a BFS over the metric's own moves,
     /// the 12 quarter turns in QTM and the 45 turns of an axis in ATM (up to
-    /// 10 in QTM and 9 in HTM and ATM; the packed entries hold up to 15).
+    /// 10 in QTM and 9 in HTM and ATM; the packed entries hold up to 15). In
+    /// CW, where the coordinates of a class are not equally far from solved,
+    /// of a BFS over the coordinates (`clockwise_depths`).
     ///
     /// # Errors
     /// As `generate`, or if a depth is above 15 or some coordinate is not
@@ -222,6 +224,7 @@ impl Cocsep {
             Metric::Htm => return Ok(table),
             Metric::Qtm => depths_by(&table, &crate::gen::QUARTER_MOVES)?,
             Metric::Atm => depths_by(&table, &crate::gen::AXIS_MOVES)?,
+            Metric::Cw => clockwise_depths()?,
         };
         table.set_depths(&depths, metric)?;
         Ok(table)
@@ -432,6 +435,36 @@ fn depths_by<S: Step>(corners: &Cocsep, steps: &[S]) -> Result<Vec<u8>, TableErr
     }
     let entries = corners.entries.iter();
     Ok(entries.map(|&entry| depth[entry_class(entry)]).collect())
+}
+
+/// The clockwise turns that each cocsep coordinate needs: a BFS from the
+/// solved one by counterclockwise turns.
+///
+/// # Errors
+/// If some coordinate is not reached (a bug in the cube model).
+fn clockwise_depths() -> Result<Vec<u8>, TableError> {
+    let mut depth = vec![0xFFu8; N_COCSEP];
+    let mut order = Vec::with_capacity(N_COCSEP);
+    depth[cocsep(Cube::solved())] = 0;
+    order.push(Cube::solved());
+    let mut head = 0;
+    while head < order.len() {
+        let cube = order[head];
+        head += 1;
+        let next = depth[cocsep(cube)] + 1;
+        for mv in crate::gen::COUNTERCLOCKWISE_MOVES {
+            let child = cube.apply_move(mv);
+            let slot = &mut depth[cocsep(child)];
+            if *slot == 0xFF {
+                *slot = next;
+                order.push(child);
+            }
+        }
+    }
+    if order.len() != N_COCSEP {
+        return Err(model_error("coordinates reached", order.len(), N_COCSEP));
+    }
+    Ok(depth)
 }
 
 // ---------------------------------------------------------------------------
@@ -907,12 +940,18 @@ pub fn default_base(k: u32) -> u8 {
 /// time (50 random cubes, Zen 5, 16 threads) base 7 beats base 6 by 12% at
 /// h5, 23% at h6 and 46% at h7. From h8 on extrapolated: a base more for
 /// every five k.
+///
+/// CW distances are the longest. By solve time on random cubes (Zen 5, 16
+/// threads), against a base less and a base more: h0 57% and 3% less, h1
+/// 23% and 46%, h2 (base 13) 17%, h3 8% and 62%, h4 33% and 31%, h5 (base
+/// 13) 8%, h6 13% and 47%, h7 34% and 8%. From h8 on extrapolated.
 #[must_use]
 pub fn default_base_metric(k: u32, metric: Metric) -> u8 {
     match metric {
         Metric::Htm => default_base(k),
         Metric::Qtm => [9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12][k as usize],
         Metric::Atm => [6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8][k as usize],
+        Metric::Cw => [11, 12, 12, 13, 13, 14, 14, 14, 15, 15, 15, 16][k as usize],
     }
 }
 
@@ -992,7 +1031,7 @@ impl H48Table {
     /// # Errors
     /// Invalid metadata or insufficient memory for the declared table.
     pub fn from_memory(memory: Memory, meta: H48Meta) -> Result<Self, TableError> {
-        if meta.k > 11 || meta.base > 12 {
+        if checked_meta(meta.k, meta.base.into(), meta.metric).is_none() {
             return Err(TableError::BadMeta(format!(
                 "{} {} {}",
                 meta.k, meta.base, meta.metric
@@ -1139,22 +1178,22 @@ pub fn meta_path(path: &str) -> String {
     }
 }
 
-/// `k` and `base` if usable: the search relies on bounds below 16 (`base +
-/// 3` and 4-bit group minima) and on the index layout of `k`.
+/// `k` and `base` if usable: the searches rely on the base
+/// (`Metric::max_base`) and on the index layout of `k`.
 fn checked_meta(k: u32, base: u32, metric: Metric) -> Option<H48Meta> {
     match (k, u8::try_from(base)) {
-        (0..=11, Ok(base @ 0..=12)) => Some(H48Meta { k, base, metric }),
+        (0..=11, Ok(base)) if base <= metric.max_base() => Some(H48Meta { k, base, metric }),
         _ => None,
     }
 }
 
 /// Read a table's `k`, `base` and metric: from the file's trailer (`file`),
 /// else from its sidecar meta file (`meta_path`: `k base`, or `k base qtm`
-/// for a QTM table, `k base atm` for an ATM one).
+/// for a QTM table, `k base atm` for an ATM one, `k base cw` for a CW one).
 ///
 /// # Errors
 /// If neither can be read, or they do not hold `k <= 11` and a base of at
-/// most 12, or the trailer's data size is not that of `k`.
+/// most `Metric::max_base`, or the trailer's data size is not that of `k`.
 pub fn read_meta(path: &str) -> Result<H48Meta, TableError> {
     if let Some(trailer) = file::read_trailer(path)? {
         return match checked_meta(trailer.k, u32::from(trailer.base), trailer.metric) {

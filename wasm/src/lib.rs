@@ -15,7 +15,8 @@
 //! The solving and generating exports take a `metric` argument: 0 the
 //! table's metric (HTM for HTM tables, the default and the behaviour before
 //! QTM; for `egg_solver_generate`: HTM), 1 HTM, 2 QTM (the quarter-turn
-//! metric, on any table), 3 ATM (the axial-turn metric, on an ATM table).
+//! metric, on any table but a CW one), 3 ATM (the axial-turn metric, on an
+//! ATM table), 4 CW (clockwise quarter turns only, on any table).
 //! Callers that pass fewer arguments get 0 (wasm fills missing arguments
 //! with zeros).
 
@@ -100,9 +101,9 @@ pub extern "C" fn egg_solver_after_initialize() {
 
 /// The module's state between calls.
 struct State {
-    /// The cocsep tables of HTM, QTM and ATM, each made on first use
+    /// The cocsep tables of HTM, QTM, ATM and CW, each made on first use
     /// (`corners`).
-    corners: [Option<Cocsep>; 3],
+    corners: [Option<Cocsep>; 4],
     table: Option<H48Table>,
     /// A table file being copied in by the caller (`egg_solver_table_buffer`).
     incoming: Option<Memory>,
@@ -113,7 +114,7 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    corners: [None, None, None],
+    corners: [None, None, None, None],
     table: None,
     incoming: None,
     output: String::new(),
@@ -127,12 +128,13 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The cocsep table of `metric` in the state (`State::corners`), made now
 /// if it is not yet (it takes ~0.2 s).
-fn corners(corners: &mut [Option<Cocsep>; 3], metric: Metric) -> Result<&Cocsep, String> {
-    let [htm, qtm, atm] = corners;
+fn corners(corners: &mut [Option<Cocsep>; 4], metric: Metric) -> Result<&Cocsep, String> {
+    let [htm, qtm, atm, cw] = corners;
     let corners = match metric {
         Metric::Htm => htm,
         Metric::Qtm => qtm,
         Metric::Atm => atm,
+        Metric::Cw => cw,
     };
     match corners {
         Some(corners) => Ok(corners),
@@ -148,8 +150,9 @@ fn metric_of(metric: u32, table: Option<&H48Table>) -> Result<Metric, String> {
         1 => Ok(Metric::Htm),
         2 => Ok(Metric::Qtm),
         3 => Ok(Metric::Atm),
+        4 => Ok(Metric::Cw),
         _ => Err(format!(
-            "metric {metric}: 0 (the table's), 1 (htm), 2 (qtm) or 3 (atm)"
+            "metric {metric}: 0 (the table's), 1 (htm), 2 (qtm), 3 (atm) or 4 (cw)"
         )),
     }
 }
@@ -352,9 +355,9 @@ fn table_json(table: &H48Table) -> String {
 }
 
 /// Generate table hk (k = 0..6) of `metric` (module docs: 0 or 1 HTM, 2
-/// QTM, 3 ATM) in memory (`base` 0: the default for `k` and the metric) on
-/// `threads` threads (0: all), replacing the current table. Output: as
-/// `egg_solver_table_load`.
+/// QTM, 3 ATM, 4 CW) in memory (`base` 0: the default for `k` and the
+/// metric) on `threads` threads (0: all), replacing the current table.
+/// Output: as `egg_solver_table_load`.
 #[unsafe(no_mangle)]
 pub extern "C" fn egg_solver_generate(k: u32, base: u32, threads: u32, metric: u32) -> i32 {
     with_state(|state| {
@@ -369,8 +372,8 @@ pub extern "C" fn egg_solver_generate(k: u32, base: u32, threads: u32, metric: u
             0 => default_base_metric(k, metric),
             b => u8::try_from(b)
                 .ok()
-                .filter(|&b| (1..=12).contains(&b))
-                .ok_or(format!("base {b}: 1..12"))?,
+                .filter(|&b| (1..=metric.max_base()).contains(&b))
+                .ok_or(format!("base {b}: 1..{}", metric.max_base()))?,
         };
         state.table = None;
         state.incoming = None;
@@ -502,6 +505,7 @@ fn generate_shares(metric: Metric, base: u8) -> egg_solver::gen::progress::Share
         Metric::Htm => (PREFIX_HTM, INDEX_HTM, EXPAND_HTM),
         Metric::Qtm => (PREFIX_QTM, INDEX_QTM, EXPAND_QTM),
         Metric::Atm => (PREFIX_ATM, INDEX_HTM, EXPAND_HTM),
+        Metric::Cw => (PREFIX_CW, INDEX_HTM, EXPAND_CW),
     };
     egg_solver::gen::progress::Shares {
         prefix,
@@ -517,6 +521,8 @@ const PREFIX_QTM: u32 = 30;
 const INDEX_QTM: u32 = 450;
 const EXPAND_QTM: u32 = 170;
 const PREFIX_ATM: u32 = 6;
+const PREFIX_CW: u32 = 10;
+const EXPAND_CW: u32 = 185;
 
 #[cfg(not(wasm_threads))]
 #[link(wasm_import_module = "egg_solver")]

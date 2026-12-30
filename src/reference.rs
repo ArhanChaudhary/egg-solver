@@ -1,6 +1,6 @@
-//! What a plain recursive search (`atm::reference`) needs beside its moves:
-//! the iterations over the target length, the solutions found, and when to
-//! give up.
+//! What the plain recursive searches of ATM and CW (`atm::reference`,
+//! `cw::reference`) share: the iterations over the target length, the
+//! solutions found, and when to give up.
 
 use crate::simd::Cube;
 use crate::solutions::{Collector, Options, Solutions, Stopped};

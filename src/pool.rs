@@ -1,5 +1,5 @@
-//! The threads of the ATM search (`atm`): a set of cubes, whose jobs all
-//! threads share. The search itself is that of the lanes (`Lane`).
+//! The threads of the ATM and CW searches (`atm`, `cw`): a set of cubes,
+//! whose jobs all threads share. The searches differ in their lanes (`Lane`).
 //!
 //! A cube's search is a sequence of iterations, one per target length. An
 //! `Iteration` is a list of jobs (prefixes of the solution), claimed in

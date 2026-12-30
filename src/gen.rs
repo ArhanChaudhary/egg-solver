@@ -18,8 +18,13 @@
 //! A QTM table (`Generator::metric`) is the same BFS over the 12 quarter
 //! turns only: a half turn is two quarter turns, so the levels are the QTM
 //! distances of the cosets. An ATM table is the BFS over the 45 turns of an
-//! axis (`atm::moves`). (The move set is closed under inverses in every
-//! metric, as the backward steps need.)
+//! axis (`atm::moves`). (The move set is closed under inverses in these
+//! metrics, as the backward steps need.)
+//!
+//! A CW table cannot be made this way: an entry stands for a coset and its
+//! mirror images, but the way to a coset by clockwise turns goes to its
+//! mirror image by counterclockwise ones. `dfs` makes those tables, for
+//! every k.
 
 pub mod collapse;
 pub mod dfs;
@@ -112,6 +117,19 @@ pub const QUARTER_MOVES: [Move; 12] = [
     Move::B,
     Move::B3,
 ];
+
+/// Whether the BFS makes tables hk of `metric` (else `dfs` does): on the
+/// true coordinates h0 and h11, and not in CW (see the module docs).
+#[must_use]
+pub const fn has_bfs(k: u32, metric: Metric) -> bool {
+    matches!(k, 0 | 11) && !matches!(metric, Metric::Cw)
+}
+
+/// The 6 counterclockwise quarter turns. A cube that clockwise turns solve is
+/// reached from the solved one by their inverses, last one first: the steps
+/// of a CW table.
+pub const COUNTERCLOCKWISE_MOVES: [Move; 6] =
+    [Move::U3, Move::D3, Move::R3, Move::L3, Move::F3, Move::B3];
 
 /// A cube of table entry `index`.
 #[inline(always)]
@@ -313,8 +331,27 @@ impl Generator<'_> {
                 Metric::Htm => self.run_steps::<_, FACES>(memory, &Move::ALL),
                 Metric::Qtm => self.run_steps::<_, FACES>(memory, &QUARTER_MOVES),
                 Metric::Atm => self.run_steps::<_, AXIS_BATCH>(memory, &AXIS_MOVES),
+                Metric::Cw => Err(TableError::Generate(
+                    "CW tables are made by depth-first passes, not by BFS".into(),
+                )),
             }
         }
+    }
+
+    /// Whether there is a BFS for these settings, with bases that the
+    /// searches can use.
+    fn check(&self) -> Result<(), TableError> {
+        if !has_bfs(self.k, self.metric) {
+            return Err(TableError::Generate(format!(
+                "BFS only on true coordinates (h0, h11), not h{}",
+                self.k
+            )));
+        }
+        let max_base = self.metric.max_base();
+        if self.base > max_base || self.derived.iter().any(|(meta, _)| meta.base > max_base) {
+            return Err(TableError::Generate(format!("base above {max_base}")));
+        }
+        Ok(())
     }
 
     /// `run` over the moves `steps`, `WIDTH` of them at once in a backward
@@ -327,15 +364,7 @@ impl Generator<'_> {
         memory: &Memory,
         steps: &[S],
     ) -> Result<Vec<u64>, TableError> {
-        if self.k != 0 && self.k != 11 {
-            return Err(TableError::Generate(format!(
-                "BFS only on true coordinates (h0, h11), not h{}",
-                self.k
-            )));
-        }
-        if self.base > 12 || self.derived.iter().any(|(meta, _)| meta.base > 12) {
-            return Err(TableError::Generate("table base is above 12".into()));
-        }
+        self.check()?;
         let n_words = table_words(self.k)?;
         // SAFETY: the caller grants writable memory without byte aliases.
         let words = unsafe { memory.words()? };

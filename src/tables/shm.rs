@@ -9,7 +9,7 @@
 //! trailer is written last, after the data is in and its checksum checked:
 //! a segment without one is still loading, or its load was interrupted. The
 //! key is legacy ASCII "co" (retained for compatibility), then k, then base (`key`: 0x636f0b0a for h11
-//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one: `metric_key`), so every run of a table finds the same segment; every attach
+//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one, a CW table's both: `metric_key`), so every run of a table finds the same segment; every attach
 //! compares the segment's trailer with the table file's (k, base, size,
 //! distribution, checksum), so a segment of another table under that key is
 //! never used.
@@ -66,14 +66,15 @@ pub fn key(k: u32, base: u8) -> u32 {
 
 /// The segment key of table hk with `base` of `metric`: `key`, with the top
 /// bit of the k byte set for QTM (0x636f8709 for a QTM h7 of base 9) and
-/// the next one for ATM (0x636f4709), so that the tables of every metric can
-/// be loaded at once.
+/// the next one for ATM (0x636f4709), both for CW (0x636fc709), so that the
+/// tables of every metric can be loaded at once.
 #[must_use]
 pub fn metric_key(k: u32, base: u8, metric: Metric) -> u32 {
     let mark = match metric {
         Metric::Htm => 0,
         Metric::Qtm => 0x8000,
         Metric::Atm => 0x4000,
+        Metric::Cw => 0xC000,
     };
     key(k, base) | mark
 }
@@ -964,6 +965,7 @@ mod tests {
         assert_eq!(metric_key(7, 9, Metric::Htm), 0x636f_0709);
         assert_eq!(metric_key(7, 9, Metric::Qtm), 0x636f_8709);
         assert_eq!(metric_key(7, 9, Metric::Atm), 0x636f_4709);
+        assert_eq!(metric_key(7, 14, Metric::Cw), 0x636f_c70e);
         assert_eq!(parse_key("0x636f0709"), Some(0x636f_0709));
         assert_eq!(parse_key("1668220681"), Some(0x636f_0709));
         for bad in ["0", "0x0", "x", "0x100000000", "-1", ""] {

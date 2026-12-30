@@ -2338,6 +2338,7 @@ pub fn run_lanes(
         Metric::Htm => run_lanes_metric::<false>(solver, cubes, next, stop, n_lanes, done),
         Metric::Qtm => run_lanes_metric::<true>(solver, cubes, next, stop, n_lanes, done),
         Metric::Atm => run_lanes_atm(solver, cubes, next, stop, n_lanes, done),
+        Metric::Cw => run_lanes_cw(solver, cubes, next, stop, n_lanes, done),
     }
 }
 
@@ -2351,6 +2352,18 @@ pub fn run_lanes_atm(
     done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
     run_pool::<crate::atm::lane::Lane>(solver, cubes, next, stop, n_lanes, done);
+}
+
+/// `run_lanes` for a solver of CW (`crate::cw`): `run_pool`.
+pub fn run_lanes_cw(
+    solver: &Solver,
+    cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+    next: &std::sync::atomic::AtomicUsize,
+    stop: &std::sync::atomic::AtomicBool,
+    n_lanes: usize,
+    done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+) {
+    run_pool::<crate::cw::lane::Lane>(solver, cubes, next, stop, n_lanes, done);
 }
 
 /// `run_lanes` with the lanes `L`. There a thread's lanes share the jobs of

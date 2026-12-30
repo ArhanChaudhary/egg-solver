@@ -62,6 +62,7 @@ fn radius(metric: Metric) -> usize {
         Metric::Htm => 5,
         Metric::Qtm => 6,
         Metric::Atm => panic!("ATM lists: tests/atm.rs"),
+        Metric::Cw => panic!("CW lists: tests/cw.rs"),
     }
 }
 
