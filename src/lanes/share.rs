@@ -69,6 +69,12 @@
 //! code of its own (the `ALL` parameter of `Worker` and `Lane`), so that it
 //! does not change how the search for one solution compiles.
 
+mod pinned;
+#[cfg(target_family = "wasm")]
+mod progress;
+mod sync;
+mod trace;
+
 use super::{
     extend_jobs, job_key, key_index, max_target, moves_after, quantize, sort_by_keys, target_step,
     Job, Lane, Node, Phase, Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
@@ -80,43 +86,18 @@ use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats, ALLOWED_AFTER, ALL_MOVES};
 use crate::symstart::SymFilter;
 use crossbeam_utils::CachePadded;
-// (No poisoning to check per lock, so less code around the locks than with
-// std's Mutex. On wasm: `Mutex` below.)
-#[cfg(not(target_family = "wasm"))]
-use parking_lot::Mutex;
+#[cfg(target_family = "wasm")]
+pub use progress::SEARCH_PROGRESS;
+#[cfg(target_family = "wasm")]
+pub(crate) use progress::{search_claimed, search_published};
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::Arc;
 use std::time::Instant;
-
-/// On wasm, std's Mutex with `parking_lot`'s `lock` (the guard; a poisoned
-/// lock is used as it is, as `parking_lot` has no poisoning). `parking_lot_core`
-/// parks wasm threads only with its `nightly` feature: on stable Rust its
-/// parker panics as soon as a lock is contended.
-#[cfg(target_family = "wasm")]
-struct Mutex<T>(std::sync::Mutex<T>);
-
-#[cfg(target_family = "wasm")]
-impl<T> Mutex<T> {
-    fn new(value: T) -> Mutex<T> {
-        Mutex(std::sync::Mutex::new(value))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[cfg(test)]
-    fn into_inner(self) -> T {
-        self.0
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
+use sync::{Mutex, SpinRw};
+use trace::{tlog, trace_build, trace_found, trace_iteration};
 
 /// Parents per task of a parallel job extension, and the smallest job lists
 /// extended or sorted in parallel (when threads are waiting for work).
@@ -346,110 +327,6 @@ fn touched<T: Clone>(capacity: usize, value: T) -> Vec<T> {
 /// and `Pool::bufs` (with -c 1, two cubes overlap and builds are one at a
 /// time).
 const WARM_BUFFERS: usize = 3;
-
-/// A reader-writer spin lock. The threads of a pool have cores of their
-/// own and hold it briefly: waiting must not sleep (with `std`'s lock,
-/// readers queued behind a writer sleep in the kernel, for tens of us).
-struct SpinRw<T> {
-    /// Readers, plus `SPIN_W` while a writer holds or waits for the lock.
-    state: AtomicU32,
-    data: UnsafeCell<T>,
-}
-
-const SPIN_W: u32 = 1 << 31;
-
-// (A lock.)
-unsafe impl<T: Send + Sync> Sync for SpinRw<T> {}
-
-struct SpinRead<'l, T>(&'l SpinRw<T>);
-struct SpinWrite<'l, T>(&'l SpinRw<T>);
-
-impl<T> SpinRw<T> {
-    fn new(v: T) -> SpinRw<T> {
-        SpinRw {
-            state: AtomicU32::new(0),
-            data: UnsafeCell::new(v),
-        }
-    }
-
-    fn read(&self) -> SpinRead<'_, T> {
-        let mut i = 0;
-        loop {
-            let state = self.state.load(Relaxed);
-            if state & SPIN_W == 0
-                && self
-                    .state
-                    .compare_exchange_weak(state, state + 1, Acquire, Relaxed)
-                    .is_ok()
-            {
-                return SpinRead(self);
-            }
-            spin_wait(&mut i);
-        }
-    }
-
-    /// (New readers wait while a writer waits for the others to leave.)
-    fn write(&self) -> SpinWrite<'_, T> {
-        let mut i = 0;
-        while self.state.fetch_or(SPIN_W, Acquire) & SPIN_W != 0 {
-            while self.state.load(Relaxed) & SPIN_W != 0 {
-                spin_wait(&mut i);
-            }
-        }
-        while self.state.load(Acquire) != SPIN_W {
-            spin_wait(&mut i);
-        }
-        SpinWrite(self)
-    }
-}
-
-/// One wait of a spin lock: spins, then yields (if threads outnumber the
-/// cores, the holder may be waiting for one: with pure spinning the pool
-/// stalls).
-#[inline(always)]
-fn spin_wait(i: &mut u32) {
-    *i += 1;
-    if *i < 256 {
-        std::hint::spin_loop();
-    } else {
-        std::thread::yield_now();
-    }
-}
-
-impl<T> std::ops::Deref for SpinRead<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: no writer while a reader holds the lock.
-        unsafe { &*self.0.data.get() }
-    }
-}
-
-impl<T> Drop for SpinRead<'_, T> {
-    fn drop(&mut self) {
-        self.0.state.fetch_sub(1, Release);
-    }
-}
-
-impl<T> std::ops::Deref for SpinWrite<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: the writer holds the lock alone.
-        unsafe { &*self.0.data.get() }
-    }
-}
-
-impl<T> std::ops::DerefMut for SpinWrite<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: the writer holds the lock alone.
-        unsafe { &mut *self.0.data.get() }
-    }
-}
-
-impl<T> Drop for SpinWrite<'_, T> {
-    fn drop(&mut self) {
-        self.0.state.store(0, Release);
-    }
-}
 
 /// A cube being solved by any number of lanes. (Its shared atomics, written
 /// at different rates, and the rarely written fields are on cache lines of
@@ -1112,14 +989,6 @@ impl Drop for Pool<'_> {
     }
 }
 
-/// (trace) Append a line to the pool's trace.
-fn tlog(pool: &Pool, args: std::fmt::Arguments) {
-    use std::fmt::Write;
-    let mut out = pool.trace_out.lock();
-    let _ = out.write_fmt(args);
-    out.push('\n');
-}
-
 /// `retain` predicate of the open list: drops (and unlists) the cubes with
 /// nothing left to claim.
 fn keep_open(ctx: &Arc<CubeCtx>) -> bool {
@@ -1511,68 +1380,6 @@ fn plan_first_pass<const QTM: bool>(inner: &mut Inner, solver: &Solver, span: u8
         inner.phases = u32::from((pass_target - inner.target) / step) + 1;
         inner.target = pass_target;
     }
-}
-
-/// (trace) The end of `ctx`'s current iteration (`now`): when its threads
-/// finished, its run (ms from the cube's start), when its claims ran out
-/// (and its nodes, jobs, donations and splits).
-#[cold]
-#[expect(clippy::cast_precision_loss, reason = "trace output")]
-fn trace_iteration(pool: &Pool, ctx: &CubeCtx, inner: &Inner, now: Instant) {
-    let rarely_written = &ctx.rarely_written;
-    let ran_out_ms = rarely_written.claims_ran_out_ns.swap(0, Relaxed) as f64 * 1e-6;
-    let nodes = rarely_written.iteration_nodes.swap(0, Relaxed);
-    let seconds = (now - inner.published).as_secs_f64();
-    // Threads' finish times in this iteration (ms), sorted.
-    let published_ns = (inner.published - ctx.started).as_nanos();
-    let mut finish: Vec<f64> = ctx
-        .thread_done_ns
-        .iter()
-        .map(|t| t.swap(0, Relaxed))
-        .filter(|&t| u128::from(t) > published_ns)
-        .map(|t| t as f64 * 1e-6)
-        .collect();
-    finish.sort_by(f64::total_cmp);
-    let quantile = |percent: usize| {
-        finish
-            .get(finish.len().saturating_sub(1) * percent / 100)
-            .copied()
-            .unwrap_or(0.0)
-    };
-    tlog(
-        pool,
-        format_args!(
-            "trace cube {} T {} finish threads {} q10 {:.3} q50 {:.3} q90 {:.3} max {:.3}",
-            ctx.index,
-            inner.target,
-            finish.len(),
-            quantile(10),
-            quantile(50),
-            quantile(90),
-            quantile(100)
-        ),
-    );
-    let counters = if pool.trace_bits & TRACE_COUNTERS == 0 {
-        String::new()
-    } else {
-        format!(
-            ", nodes {nodes} jobs {} donated {} splits {} ({:.2} Gnodes/s)",
-            rarely_written.iteration_jobs.swap(0, Relaxed),
-            rarely_written.iteration_donations.swap(0, Relaxed),
-            rarely_written.iteration_splits.swap(0, Relaxed),
-            nodes as f64 / seconds * 1e-9
-        )
-    };
-    tlog(
-        pool,
-        format_args!(
-            "trace cube {} T {} ran {:.3} .. {:.3} ms, claims out at {ran_out_ms:.3}{counters}",
-            ctx.index,
-            inner.target,
-            (inner.published - ctx.started).as_secs_f64() * 1e3,
-            (now - ctx.started).as_secs_f64() * 1e3,
-        ),
-    );
 }
 
 /// Fewer cubes in progress than threads / `FEW` build in stages, and their
@@ -2309,51 +2116,6 @@ fn build_task<const QTM: bool>(
     true
 }
 
-/// (WebAssembly only) Where the search of the cube whose iteration was
-/// published last has got to, for a page's progress bar: the iteration's
-/// target length, the number of iterations it stands for (above 1: a first
-/// pass, every length up to the target), its claim entries claimed so far,
-/// and how many it has. Written when an iteration is published and when
-/// jobs are claimed; another thread reads the words in the module's shared
-/// memory while this one searches. With one cube at a time they describe
-/// that cube.
-#[cfg(target_family = "wasm")]
-pub static SEARCH_PROGRESS: [AtomicU32; 4] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
-
-/// (WebAssembly) The permille of the current iteration's jobs claimed when
-/// the progress hook was last called (`gen::progress::notify`).
-#[cfg(target_family = "wasm")]
-static SEARCH_NOTIFIED: AtomicU32 = AtomicU32::new(0);
-
-/// (WebAssembly) `claimed` of the iteration's `jobs` are taken up: record
-/// it, and call the progress hook when another permille is done.
-#[cfg(target_family = "wasm")]
-pub(crate) fn search_claimed(claimed: u32, jobs: u32) {
-    SEARCH_PROGRESS[2].fetch_max(claimed, Relaxed);
-    let permille =
-        u32::try_from(u64::from(claimed) * 1000 / u64::from(jobs.max(1))).unwrap_or(1000);
-    if SEARCH_NOTIFIED.fetch_max(permille, Relaxed) < permille {
-        crate::gen::progress::notify();
-    }
-}
-
-/// (WebAssembly) An iteration with target `target`, standing for
-/// `iterations` of them, starts on `entries` claim entries.
-#[cfg(target_family = "wasm")]
-pub(crate) fn search_published(target: u32, iterations: u32, entries: usize) {
-    SEARCH_PROGRESS[0].store(target, Relaxed);
-    SEARCH_PROGRESS[1].store(iterations, Relaxed);
-    SEARCH_PROGRESS[2].store(0, Relaxed);
-    SEARCH_PROGRESS[3].store(u32::try_from(entries).unwrap_or(u32::MAX), Relaxed);
-    SEARCH_NOTIFIED.store(0, Relaxed);
-    crate::gen::progress::notify();
-}
-
 /// Publish the (extended and sorted) jobs of the new iteration of `ctx`.
 fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
     // SAFETY: as in `build`.
@@ -2398,107 +2160,6 @@ fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
         // Exercise a worker taking over immediately after publication.
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-}
-
-/// (trace) The build of `ctx`'s current iteration: its times (ms from the
-/// cube's start), and per stage its tasks, threads and times.
-#[cold]
-fn trace_build(pool: &Pool, ctx: &CubeCtx, inner: &Inner, sorted: Instant) {
-    let ms = |t: Instant| (t - ctx.started).as_secs_f64() * 1e3;
-    let stages = if inner.sort_stages_ended[2] > inner.extended {
-        let [keys, scatter, buckets] = inner.sort_stages_ended.map(ms);
-        format!(" (parallel: keys {keys:.3} scatter {scatter:.3} buckets {buckets:.3})")
-    } else {
-        String::new()
-    };
-    tlog(
-        pool,
-        format_args!(
-            "trace cube {} T {} phases {} jobs {} feasible {} build {:.3} .. {:.3} ms \
-         (extended {:.3} sorted {:.3}){stages}",
-            ctx.index,
-            inner.target,
-            inner.phases,
-            inner.jobs.len(),
-            inner.feasible,
-            ms(inner.build_started),
-            ms(Instant::now()),
-            ms(inner.extended),
-            ms(sorted)
-        ),
-    );
-    for stage in ST_EXT..=ST_BUCKETS {
-        // (thread + 1, start, end)
-        let tasks: Vec<(u32, f32, f32)> = ctx.task_log[(stage - 1) * 256..stage * 256]
-            .iter()
-            .filter(|entry| entry[0].load(Relaxed) != 0)
-            .map(|entry| {
-                (
-                    entry[0].swap(0, Relaxed),
-                    f32::from_bits(entry[1].load(Relaxed)),
-                    f32::from_bits(entry[2].load(Relaxed)),
-                )
-            })
-            .collect();
-        if tasks.is_empty() {
-            continue;
-        }
-        let mut threads: Vec<u32> = tasks.iter().map(|task| task.0).collect();
-        threads.sort_unstable();
-        threads.dedup();
-        let first = tasks.iter().map(|task| task.1).fold(f32::MAX, f32::min);
-        let last = tasks.iter().map(|task| task.2).fold(0f32, f32::max);
-        let sum: f32 = tasks.iter().map(|task| task.2 - task.1).sum();
-        let max = tasks
-            .iter()
-            .map(|task| task.2 - task.1)
-            .fold(0f32, f32::max);
-        tlog(
-            pool,
-            format_args!(
-                "  stage {stage} tasks {} threads {} first {first:.3} last {last:.3} \
-             sum {sum:.3} max {max:.3}",
-                tasks.len(),
-                threads.len()
-            ),
-        );
-    }
-}
-
-/// (trace) Lane `sl` (of a thread with `active_lanes` lanes) found the
-/// solution of `ctx`, `seconds` after its start: where in the iteration, the
-/// job's rank and start, and its nodes before the solution. (Cold, so that it
-/// stays out of line: inlined in `report`, it would change `Worker::rounds`'s
-/// register allocation and slow untraced runs.)
-#[cold]
-fn trace_found<const QTM: bool, const ALL: bool>(
-    pool: &Pool,
-    ctx: &CubeCtx,
-    sl: &SharedLane<QTM, ALL>,
-    active_lanes: usize,
-    seconds: f64,
-) {
-    // SAFETY: (trace) the iteration is still on.
-    let inner = unsafe { &*ctx.inner.get() };
-    let (_, next) = claim_fields(ctx.claim.load(Relaxed));
-    tlog(
-        pool,
-        format_args!(
-            "trace cube {} found {:.3} ms ({:.3} ms into T {}) job {} claimed {} feasible {} \
-             job started {:.3} ms into T, job nodes {} split {} active lanes {active_lanes} depth {}",
-            ctx.index,
-            seconds * 1e3,
-            inner.published.elapsed().as_secs_f64() * 1e3,
-            sl.lane.target,
-            sl.entry,
-            next,
-            inner.feasible,
-            sl.started.saturating_duration_since(inner.published).as_secs_f64() * 1e3,
-            sl.lane.stats.nodes - sl.nodes_at_start,
-            sl.split,
-            sl.lane.depth
-        ),
-    );
 }
 
 /// The job of claim `entry` of an iteration, its target and its phase (in a
@@ -4194,96 +3855,6 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 }
             }
         }
-    }
-}
-
-// Fixed placement of a share worker's state and stack frames within a 4 KiB
-// page, for `solve`. Zen 5 holds a load behind an older in-flight store that
-// matches it in address bits 11..0 in another page ("4K aliasing"). A
-// thread's stack starts at a fixed page offset, so without this the offsets
-// would be sums of the callers' frame sizes, and an edit of a caller could
-// slow the search by several percent.
-
-/// Page offset of the pinned `Worker`.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-const WORKER_OFFSET: usize = 0x40;
-
-/// Stack bytes added between the worker's page boundary and the frame that
-/// calls the round loop. (Tuned, as the page offset of `Worker::rounds`'s
-/// frame depends on it.)
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-const WORKER_DEPTH: usize = 384;
-
-/// The `Worker` at byte `WORKER_OFFSET` of a page-aligned stack slot.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-#[repr(C, align(4096))]
-struct PinnedWorker<'w, 'a, const QTM: bool> {
-    _pad: [std::mem::MaybeUninit<u8>; WORKER_OFFSET],
-    worker: Worker<'w, 'a, QTM>,
-}
-
-/// Calls `f` from a frame about `WORKER_DEPTH` bytes deeper.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-#[inline(never)]
-fn deeper<R>(f: impl FnOnce() -> R) -> R {
-    let pad = [std::mem::MaybeUninit::<u8>::uninit(); WORKER_DEPTH];
-    std::hint::black_box(&pad);
-    f()
-}
-
-impl Pool<'_> {
-    /// `run` with the worker's state and stack frames at fixed offsets
-    /// within a page (`PinnedWorker`, `WORKER_DEPTH`), as `solve` runs it.
-    /// (Not in `run` itself, which `bench` uses: its stream loop ran slower
-    /// with every pinned layout tried.)
-    pub fn run_pinned(
-        &self,
-        solver: &Solver,
-        nlanes: usize,
-        stop: &AtomicBool,
-        done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
-    ) {
-        match solver.metric() {
-            Metric::Htm => self.run_pinned_metric::<false>(solver, nlanes, stop, done),
-            Metric::Qtm => self.run_pinned_metric::<true>(solver, nlanes, stop, done),
-            // (Not pinned: that is for the other metrics' round loop.)
-            Metric::Atm | Metric::Cw => {
-                self.run(solver, nlanes, stop, done);
-            }
-        }
-    }
-
-    /// `run_pinned` in QTM if `QTM`, else in HTM.
-    fn run_pinned_metric<const QTM: bool>(
-        &self,
-        solver: &Solver,
-        nlanes: usize,
-        stop: &AtomicBool,
-        mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
-    ) {
-        let id = self.next_thread();
-        let worker = Worker::<QTM>::new(self, solver, nlanes, id, Output::One(&mut done));
-        // The worker in a page-aligned slot of this frame (realigned to a
-        // page), its loops' frames `WORKER_DEPTH` deeper.
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        let counts = {
-            let mut slot = PinnedWorker {
-                _pad: [std::mem::MaybeUninit::uninit(); WORKER_OFFSET],
-                worker,
-            };
-            let worker = &mut std::hint::black_box(&mut slot).worker;
-            deeper(|| {
-                worker.run(stop);
-                worker.counts
-            })
-        };
-        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-        let counts = {
-            let mut worker = worker;
-            worker.run(stop);
-            worker.counts
-        };
-        self.add_counts(&counts);
     }
 }
 
