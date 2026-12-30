@@ -241,10 +241,10 @@ impl SymFilter {
     /// positions (`position`) among `jobs`, a whole level (same length), in
     /// order. Does nothing unless the cube has a symmetry and an
     /// antisymmetry (`dedups`), or above `DEDUP_MAX_JOBS` jobs.
-    pub fn dedup<T>(
+    pub fn dedup<T, M: Ord>(
         &self,
         jobs: &mut Vec<T>,
-        moves: impl Fn(&T) -> &[u8],
+        moves: impl Fn(&T) -> &[M],
         position: impl Fn(&T) -> Cube,
     ) {
         if !self.dedups() || jobs.len() > DEDUP_MAX_JOBS {

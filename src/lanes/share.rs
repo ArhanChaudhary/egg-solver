@@ -693,13 +693,13 @@ impl<'a> Pool<'a> {
 
     /// `run` in ATM or CW, whose state is `shared`, for one solution or for
     /// all of them.
-    fn run_shared<L: crate::pool::Lane>(
+    fn run_shared<L: for<'r> crate::pool::Lane<Rules<'r> = Solver<'r>, Move = u8>>(
         &self,
         shared: &crate::pool::Shared<L>,
         solver: &Solver,
         nlanes: usize,
         stop: &AtomicBool,
-        output: crate::pool::Output,
+        output: crate::pool::Output<u8>,
     ) -> Stats {
         let source = crate::pool::Source {
             cubes: self.cubes,

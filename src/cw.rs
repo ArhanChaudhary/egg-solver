@@ -217,6 +217,11 @@ mod tests {
     use crate::cubie::{CubieCube, Rng};
     use crate::simd::{SYM_MIRROR, SYM_MOVE_MAP};
 
+    /// The faces of `set`.
+    pub(super) fn faces(set: u8) -> impl Iterator<Item = usize> {
+        crate::pool::bits(set.into()).map(usize::from)
+    }
+
     #[test]
     fn the_inversion_makes_turns_clockwise_again() {
         assert!(SYM_MIRROR[SYM_INVERSION]);

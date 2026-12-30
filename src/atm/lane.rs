@@ -25,7 +25,8 @@ use super::moves::{
 };
 use super::order::{self, State};
 use super::{choose_side, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
-use crate::pool::{self, Outcome, Prefix, Visit};
+use crate::metric::Metric;
+use crate::pool::{self, bits, Outcome, Prefix, Visit, MAX_JOB_LEN};
 use crate::simd::{Aligned32, Cube, AXIS_TURNS};
 use crate::solver::{Solver, MAX_TARGET};
 use crate::symstart::SymFilter;
@@ -400,12 +401,15 @@ pub(crate) struct Lane {
     /// The job's moves (on the cube).
     prefix: Prefix,
     /// (The statistic: `WEIGHTS`.)
-    outcome: Outcome,
+    outcome: Outcome<u8>,
     nodes: [Node; MAX_NODES],
 }
 
 impl pool::Lane for Lane {
-    const JOB_LEN: usize = 3;
+    type Rules<'a> = Solver<'a>;
+    type Notation = Metric;
+    type Move = u8;
+    type Job = [u8; MAX_JOB_LEN];
     type Piece = Piece;
     const GROUP: usize = LANES;
     type Batch = Batch;
@@ -414,17 +418,21 @@ impl pool::Lane for Lane {
         super::sides(cube)
     }
 
-    fn turn_other(cube: Cube, mv: u8) -> Cube {
+    fn turn_other(_: &Solver, cube: Cube, mv: u8) -> Cube {
         premove_inverse(cube, mv.into())
     }
 
-    fn moves_after(job: &[u8], once: bool) -> u64 {
+    fn moves_after(_: &Solver, job: &[u8], once: bool, with: impl FnMut(u8)) {
         let after = |state, &mv: &u8| order::after(state, mv, once);
-        order::allowed(job.iter().fold(NO_AXIS, after))
+        bits(order::allowed(job.iter().fold(NO_AXIS, after))).for_each(with);
     }
 
     fn keep(filter: &SymFilter, job: &[u8]) -> bool {
         filter.keep_axis_turns(job)
+    }
+
+    fn max_job_len(_: &Solver) -> usize {
+        3
     }
 
     fn new() -> Lane {
@@ -509,7 +517,7 @@ impl pool::Lane for Lane {
     }
 
     #[inline(always)]
-    fn outcome(&mut self) -> &mut Outcome {
+    fn outcome(&mut self) -> &mut Outcome<u8> {
         &mut self.outcome
     }
 

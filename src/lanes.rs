@@ -1785,7 +1785,7 @@ pub fn run_lanes_cw(
 /// `run_lanes` with the lanes `L`. There a thread's lanes share the jobs of
 /// a few cubes, as those of all threads do in `lanes::share`: it is a pool
 /// of this thread alone.
-fn run_pool<L: crate::pool::Lane>(
+fn run_pool<L: for<'a> crate::pool::Lane<Rules<'a> = Solver<'a>, Move = u8>>(
     solver: &Solver,
     cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
     next: &std::sync::atomic::AtomicUsize,

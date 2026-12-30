@@ -10,17 +10,6 @@ use super::{turn, turn_other};
 use crate::simd::Cube;
 use crate::solver::Solver;
 
-/// The faces of `set`, from the lowest.
-#[inline(always)]
-pub(super) fn faces(mut set: u8) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        let face = set.trailing_zeros() as usize;
-        let more = set != 0;
-        set &= set.wrapping_sub(1);
-        more.then_some(face & 7)
-    })
-}
-
 /// A byte of 1 for each of eight.
 const EACH: u64 = 0x0101_0101_0101_0101;
 
@@ -273,6 +262,7 @@ fn look_up_corners(
 mod tests {
     use super::*;
     use crate::cubie::Rng;
+    use crate::cw::tests::faces;
     use crate::cw::FACES;
     use crate::metric::Metric;
 

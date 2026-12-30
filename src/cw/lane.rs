@@ -8,13 +8,13 @@
 //! (without a lookup if a turn is made again: `Again`). The lookups of
 //! several lanes are made together (`batch`).
 
-use super::batch::{faces, Asked, Batch, Bounds, Lookup, GROUP};
+use super::batch::{Asked, Batch, Bounds, Lookup, GROUP};
 use super::{
     allowed_after, barred_after, choose_side, last_turn, solution, turn, turn_other, turned, Again,
     Last, NO_TURN,
 };
 use crate::metric::Metric;
-use crate::pool::{self, Outcome, Prefix, Visit};
+use crate::pool::{self, bits, Outcome, Prefix, Visit, MAX_JOB_LEN};
 use crate::simd::Cube;
 use crate::solver::Solver;
 use crate::symstart::SymFilter;
@@ -136,7 +136,7 @@ pub(crate) struct Lane {
     /// Those of the job's root, by side.
     root_lookups: [Lookup; 2],
     /// (The statistic: `weight`.)
-    outcome: Outcome,
+    outcome: Outcome<u8>,
     nodes: [Node; MAX_NODES],
 }
 
@@ -156,7 +156,10 @@ fn last_of(job: &[u8]) -> Last {
 }
 
 impl pool::Lane for Lane {
-    const JOB_LEN: usize = 6;
+    type Rules<'a> = Solver<'a>;
+    type Notation = Metric;
+    type Move = u8;
+    type Job = [u8; MAX_JOB_LEN];
     type Piece = Piece;
     const GROUP: usize = GROUP;
     type Batch = Batch;
@@ -165,16 +168,20 @@ impl pool::Lane for Lane {
         super::sides(cube)
     }
 
-    fn turn_other(cube: Cube, mv: u8) -> Cube {
+    fn turn_other(_: &Solver, cube: Cube, mv: u8) -> Cube {
         turn_other(cube, usize::from(mv / 3))
     }
 
-    fn moves_after(job: &[u8], _: bool) -> u64 {
-        faces(allowed_after(last_of(job))).fold(0, |moves, face| moves | 1 << (3 * face))
+    fn moves_after(_: &Solver, job: &[u8], _: bool, mut with: impl FnMut(u8)) {
+        bits(allowed_after(last_of(job)).into()).for_each(|face| with(3 * face));
     }
 
     fn keep(filter: &SymFilter, job: &[u8]) -> bool {
         filter.keep_clockwise_turns(job)
+    }
+
+    fn max_job_len(_: &Solver) -> usize {
+        MAX_JOB_LEN
     }
 
     fn new() -> Lane {
@@ -234,7 +241,7 @@ impl pool::Lane for Lane {
     }
 
     #[inline(always)]
-    fn outcome(&mut self) -> &mut Outcome {
+    fn outcome(&mut self) -> &mut Outcome<u8> {
         &mut self.outcome
     }
 
@@ -447,6 +454,7 @@ impl Lane {
 mod tests {
     use super::*;
     use crate::cubie::{CubieCube, Rng};
+    use crate::cw::tests::faces;
     use crate::pool::Lane as _;
 
     /// A lane split after each visit: a piece holds all faces that passed at

@@ -210,13 +210,13 @@ impl Stopped {
     }
 }
 
-/// The distinct solutions of a cube (see the module docs).
+/// The distinct solutions of a cube (see the module docs), of moves `M`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Solutions {
+pub struct Solutions<M = u8> {
     /// The solutions, each in canonical form (in CW as clockwise quarter
     /// turns: `Metric::write`), by increasing length (in the search's
     /// metric), then by their moves' numbers.
-    pub solutions: Vec<Vec<u8>>,
+    pub solutions: Vec<Vec<M>>,
     /// The optimal length: that of the shortest solution. `None` if the
     /// cube has no solution within `max_length`.
     pub optimal: Option<u8>,
@@ -340,9 +340,52 @@ pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
     false
 }
 
+/// What the moves of a search make as solutions.
+pub(crate) trait Notation: Clone + Send {
+    type Move: Copy + Ord + Send + Sync;
+
+    /// The length of the longest solutions that are searched for.
+    fn max_length(&self) -> u8;
+
+    fn length(&self, moves: &[Self::Move]) -> usize;
+
+    /// See `canonical`.
+    fn canonical(&self, raw: &[Self::Move]) -> Option<Vec<Self::Move>>;
+
+    /// What `symmetries` make of a sequence of moves.
+    fn images(&self, symmetries: &SymFilter, moves: &[Self::Move]) -> Vec<Vec<Self::Move>>;
+
+    /// A canonical sequence as it is listed.
+    fn write(&self, moves: &[Self::Move]) -> Vec<Self::Move>;
+}
+
+impl Notation for Metric {
+    type Move = u8;
+
+    fn max_length(&self) -> u8 {
+        self.max_target()
+    }
+
+    fn length(&self, moves: &[u8]) -> usize {
+        Metric::length(*self, moves)
+    }
+
+    fn canonical(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        canonical(*self, raw)
+    }
+
+    fn images(&self, symmetries: &SymFilter, moves: &[u8]) -> Vec<Vec<u8>> {
+        symmetries.images(moves)
+    }
+
+    fn write(&self, moves: &[u8]) -> Vec<u8> {
+        Metric::write(*self, moves)
+    }
+}
+
 /// The solutions found for one cube so far, and how far to search.
-pub(crate) struct Collector {
-    metric: Metric,
+pub(crate) struct Collector<N: Notation = Metric> {
+    notation: N,
     /// `Options::plus` (`u8::MAX`: none).
     plus: u8,
     /// The last target to search: `Solutions::max_length` as far as known.
@@ -351,7 +394,7 @@ pub(crate) struct Collector {
     optimal: Option<u8>,
     /// (A B-tree, not a hash table: those share code with the hash tables
     /// of the search for one solution, whose machine code then changes.)
-    found: BTreeSet<Vec<u8>>,
+    found: BTreeSet<Vec<N::Move>>,
     truncated: bool,
     stopped: Option<Stopped>,
     /// The search reached its limit (then it is not stopped any more).
@@ -371,16 +414,16 @@ pub(crate) struct Collector {
     pub(crate) repeated: u64,
 }
 
-impl Collector {
-    /// For a search in `metric` on the jobs that `symmetries` keeps (of
+impl<N: Notation> Collector<N> {
+    /// For a search with the moves of `notation` on the jobs that `symmetries` keeps (of
     /// the cube; `SymFilter::NONE`: on all jobs).
-    pub(crate) fn new(metric: Metric, options: &Options, symmetries: SymFilter) -> Collector {
+    pub(crate) fn new(notation: N, options: &Options, symmetries: SymFilter) -> Collector<N> {
         let limit = options
             .max_length
             .unwrap_or(u8::MAX)
-            .min(metric.max_target());
+            .min(notation.max_length());
         Collector {
-            metric,
+            notation,
             plus: options.plus.unwrap_or(u8::MAX),
             limit,
             max_solutions: options.max_solutions.max(1),
@@ -409,8 +452,8 @@ impl Collector {
     /// A sequence that a search found (it solves the cube). Returns false
     /// if there are now more solutions than `Options::max_solutions`: the
     /// search is to stop.
-    pub(crate) fn offer(&mut self, raw: &[u8]) -> bool {
-        self.add(canonical(self.metric, raw))
+    pub(crate) fn offer(&mut self, raw: &[N::Move]) -> bool {
+        self.add(self.notation.canonical(raw))
     }
 
     /// The search starts at target `first_target`: the cube's bounds show
@@ -429,7 +472,7 @@ impl Collector {
     /// The solution is recorded with its images under the cube's
     /// symmetries (the module docs, "Cubes with symmetries"): solutions of
     /// its length that the filtered search may not find itself.
-    pub(crate) fn add(&mut self, solution: Option<Vec<u8>>) -> bool {
+    pub(crate) fn add(&mut self, solution: Option<Vec<N::Move>>) -> bool {
         #[cfg(test)]
         {
             self.offered += 1;
@@ -442,14 +485,14 @@ impl Collector {
             return false;
         }
         if self.optimal.is_none() {
-            let length = u8::try_from(self.metric.length(&solution)).unwrap_or(u8::MAX);
+            let length = u8::try_from(self.notation.length(&solution)).unwrap_or(u8::MAX);
             self.optimal = Some(length);
             self.limit = self.limit.min(length.saturating_add(self.plus));
         }
         // (An image is a solution as the sequence is; `canonical` puts it
         // in canonical order.)
-        for image in self.symmetries.images(&solution) {
-            if let Some(image) = canonical(self.metric, &image) {
+        for image in self.notation.images(&self.symmetries, &solution) {
+            if let Some(image) = self.notation.canonical(&image) {
                 self.found.insert(image);
             }
         }
@@ -492,12 +535,12 @@ impl Collector {
     }
 
     /// The list.
-    pub(crate) fn finish(self) -> Solutions {
-        let metric = self.metric;
-        let written = self.found.iter().map(|moves| metric.write(moves));
-        let mut solutions: Vec<Vec<u8>> = written.collect();
+    pub(crate) fn finish(self) -> Solutions<N::Move> {
+        let notation = &self.notation;
+        let written = self.found.iter().map(|moves| notation.write(moves));
+        let mut solutions: Vec<Vec<N::Move>> = written.collect();
         solutions.sort_unstable_by(|a, b| {
-            (metric.length(a), a.as_slice()).cmp(&(metric.length(b), b.as_slice()))
+            (notation.length(a), a.as_slice()).cmp(&(notation.length(b), b.as_slice()))
         });
         solutions.truncate(self.max_solutions);
         Solutions {
@@ -521,8 +564,8 @@ impl Collector {
 
     /// The list of the solved cube: the empty solution (every other
     /// sequence that does nothing is a detour).
-    pub(crate) fn solved(metric: Metric, options: &Options) -> Solutions {
-        let mut collector = Collector::new(metric, options, SymFilter::NONE);
+    pub(crate) fn solved(notation: N, options: &Options) -> Solutions<N::Move> {
+        let mut collector = Collector::new(notation, options, SymFilter::NONE);
         let _ = collector.offer(&[]);
         collector.finish()
     }
