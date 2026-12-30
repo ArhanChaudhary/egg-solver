@@ -1066,13 +1066,15 @@ fn qtm_metric() {
 /// `--metric atm`: `gen` makes an ATM table (layout `h48-atm`; check,
 /// stamp), `solve` solves in ATM on it with the lengths marked (`(Na)`,
 /// `metric atm` in the summary and in JSON), lists solutions, and refuses
-/// tables that cannot bound an ATM search; an HTM solve takes the ATM table.
+/// tables that cannot bound an ATM search; an HTM solve takes the ATM table,
+/// but not the dense one that `gen` makes by default.
 #[test]
 fn atm_metric() {
     let gen = env!("CARGO_BIN_EXE_gen");
     let solve = env!("CARGO_BIN_EXE_solve");
     let table = scratch_file("h0-atm");
-    let args = ["0", "auto", &table, "-t", "4", "--metric", "atm"];
+    let atm = ["-t", "4", "--metric", "atm"];
+    let args = [&["0", "auto", &table, "--codes", "min"], &atm[..]].concat();
     let out = run(gen, &args, "");
     ok(&out);
     let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Atm);
@@ -1145,6 +1147,25 @@ fn atm_metric() {
         };
         assert_eq!(lengths(&table), lengths(h0()));
     }
+    // Without --codes: the dense layout, for ATM solves alone.
+    let dense = scratch_file("h0-atm-dense");
+    ok(&run(gen, &[&["0", "auto", &dense], &atm[..]].concat(), ""));
+    let bytes = std::fs::read(&dense).unwrap();
+    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm-dense\n"));
+    let checked = ok(&run(gen, &["check", &dense], ""));
+    let head = format!("{dense}: h0 base {base} atm dense\n");
+    assert!(checked.starts_with(&head), "{checked}");
+    let output = ok(&on(&dense, "atm", &["-c", "1"], cubes));
+    for solution in ["R2 L' U' D (2a)", "F' U2 D' R' L' (3a)", "U2 (1a)"] {
+        assert!(output.contains(&format!(" {solution}\n")), "{output}");
+    }
+    for metric in ["htm", "qtm", "cw"] {
+        let out = on(&dense, metric, &[], cubes);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("use --metric atm"));
+    }
+    let out = run(gen, &["derive", &dense, "0", &scratch_file("refused")], "");
+    assert_eq!(out.status.code(), Some(2));
 }
 
 /// `--metric cw`: `gen` makes a CW table (layout `h48-cw`; check, stamp, a

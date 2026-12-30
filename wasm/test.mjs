@@ -266,9 +266,14 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     if (length !== atmMany[i].length) fail(`${name}: ${scramble}: ${length}a / ${atmMany[i].length}a`);
     if (length > single[i].length || length > atmLength(scramble)) fail(`${name}: ${scramble}: ${length}a is not shortest`);
     if (solver.solve(`${scramble} ${moves}`).length !== 0) fail(`${name}: ${moves} does not solve ${scramble}`);
-    const htm = solver.solve(scramble, { metric: 'htm' });
-    if (htm.length !== single[i].length) fail(`${name}: ${scramble}: ${htm.length} moves on atm h0`);
   });
+  let htmOnAtm = false;
+  try {
+    solver.solve(scrambles[0], { metric: 'htm' });
+  } catch {
+    htmOnAtm = true;
+  }
+  if (!htmOnAtm) fail(`${name}: an HTM solve on an ATM table was accepted`);
   const axial = solver.solveAll('U2 D2 R2 L2');
   replays('U2 D2 R2 L2', axial, { metric: 'atm' });
   if (axial.count !== 2 || axial.optimal !== 2 || axial.metric !== 'atm' || lengths(axial) !== '2 2') {

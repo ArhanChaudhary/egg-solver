@@ -386,15 +386,9 @@ pub extern "C" fn egg_solver_generate(k: u32, base: u32, threads: u32, metric: u
         egg_solver::gen::progress::install(Box::new(&GENERATED));
         GENERATED.reset(generate_shares(metric, base));
         watch_progress();
-        let table = egg_solver::generate_table_metric(
-            corners,
-            k,
-            base,
-            metric,
-            threads_for(threads),
-            false,
-        )
-        .map_err(|e| e.to_string())?;
+        let table =
+            egg_solver::generate_best_table(corners, k, base, metric, threads_for(threads), false)
+                .map_err(|e| e.to_string())?;
         GENERATED.finish();
         let info = table_json(&table);
         state.table = Some(table);

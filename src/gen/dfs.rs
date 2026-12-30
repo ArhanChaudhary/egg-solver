@@ -841,7 +841,7 @@ impl<'c> Generator<'c> {
             codes,
         } = settings;
         let max_base = metric.max_base();
-        if codes == Codes::Dense && (metric != Metric::Atm || k > dense::MAX_K) {
+        if codes == Codes::Dense && Codes::best(k, metric) != codes {
             return Err(TableError::Generate(format!(
                 "h{k} {metric}: dense tables hold ATM distances, up to h{}",
                 dense::MAX_K

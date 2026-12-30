@@ -78,11 +78,12 @@ fn check_codes(table: &H48Table) -> Result<(), TableError> {
     }
 }
 
-/// hk of the same base from `src` (k <= src's k), in anonymous memory.
+/// hk of the same base from `source` (k <= its k), in anonymous memory.
 ///
 /// # Errors
-/// If the source has dense codes, `k` is above `src`'s, the memory cannot be allocated, a table is larger
-/// than its memory or a slice can be, or a thread panicked.
+/// If the source has dense codes, `k` is above its k, the memory cannot be
+/// allocated, a table is larger than its memory or a slice can be, or a
+/// thread panicked.
 pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, TableError> {
     check_codes(source)?;
     // SAFETY: source words are only loaded, never mutated.
@@ -127,8 +128,9 @@ pub struct Diff {
 /// table if the ks are equal).
 ///
 /// # Errors
-/// If a table has dense codes, the metrics or bases differ, `table`'s k is above `larger`'s, a table is larger
-/// than its memory or a slice can be, or a thread panicked.
+/// If a table has dense codes, the metrics or bases differ, `table`'s k is
+/// above `larger`'s, a table is larger than its memory or a slice can be, or
+/// a thread panicked.
 pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Diff, TableError> {
     check_codes(table)?;
     check_codes(larger)?;

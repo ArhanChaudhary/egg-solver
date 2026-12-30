@@ -989,6 +989,15 @@ pub enum Codes {
 }
 
 impl Codes {
+    /// The layout that bounds searches of `metric` best on a table hk of it.
+    #[must_use]
+    pub const fn best(k: u32, metric: Metric) -> Codes {
+        match metric {
+            Metric::Atm if k <= crate::dense::MAX_K => Codes::Dense,
+            _ => Codes::Min,
+        }
+    }
+
     /// What follows a table's name and metric in messages.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -1213,7 +1222,7 @@ fn checked_meta(k: u32, base: u32, metric: Metric, codes: Codes) -> Option<H48Me
     let base = u8::try_from(base).ok()?;
     let usable = match codes {
         Codes::Min => k <= 11,
-        Codes::Dense => k <= crate::dense::MAX_K && metric == Metric::Atm,
+        Codes::Dense => Codes::best(k, metric) == Codes::Dense,
     };
     (usable && base <= metric.max_base()).then_some(H48Meta {
         k,

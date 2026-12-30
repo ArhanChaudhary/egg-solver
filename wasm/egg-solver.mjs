@@ -485,9 +485,9 @@ export class EggSolver {
    * metric). h0..h4 take from seconds to a minute or two on one thread
    * (more threads: faster). `metric: 'qtm'` makes a quarter-turn-metric
    * table (tighter bounds for QTM solves; it cannot serve HTM solves),
-   * `metric: 'atm'` an axial-turn-metric table (which ATM solves need; its
-   * bounds serve the other solves too, but weakly), `metric: 'cw'` one for
-   * clockwise turns only (it serves only CW solves).
+   * `metric: 'atm'` an axial-turn-metric table (which ATM solves need, and
+   * which serves only them), `metric: 'cw'` one for clockwise turns only (it
+   * serves only CW solves).
    */
   async generateTable(k, base = 0, { metric = 'htm' } = {}) {
     this.table = null;
@@ -502,9 +502,10 @@ export class EggSolver {
    * threads work on it. `metric`: 'htm' (any face turn is one move), 'qtm'
    * (a half turn is two), 'atm' (turns of two opposite faces together are
    * one) or 'cw' (clockwise quarter turns are the only moves), by default the
-   * table's (HTM for HTM tables). A CW solve can use any table, a QTM solve
-   * any but a CW table, an HTM solve an HTM or ATM table, an ATM solve only
-   * an ATM table.
+   * table's (HTM for HTM tables). A CW solve can use an HTM, QTM or CW
+   * table, a QTM solve an HTM or QTM table, an HTM solve an HTM table, an ATM
+   * solve an ATM table. (A table file of `gen --metric atm --codes min`
+   * serves all of them.)
    * Returns `{ moves, length, metric, nodes, lookups, seconds }` (`length`
    * in that metric).
    */
