@@ -776,8 +776,7 @@ struct RunState {
     /// The current run: job index and children.
     current_job: usize,
     current_children: u32,
-    /// Symmetric-start filter of the lane's cube (`extend_jobs`; set by
-    /// `start`, or by share mode's builds).
+    /// Symmetric-start filter of the lane's cube (`extend_jobs`).
     sym_filter: SymFilter,
 }
 

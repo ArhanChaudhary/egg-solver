@@ -79,8 +79,8 @@
 //! comments at each optimization give its own measured gain.
 
 use super::{
-    job_key, key_index, max_target, moves_after, sort_by_keys, target_step, Job, Lane, Node, Phase,
-    Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
+    extend_jobs, job_key, key_index, max_target, moves_after, sort_by_keys, target_step, Job, Lane,
+    Node, Phase, Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
@@ -203,6 +203,18 @@ impl WorkerMode for ModeOf<true> {
     }
 }
 
+/// What an iteration's jobs are sorted by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    /// Their bounds: the jobs are new (the cube's first build).
+    Bounds,
+    /// Their statistics (`Job::stat`).
+    Statistics,
+    /// The statistics in `Inner::stats`: the jobs are those of the last
+    /// iteration.
+    LastStatistics,
+}
+
 /// Iteration data, written only by the thread that builds an iteration, while
 /// no job of the cube is outstanding (nobody else reads it then).
 struct Inner {
@@ -220,8 +232,7 @@ struct Inner {
     /// (`entry_job`), whose target is `phase_target`.
     phases: u32,
     phase_entries: u32,
-    /// The jobs are new (the cube's first build): sorted by their bounds.
-    sort_by_bounds: bool,
+    sort_by: SortBy,
     /// The jobs record their leads (`lead_word`): the next iteration, on
     /// the same jobs, is split. `leads_target`: the last iteration that did.
     record_leads: bool,
@@ -282,9 +293,6 @@ struct Bufs {
     pooled: bool,
     /// Moves added by the parallel extension.
     extension_moves: usize,
-    /// The sort keys take the statistics from `Inner::stats` (the jobs are
-    /// those of the last iteration).
-    stats_from_atomics: bool,
     child_offsets: Vec<u32>,
     out: Vec<Job>,
     keys: Vec<u64>,
@@ -649,7 +657,7 @@ impl Inner {
             target,
             phases: 1,
             phase_entries: 0,
-            sort_by_bounds: false,
+            sort_by: SortBy::Statistics,
             record_leads: false,
             leads_target: 0,
             leads: Vec::new(),
@@ -994,7 +1002,6 @@ impl<'a> Pool<'a> {
             lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
             active_lanes: 0,
             locals: Vec::new(),
-            scratch: Box::new(Lane::new()),
             bufs: Bufs::own(),
             epoch: 0,
             solved: 0,
@@ -1070,7 +1077,6 @@ impl<'a> Pool<'a> {
             lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
             active_lanes: 0,
             locals: Vec::new(),
-            scratch: Box::new(Lane::new()),
             bufs: Bufs::own(),
             epoch: 0,
             solved: 0,
@@ -1166,7 +1172,6 @@ impl<'a> Pool<'a> {
     fn take_bufs(&self) -> Bufs {
         let mut bufs = self.bufs.lock().pop().unwrap_or_else(Bufs::sized);
         bufs.pooled = true;
-        bufs.stats_from_atomics = false;
         bufs
     }
 
@@ -1412,8 +1417,7 @@ where
     active_lanes: usize,
     /// The cubes this thread works on, by slot (`SharedLane::slot`).
     locals: Vec<Option<Local>>,
-    /// Builds iterations (its job buffers), and the buffers of serial builds.
-    scratch: Box<Lane<QTM, ALL>>,
+    /// The buffers of its serial builds and build tasks.
     bufs: Bufs,
     /// `Pool::epoch` when idle lanes last looked for work.
     epoch: u64,
@@ -1431,17 +1435,16 @@ where
     all: <ModeOf<ALL> as WorkerMode>::All<'w>,
 }
 
-/// Build the next iteration of `ctx` (the first one if `first`) with
-/// `scratch`'s extension, and publish it. If threads are waiting for work, a
-/// long job list is extended and sorted by all of them instead
+/// Build the next iteration of `ctx` (the first one if `first`), with the
+/// buffers `own` of this thread, and publish it. If threads are waiting for
+/// work, a long job list is extended and sorted by all of them instead
 /// (`build_task`): returns true if that was started (the caller then helps).
 ///
 /// With `ALL` (all solutions) every iteration runs alone on whole jobs: no
 /// first pass (an iteration's end decides whether the next one runs) and no
 /// leads or split iterations (their order is of no use).
 fn build<const QTM: bool, const ALL: bool>(
-    scratch: &mut Lane<QTM, ALL>,
-    own_bufs: &mut Bufs,
+    own: &mut Bufs,
     solver: &Solver,
     pool: &Pool,
     ctx: &Arc<CubeCtx>,
@@ -1455,7 +1458,6 @@ fn build<const QTM: bool, const ALL: bool>(
         trace_iteration(pool, ctx, inner, now);
     }
     inner.build_started = now;
-    inner.extended = now;
     // (The next target, after the first.)
     inner.target += if first { 0 } else { target_step(QTM) };
     if ALL {
@@ -1463,7 +1465,6 @@ fn build<const QTM: bool, const ALL: bool>(
     } else {
         plan_first_pass::<QTM>(inner, solver, pool.first_pass_span);
     }
-    inner.sort_by_bounds = first;
     // The stack depth stays below the target, at most `MAX_TARGET` (< `MAXD`; only
     // a first bound above it is lowered: nothing is found, `settle` gives up).
     inner.target = inner.target.min(max_target(QTM));
@@ -1475,29 +1476,28 @@ fn build<const QTM: bool, const ALL: bool>(
     // builds of few cubes before anyone waits: part of l6-share-2 (-5.6% -c 1
     // latency at 48T for the series; not measured alone).
     let parallel = pool.few() || pool.hungry.load(Relaxed) != 0;
-    let len = inner.jobs[0].len as usize;
+    let len = usize::from(inner.jobs[0].len);
     // Sorted by the statistics as they are (not copied to the jobs first)?
     // (The serial copy took ~90 us per build; part of l6-share-a's -38.8% -c 1
     // latency at 48T, not measured alone.)
-    let from_atomics =
-        !first && len >= job_len && job_len > 0 && parallel && inner.jobs.len() >= SORT_MIN;
+    inner.sort_by = if first {
+        SortBy::Bounds
+    } else if len >= job_len && job_len > 0 && parallel && inner.jobs.len() >= SORT_MIN {
+        SortBy::LastStatistics
+    } else {
+        SortBy::Statistics
+    };
     plan_leads(
         inner,
         first,
         !ALL && job_len == MAX_JOB_LEN && parallel,
-        !ALL && from_atomics,
+        !ALL && inner.sort_by == SortBy::LastStatistics,
         target_step(QTM),
     );
-    if !first && !from_atomics {
+    if inner.sort_by == SortBy::Statistics {
         copy_stats(inner);
     }
     if len < job_len {
-        // (`scratch` gets the cube's buffer and ours, and returns them.)
-        scratch.root = ctx.root;
-        scratch.root_inverse = ctx.root_inverse;
-        scratch.run_state.sym_filter = ctx.sym_filter;
-        std::mem::swap(&mut scratch.jobs, &mut inner.jobs);
-        std::mem::swap(&mut scratch.jobs_tmp, &mut own_bufs.out);
         // Moves left to add, in parallel. (Also for a first pass, and with a
         // symmetric-start filter that only `keep`s: the tasks then count the
         // kept children. On x-h48's 7 test positions with only a symmetry:
@@ -1507,66 +1507,90 @@ fn build<const QTM: bool, const ALL: bool>(
         // jobs.)
         let parallel_extension = parallel && !ctx.sym_filter.dedups();
         let moves = loop {
-            let (n, moves) = (scratch.jobs.len(), job_len - scratch.jobs[0].len as usize);
+            let (n, moves) = (inner.jobs.len(), job_len - inner.jobs[0].len as usize);
             if moves == 0
                 || parallel_extension && (moves == 1 && n >= EXT_MIN || moves == 2 && n >= EXT_MIN2)
             {
                 break moves;
             }
-            scratch.extend_jobs(solver);
+            let cubes = (ctx.root, ctx.root_inverse);
+            extend_jobs::<QTM>(solver, cubes, &ctx.sym_filter, &inner.jobs, &mut own.out);
+            std::mem::swap(&mut inner.jobs, &mut own.out);
         };
-        std::mem::swap(&mut scratch.jobs, &mut inner.jobs);
-        std::mem::swap(&mut scratch.jobs_tmp, &mut own_bufs.out);
         if moves > 0 {
-            inner.b = pool.take_bufs();
-            // Parallel extension: task c (a chunk of the parents) writes
-            // their children (`moves` moves longer) to
-            // `out[child_offsets[c]..child_offsets[c + 1]]`, in the order of
-            // serial `extend_jobs`.
-            let bufs = &mut inner.b;
-            bufs.extension_moves = moves;
-            bufs.child_offsets.clear();
-            let mut offset = 0u32;
-            let chunk = if moves == 1 { EXT_CHUNK } else { 1 };
-            for parents in inner.jobs.chunks(chunk) {
-                bufs.child_offsets.push(offset);
-                for parent in parents {
-                    offset += kept_children(parent, moves, &ctx.sym_filter);
-                }
-            }
-            bufs.child_offsets.push(offset);
-            bufs.out.clear();
-            bufs.out.reserve(offset as usize); // (the tasks write via `out_ptr`)
-            bufs.out_ptr = TaskPtr(bufs.out.as_mut_ptr());
-            open_stage(pool, ctx, ST_EXT, bufs.child_offsets.len() - 1);
+            start_extension(pool, ctx, moves);
             return true;
         }
     }
+    sort_and_publish(pool, ctx, own, parallel)
+}
+
+/// Start the parallel extension of the jobs of `ctx` by `moves` moves: task
+/// c (a chunk of the parents) writes their children to
+/// `out[child_offsets[c]..child_offsets[c + 1]]`, in the order of serial
+/// `extend_jobs`.
+fn start_extension(pool: &Pool, ctx: &Arc<CubeCtx>, moves: usize) {
+    // SAFETY: as in `build`.
+    let inner = unsafe { &mut *ctx.inner.get() };
+    inner.b = pool.take_bufs();
+    let bufs = &mut inner.b;
+    bufs.extension_moves = moves;
+    bufs.child_offsets.clear();
+    let mut offset = 0u32;
+    for parents in inner.jobs.chunks(extension_chunk(moves)) {
+        bufs.child_offsets.push(offset);
+        for parent in parents {
+            offset += kept_children(parent, moves, &ctx.sym_filter);
+        }
+    }
+    bufs.child_offsets.push(offset);
+    bufs.out.clear();
+    bufs.out.reserve(offset as usize); // (the tasks write via `out_ptr`)
+    bufs.out_ptr = TaskPtr(bufs.out.as_mut_ptr());
+    let tasks = bufs.child_offsets.len() - 1;
+    open_stage(pool, ctx, ST_EXT, tasks);
+}
+
+/// Parents per task of a parallel extension by `moves` moves.
+fn extension_chunk(moves: usize) -> usize {
+    if moves == 1 {
+        EXT_CHUNK
+    } else {
+        1
+    }
+}
+
+/// The jobs of the new iteration of `ctx` have their length: sort them and
+/// publish the iteration. If `staged`, a long list is sorted by all waiting
+/// threads instead: returns true if that was started.
+fn sort_and_publish(pool: &Pool, ctx: &Arc<CubeCtx>, own: &mut Bufs, staged: bool) -> bool {
+    // SAFETY: as in `build`. (Not a parameter: a reference parameter would
+    // still be borrowed when another thread claims a task of the stage.)
+    let inner = unsafe { &mut *ctx.inner.get() };
     inner.extended = Instant::now();
     if inner.phases > 1 {
-        first_pass_order(inner);
+        // A first pass claims its jobs as the extension left them, all of
+        // them: the ones infeasible in a phase are skipped when taken
+        // (`Worker::take`). (Sorting them would hold up every cube's start.)
+        inner.feasible = inner.jobs.len();
         finish_build(pool, ctx);
         return false;
     }
-    if job_len > 0 && inner.jobs.len() >= SORT_MIN && parallel {
-        if inner.sort_by_bounds {
-            stats_from_bounds(&mut inner.jobs);
-        }
-        inner.b = pool.take_bufs();
-        inner.b.stats_from_atomics = from_atomics;
-        start_sort(pool, ctx);
-        return true;
-    }
-    if inner.sort_by_bounds {
+    if inner.sort_by == SortBy::Bounds {
         stats_from_bounds(&mut inner.jobs);
     }
-    // (Serial builds use this thread's buffers: those of the pool were last
-    // written by other threads.)
-    inner.feasible = if job_len > 0 {
-        sort_serial(&mut inner.jobs, own_bufs, target)
-    } else {
-        inner.jobs.len()
-    };
+    if staged && inner.jobs.len() >= SORT_MIN {
+        if !inner.b.pooled {
+            inner.b = pool.take_bufs();
+        }
+        let chunks = sort_setup(inner);
+        open_stage(pool, ctx, ST_KEYS, chunks);
+        return true;
+    }
+    // (This thread's buffers, if the build has none: those of the pool were
+    // last written by other threads.)
+    let bufs = if inner.b.pooled { &mut inner.b } else { own };
+    inner.feasible = sort_serial(&mut inner.jobs, bufs, inner.target);
     finish_build(pool, ctx);
     false
 }
@@ -1689,16 +1713,6 @@ const FIRST_PASS_SPAN: u8 = 4;
 /// Most phases of a first pass (`first_pass_span` + 1 at most).
 const MAX_PHASES: usize = 8;
 const _: () = assert!((FIRST_PASS_SPAN as usize) < MAX_PHASES);
-
-/// A first pass claims its jobs as the extension left them, all of them:
-/// the ones infeasible in a phase are skipped when taken (`Worker::take`).
-/// Sorting them by their bounds was a serial pass over 3240 jobs that other
-/// threads had just written, on every cube's first build. Without it:
-/// -1.9% -c 1 at 48T (7 paired holds), 15/16-move scrambles -16/-11%,
-/// depth-15/16 states -20/-28%; -c 0 and bench share neutral.
-fn first_pass_order(inner: &mut Inner) {
-    inner.feasible = inner.jobs.len();
-}
 
 /// Split iterations: the fraction of jobs whose lead group (`lead_word`)
 /// runs first, all those first-part runs by decreasing lead code across
@@ -1939,18 +1953,6 @@ fn open_stage(pool: &Pool, ctx: &Arc<CubeCtx>, stage: usize, tasks: usize) {
     pool.publish(ctx);
 }
 
-/// Set up the parallel sort of `inner.jobs`, the same order as
-/// `sort_jobs`: by `!job_key << 32 | index`. Keys are counted per chunk by
-/// their top bits (`ST_KEYS`), scattered to their buckets (`ST_SCATTER`),
-/// and runs of buckets are sorted and gathered (`ST_BUCKETS`).
-fn start_sort(pool: &Pool, ctx: &Arc<CubeCtx>) {
-    // SAFETY: the previous stage has ended. Do not take `inner` as a
-    // reference argument: its function-entry borrow would remain protected
-    // while another worker can claim the stage published below.
-    let chunks = sort_setup(unsafe { &mut *ctx.inner.get() });
-    open_stage(pool, ctx, ST_KEYS, chunks);
-}
-
 /// Sort key of job `i` in iteration `target` (with the statistic from `stats` if
 /// `from_atomics`), in increasing order: the jobs whose bounds exceed the
 /// iteration (they would be skipped) last, then by decreasing `job_key`
@@ -1971,13 +1973,15 @@ fn sort_key(jobs: &[Job], stats: &[AtomicU32], from_atomics: bool, target: u8, i
     u64::from(infeasible) << 63 | u64::from(!job_key(job, stat)) << KEY_SHIFT | i as u64
 }
 
-/// Splitters of the buckets and buffers of a parallel sort; returns the
-/// number of `ST_KEYS` tasks.
+/// Set up the parallel sort of the jobs by `sort_key`: the keys are counted
+/// per chunk of jobs by their bucket (`ST_KEYS`), scattered to their buckets
+/// (`ST_SCATTER`), and each bucket is sorted and gathered (`ST_BUCKETS`).
+/// Returns the number of `ST_KEYS` tasks.
 fn sort_setup(inner: &mut Inner) -> usize {
     let n = inner.jobs.len();
     let chunks = n.div_ceil(SORT_CHUNK);
     let sampled = |x: usize| x * n / (NBUCKETS * SAMPLE);
-    let from_atomics = inner.b.stats_from_atomics;
+    let from_atomics = inner.sort_by == SortBy::LastStatistics;
     for x in 0..NBUCKETS * SAMPLE {
         // (The jobs, or statistics, were just written by other threads.)
         prefetch(&inner.jobs[sampled(x)], false);
@@ -2168,11 +2172,11 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
             let lo = task * SORT_CHUNK;
             let hi = (lo + SORT_CHUNK).min(jobs.len());
             let (keys, key_buckets) = (bufs.keys_ptr.0, bufs.key_buckets_ptr.0);
+            let from_atomics = inner.sort_by == SortBy::LastStatistics;
             let mut counts = [0u32; NBUCKETS];
             let mut lead_counts = [0u32; LEAD_BUCKETS];
             for i in lo..hi {
-                let mut key =
-                    sort_key(jobs, &inner.stats, bufs.stats_from_atomics, inner.target, i);
+                let mut key = sort_key(jobs, &inner.stats, from_atomics, inner.target, i);
                 if inner.split {
                     // A first-part run for a lead above the threshold; the
                     // job's rest run (none if no child is left).
@@ -2338,8 +2342,8 @@ fn sort_stage_done(inner: &mut Inner, stage: usize) -> Option<(usize, usize)> {
 /// the last task of a stage opens the next one or publishes the iteration.
 // Builds in stages by all waiting threads: l5 (not measured alone); on all
 // threads and without page faults since l6-share-a (-38.8% -c 1 at 48T).
-fn build_task<const QTM: bool, const ALL: bool>(
-    scratch: &mut Lane<QTM, ALL>,
+fn build_task<const QTM: bool>(
+    own: &mut Bufs,
     solver: &Solver,
     pool: &Pool,
     ctx: &Arc<CubeCtx>,
@@ -2366,35 +2370,31 @@ fn build_task<const QTM: bool, const ALL: bool>(
     unsafe {
         match stage {
             ST_EXT => {
-                let chunk = if inner.b.extension_moves == 1 {
-                    EXT_CHUNK
-                } else {
-                    1
-                };
+                let bufs = &inner.b;
+                let chunk = extension_chunk(bufs.extension_moves);
                 let lo = task * chunk;
                 let hi = (lo + chunk).min(inner.jobs.len());
-                scratch.root = ctx.root;
-                scratch.root_inverse = ctx.root_inverse;
-                // (Parallel extensions run only with a filter that does not
-                // dedup: the children that `kept_children` counted.)
-                scratch.run_state.sym_filter = ctx.sym_filter;
-                scratch.jobs.clear();
-                scratch.jobs.extend_from_slice(&inner.jobs[lo..hi]);
-                for _ in 0..inner.b.extension_moves {
-                    scratch.extend_jobs(solver);
+                let extend = |jobs: &[Job], extended: &mut Vec<Job>| {
+                    let cubes = (ctx.root, ctx.root_inverse);
+                    extend_jobs::<QTM>(solver, cubes, &ctx.sym_filter, jobs, extended);
+                };
+                if bufs.extension_moves == 1 {
+                    extend(&inner.jobs[lo..hi], &mut own.out);
+                } else {
+                    let mut between = Vec::new();
+                    extend(&inner.jobs[lo..hi], &mut between);
+                    extend(&between, &mut own.out);
                 }
-                let bufs = &inner.b;
                 let first = bufs.child_offsets[task] as usize;
                 let children = bufs.child_offsets[task + 1] as usize - first;
-                // `kept_children` counted exactly the children that
-                // `extend_jobs` keeps (the same `keep` filter on the same
-                // canonical moves; a filter that dedups never extends in
-                // parallel). (Should they differ, the copy still reads no
-                // more jobs than there are.)
-                debug_assert_eq!(scratch.jobs.len(), children);
+                // (`kept_children` counted the children that `extend_jobs`
+                // keeps: a filter that dedups never extends in parallel.
+                // Should they differ, the copy still reads no more jobs than
+                // there are.)
+                debug_assert_eq!(own.out.len(), children);
                 let out = bufs.out_ptr.0.add(first);
-                let copied = scratch.jobs.len().min(children);
-                std::ptr::copy_nonoverlapping(scratch.jobs.as_ptr(), out, copied);
+                let copied = own.out.len().min(children);
+                std::ptr::copy_nonoverlapping(own.out.as_ptr(), out, copied);
             }
             _ => sort_task(inner, stage, task),
         }
@@ -2418,21 +2418,7 @@ fn build_task<const QTM: bool, const ALL: bool>(
                 // SAFETY: the tasks wrote all of `out`.
                 unsafe { bufs.out.set_len(children) };
                 std::mem::swap(&mut inner.jobs, &mut bufs.out);
-                inner.extended = Instant::now();
-                if inner.phases > 1 {
-                    first_pass_order(inner);
-                    finish_build(pool, ctx);
-                    return true;
-                }
-                if inner.sort_by_bounds {
-                    stats_from_bounds(&mut inner.jobs);
-                }
-                if inner.jobs.len() >= SORT_MIN {
-                    start_sort(pool, ctx);
-                } else {
-                    inner.feasible = sort_serial(&mut inner.jobs, &mut inner.b, inner.target);
-                    finish_build(pool, ctx);
-                }
+                sort_and_publish(pool, ctx, own, true);
             }
             _ => match sort_stage_done(inner, stage) {
                 Some((next_stage, tasks)) => open_stage(pool, ctx, next_stage, tasks),
@@ -3678,16 +3664,15 @@ where
                 return;
             }
             self.counts[C_BUILDS] += 1;
-            if build::<QTM, ALL>(
-                &mut self.scratch,
-                &mut self.bufs,
-                self.solver,
-                self.pool,
-                &ctx,
-                false,
-            ) {
-                while build_task(&mut self.scratch, self.solver, self.pool, &ctx, self.id) {}
-            }
+            self.build(&ctx, false);
+        }
+    }
+
+    /// Build the next iteration of `ctx` (the first one if `first`).
+    fn build(&mut self, ctx: &Arc<CubeCtx>, first: bool) {
+        let (own, solver, pool) = (&mut self.bufs, self.solver, self.pool);
+        if build::<QTM, ALL>(own, solver, pool, ctx, first) {
+            while build_task::<QTM>(own, solver, pool, ctx, self.id) {}
         }
     }
 
@@ -3914,9 +3899,7 @@ where
             // yet: the "unsolved" part, which this thread holds, keeps it.)
             ctx.parts.fetch_add(1, AcqRel);
             let slot = self.add_local(&ctx);
-            if build::<QTM, ALL>(&mut self.scratch, &mut self.bufs, solver, pool, &ctx, true) {
-                while build_task(&mut self.scratch, solver, pool, &ctx, self.id) {}
-            }
+            self.build(&ctx, true);
             #[cfg(test)]
             if pool.pause_after_publish {
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -4314,11 +4297,11 @@ where
             // help extending job lists (of kept cubes first)
             for slot in 0..self.locals.len() {
                 if let Some(loc) = &self.locals[slot] {
-                    while build_task(&mut self.scratch, self.solver, pool, &loc.ctx, self.id) {}
+                    while build_task::<QTM>(&mut self.bufs, self.solver, pool, &loc.ctx, self.id) {}
                 }
             }
             while let Some(ctx) = pool.find_open(true) {
-                while build_task(&mut self.scratch, self.solver, pool, &ctx, self.id) {}
+                while build_task::<QTM>(&mut self.bufs, self.solver, pool, &ctx, self.id) {}
             }
             self.fill_idle(0);
             if self.active_lanes > 0 {
@@ -4432,7 +4415,6 @@ impl Pool<'_> {
             lanes: (0..nlanes.max(1)).map(|_| SharedLane::new()).collect(),
             active_lanes: 0,
             locals: Vec::new(),
-            scratch: Box::new(Lane::new()),
             bufs: Bufs::own(),
             epoch: 0,
             solved: 0,
@@ -5239,7 +5221,7 @@ mod tests {
         inner.split = true;
         inner.read_tag = tag;
         inner.b = Bufs::sized();
-        inner.b.stats_from_atomics = true;
+        inner.sort_by = SortBy::LastStatistics;
         let mut tasks = sort_setup(&mut inner);
         let mut stage = ST_KEYS;
         loop {
@@ -5314,7 +5296,6 @@ mod tests {
             lanes: (0..nlanes).map(|_| SharedLane::new()).collect(),
             active_lanes: 0,
             locals: Vec::new(),
-            scratch: Box::new(Lane::new()),
             bufs: Bufs::own(),
             epoch: 0,
             solved: 0,
