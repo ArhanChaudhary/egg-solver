@@ -358,6 +358,30 @@ struct Slot<L> {
     lane: L,
 }
 
+/// Visit lanes in order, up to the first whose visit does not end with
+/// lookups: how many, and how the last one's ended. `idle`: set if a lane has
+/// no job.
+#[inline(always)]
+fn visit_lanes<L: Lane>(
+    lanes: &mut [Slot<L>],
+    batch: &mut L::Batch,
+    solver: &Solver,
+    idle: &mut bool,
+) -> (usize, Visit) {
+    let n = lanes.len();
+    for (i, slot) in lanes.iter_mut().enumerate() {
+        if slot.task.is_none() {
+            *idle = true;
+            continue;
+        }
+        let visit = slot.lane.visit(solver, batch);
+        if !matches!(visit, Visit::Pending) {
+            return (i + 1, visit);
+        }
+    }
+    (n, Visit::Pending)
+}
+
 /// A thread of a pool.
 struct Worker<'w, 'a, 'o, L: Lane> {
     shared: &'w Shared<L>,
@@ -409,20 +433,20 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         }
         let mut idle = false;
         for group in 0..self.batches.len() {
-            let first = group * L::GROUP;
             L::read_lookups(&mut self.batches[group], self.solver);
-            for i in first..self.lanes.len().min(first + L::GROUP) {
-                let slot = &mut self.lanes[i];
-                if slot.task.is_none() {
-                    idle = true;
-                    continue;
-                }
-                match slot.lane.visit(self.solver, &mut self.batches[group]) {
+            let end = self.lanes.len().min((group + 1) * L::GROUP);
+            let mut next = group * L::GROUP;
+            while next < end {
+                let lanes = &mut self.lanes[next..end];
+                let batch = &mut self.batches[group];
+                let (visited, last) = visit_lanes(lanes, batch, self.solver, &mut idle);
+                next += visited;
+                match last {
                     Visit::Pending => {}
-                    Visit::Found => self.found(i),
+                    Visit::Found => self.found(next - 1),
                     Visit::Done => {
-                        self.finish(i);
-                        self.refill(i);
+                        self.finish(next - 1);
+                        self.refill(next - 1);
                     }
                 }
             }
