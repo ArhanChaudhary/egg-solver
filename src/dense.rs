@@ -587,7 +587,8 @@ mod tests {
                 *least = depth.min(*least);
             }
             let depth_of = |index: u64| depths.get(&index).copied().unwrap_or(base + 3);
-            let table = crate::generate_dense_table(&corners, k, base, 4, false).unwrap();
+            let table =
+                crate::generate_best_table(&corners, k, base, Metric::Atm, 4, false).unwrap();
             let mut counts = [0u64; 4];
             let near_lines: HashSet<u64> = depths.keys().map(|x| x >> LINE_SHIFT).collect();
             // SAFETY: the table is no longer written.
@@ -631,7 +632,7 @@ mod tests {
     fn searches_on_dense_tables() {
         let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
         let table = crate::generate_table_metric(&corners, 1, 5, Metric::Atm, 4, false).unwrap();
-        let dense = crate::generate_dense_table(&corners, 1, 5, 4, false).unwrap();
+        let dense = crate::generate_best_table(&corners, 1, 5, Metric::Atm, 4, false).unwrap();
         let htm_corners = Cocsep::generate().unwrap();
         let solvers = [
             Solver::new(&corners, &table),

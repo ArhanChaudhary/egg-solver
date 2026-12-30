@@ -237,7 +237,7 @@ pub fn generate_table_metric(
 }
 
 /// The table hk of `metric` that bounds searches of that metric best
-/// (`Codes::best`): `generate_table_metric`, in ATM `generate_dense_table`.
+/// (`Codes::best`): `generate_table_metric`, in ATM up to h10 with dense codes.
 ///
 /// # Errors
 /// As `generate_table_metric`.
@@ -251,31 +251,8 @@ pub fn generate_best_table(
 ) -> Result<H48Table, TableError> {
     match Codes::best(k, metric) {
         Codes::Min => generate_table_metric(corners, k, base, metric, threads, verbose),
-        Codes::Dense => generate_dense_table(corners, k, base, threads, verbose),
+        Codes::Dense => generate_by_dfs(corners, k, base, metric, Codes::Dense, threads, verbose),
     }
-}
-
-/// `generate_table_metric` in ATM with dense codes (`tables::Codes`), for the
-/// ATM search alone, which they serve better.
-///
-/// # Errors
-/// As `generate_table_metric`, or if `k` is above 10.
-pub fn generate_dense_table(
-    corners: &Cocsep,
-    k: u32,
-    base: u8,
-    threads: usize,
-    verbose: bool,
-) -> Result<H48Table, TableError> {
-    generate_by_dfs(
-        corners,
-        k,
-        base,
-        Metric::Atm,
-        Codes::Dense,
-        threads,
-        verbose,
-    )
 }
 
 /// A whole table by `gen::dfs`, in anonymous memory.
