@@ -72,54 +72,50 @@ const OTHER_SIDE: [Move; 8] = [
     Move::F3,
 ];
 
-/// The turns a side ends with: `NO_TURN`, or `3 * face + count` for `count`
+/// The turns a side ends with: `NO_TURN`, or `4 * face + count` for `count`
 /// (1 to 3) turns of `face` in a row.
 type Last = u8;
-const NO_TURN: Last = 0;
-
-/// The face of a `Last` (`FACES` for `NO_TURN`).
-#[inline(always)]
-const fn face_of(last: Last) -> usize {
-    match last.checked_sub(1) {
-        Some(turn) => (turn / 3) as usize,
-        None => FACES,
-    }
-}
+const NO_TURN: Last = 4 * NO_FACE;
 
 /// `Last` after one more turn, of `face`.
 #[inline(always)]
 const fn turned(last: Last, face: usize) -> Last {
-    if face_of(last) == face {
+    if (last >> 2) as usize == face {
         last + 1
     } else {
         #[expect(clippy::cast_possible_truncation, reason = "a face")]
-        let first = 3 * face as u8 + 1;
+        let first = 4 * face as u8 + 1;
         first
     }
 }
 
-/// The faces (a bit each) that may turn after a `Last`: not a face a fourth
-/// time in a row, and after the second face of an axis (D, L, B) not the
-/// first one, as the two orders are the same.
-static ALLOWED_AFTER: [u8; 32] = {
-    let mut allowed = [0x3F; 32];
-    let mut last = 1;
-    while last <= 18 {
-        let face = (last - 1) / 3;
-        if last % 3 == 0 {
+/// The faces (a bit each) that may turn after a `Last`, and their number in
+/// the high byte: not a face a fourth time in a row, and after the second
+/// face of an axis (D, L, B) not the first one, as the two orders are the
+/// same.
+static ALLOWED_AFTER: [u16; 32] = {
+    let mut allowed = [0x3Fu16; 32];
+    let mut last = 0;
+    while last < 32 {
+        let (face, count) = (last / 4, last % 4);
+        if face < FACES && count == 3 {
             allowed[last] &= !(1 << face);
         }
-        if face % 2 == 1 {
+        if face < FACES && face % 2 == 1 {
             allowed[last] &= !(1 << (face - 1));
         }
+        #[expect(clippy::cast_possible_truncation, reason = "at most 6")]
+        let n = allowed[last].count_ones() as u16;
+        allowed[last] |= n << 8;
         last += 1;
     }
     allowed
 };
 
+/// The faces that may turn after a `Last`, a bit each.
 #[inline(always)]
 fn allowed_after(last: Last) -> u8 {
-    ALLOWED_AFTER[usize::from(last & 31)]
+    ALLOWED_AFTER[usize::from(last & 31)].to_le_bytes()[0]
 }
 
 /// `cube` after a clockwise turn of `face`.
@@ -161,18 +157,18 @@ impl Again {
 /// `last`, without the last one if a second turn is ruled out. The side with
 /// fewer of them, else that with the larger bound (3% fewer nodes than
 /// always the cube; ties: the cube).
+///
+/// (In whole words and without branches: the choice is unpredictable.)
 #[inline(always)]
 fn choose_side(last: [Last; 2], bounds: [u8; 2], again: Again, remaining: u8) -> (usize, u8) {
-    let mut allowed = last.map(allowed_after);
-    if again.bound >= remaining {
-        allowed[usize::from(again.side & 1)] &= !(1 << again.face);
-    }
-    let n = allowed.map(u8::count_ones);
-    if (n[0], bounds[1]) <= (n[1], bounds[0]) {
-        (0, allowed[0])
-    } else {
-        (1, allowed[1])
-    }
+    let mut allowed = last.map(|last| ALLOWED_AFTER[usize::from(last & 31)]);
+    let after = &mut allowed[usize::from(again.side & 1)];
+    let ruled_out = *after >> (again.face & 7) & u16::from(again.bound >= remaining);
+    *after -= ruled_out << 8 | ruled_out << (again.face & 7);
+    // By the number of faces, then by the other side's bound.
+    let order = |side: usize| allowed[side] & 0xFF00 | u16::from(bounds[1 - side]);
+    let side = usize::from(order(1) < order(0));
+    (side, allowed[side].to_le_bytes()[0])
 }
 
 /// The face whose turn solves `cube`, if one does.
@@ -226,7 +222,7 @@ mod tests {
     #[test]
     fn turns_in_a_row() {
         let mut last = NO_TURN;
-        assert_eq!((allowed_after(last), face_of(last)), (0x3F, FACES));
+        assert_eq!((allowed_after(last), last >> 2), (0x3F, NO_FACE));
         for (face, allowed) in [
             (0, 0b11_1111),
             (0, 0b11_1111),
@@ -238,8 +234,39 @@ mod tests {
             (5, 0b10_1111),
         ] {
             last = turned(last, face);
-            assert_eq!(face_of(last), face);
+            assert_eq!(usize::from(last >> 2), face);
             assert_eq!(allowed_after(last), allowed, "{face}");
+        }
+    }
+
+    /// `choose_side` against its definition.
+    #[test]
+    fn side_with_fewer_turns_or_larger_bound() {
+        let lasts: Vec<Last> = (0..FACES)
+            .flat_map(|face| (1..4).map(move |count| 4 * u8::try_from(face).unwrap() + count))
+            .chain([NO_TURN])
+            .collect();
+        let mut rng = Rng(8);
+        for _ in 0..100_000 {
+            let last = [0; 2].map(|_| lasts[rng.below_usize(lasts.len())]);
+            let bounds = [0; 2].map(|_| rng.below_u8(20));
+            let remaining = 1 + rng.below_u8(20);
+            let again = match rng.below_u8(4) {
+                0 => Again::NONE,
+                _ => Again {
+                    side: rng.below_u8(2),
+                    face: rng.below_u8(6),
+                    bound: rng.below_u8(20),
+                },
+            };
+            let mut allowed = last.map(allowed_after);
+            if again.bound >= remaining {
+                allowed[usize::from(again.side)] &= !(1 << again.face);
+            }
+            let n = allowed.map(u8::count_ones);
+            let side = usize::from((n[0], bounds[1]) > (n[1], bounds[0]));
+            let choice = choose_side(last, bounds, again, remaining);
+            assert_eq!(choice, (side, allowed[side]));
         }
     }
 

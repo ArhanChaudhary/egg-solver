@@ -9,7 +9,7 @@
 
 use super::{
     allowed_after, choose_side, last_turn, solution, turn, turn_other, turned, twin_of_inverse,
-    Again, Last, FACES, NO_TURN,
+    Again, Last, NO_TURN,
 };
 use crate::metric::Metric;
 use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
@@ -20,6 +20,7 @@ use crate::symstart::SymFilter;
 /// The deepest a lane's stack gets (a node with one move left is searched
 /// on the spot).
 const MAX_NODES: usize = Metric::Cw.max_target() as usize;
+const _: () = assert!(MAX_NODES <= 64);
 
 /// The fewest moves left at a node that is split for another lane.
 const SPLIT_REMAINING: u8 = 8;
@@ -44,34 +45,58 @@ struct Node {
     last: [Last; 2],
     /// The turn that led here.
     again: Again,
-    /// The bounds here, and those of the children by face, on the moved side
-    /// and on the other one.
+    /// The bounds here, and those of the children by face (two are unused),
+    /// on the moved side and on the other one.
     bounds: [u8; 2],
-    moved_bounds: [u8; FACES],
-    other_bounds: [u8; FACES],
+    moved_bounds: [u8; 8],
+    other_bounds: [u8; 8],
 }
 const _: () = assert!(size_of::<Node>() == 128);
 
 impl Node {
-    fn new(cubes: [Cube; 2], bounds: [u8; 2], last: [Last; 2], again: Again, left: u8) -> Node {
-        let (side, faces) = choose_side(last, bounds, again, left);
-        #[expect(clippy::cast_possible_truncation, reason = "0 or 1")]
-        let side = side as u8;
+    fn new() -> Node {
         Node {
-            cubes,
-            // (The last move is tried on the spot: `last_turn`.)
-            todo: if left > 1 { faces } else { 0 },
+            cubes: [Cube::solved(); 2],
+            todo: 0,
             other_todo: 0,
             open: 0,
-            remaining: left,
-            side,
-            last,
-            again,
-            bounds,
-            moved_bounds: [0; FACES],
-            other_bounds: [0; FACES],
+            remaining: 0,
+            side: 0,
+            last: [NO_TURN; 2],
+            again: Again::NONE,
+            bounds: [0; 2],
+            moved_bounds: [0; 8],
+            other_bounds: [0; 8],
         }
     }
+
+    /// Make this the node of its `cubes`, with all of its turns to look up.
+    /// (Bounds of children are written before they are read.)
+    #[inline(always)]
+    fn enter(&mut self, bounds: [u8; 2], last: [Last; 2], again: Again, remaining: u8) {
+        let (side, faces) = choose_side(last, bounds, again, remaining);
+        #[expect(clippy::cast_possible_truncation, reason = "0 or 1")]
+        let side = side as u8;
+        self.todo = faces;
+        self.other_todo = 0;
+        self.open = 0;
+        self.remaining = remaining;
+        self.side = side;
+        self.last = last;
+        self.again = again;
+        self.bounds = bounds;
+    }
+}
+
+/// A pair by side, `[moved, other]` for side 0 moved. (By a rotation: the
+/// side is unpredictable, and bytes stored one by one do not forward to a
+/// load of both.)
+#[inline(always)]
+fn by_side(side: usize, moved: u8, other: u8) -> [u8; 2] {
+    let shift = if side == 0 { 0 } else { 8 };
+    u16::from_le_bytes([moved, other])
+        .rotate_left(shift)
+        .to_le_bytes()
 }
 
 /// A table entry prefetched for the next visit.
@@ -94,13 +119,27 @@ pub(crate) struct Piece {
     prefix_len: u8,
 }
 
+/// What the next visit begins with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The lookups of the job's root.
+    Root,
+    /// The last turn: the job leaves one move.
+    LastTurn,
+    /// The lookups of the current node.
+    Search,
+}
+
 /// See the module docs.
 pub(crate) struct Lane {
-    /// One per face (at the root of a job: one per side).
-    lookups: [Lookup; FACES],
+    /// One per face (at the root of a job: one per side); two are unused.
+    lookups: [Lookup; 8],
+    /// The node whose lookups are pending.
     depth: usize,
-    /// The root of the job is being looked up.
-    at_root: bool,
+    /// The nodes of the path with open turns, a bit each by depth: the
+    /// highest one is where the search goes on, without a climb.
+    open_nodes: u64,
+    stage: Stage,
     /// The faces turned by the job (on the cube).
     prefix: [u8; MAX_JOB_LEN],
     prefix_len: u8,
@@ -123,9 +162,9 @@ fn weight(left: u8) -> u64 {
 fn faces(mut set: u8) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         let face = set.trailing_zeros() as usize;
+        let more = set != 0;
         set &= set.wrapping_sub(1);
-        // (8 of an empty set.)
-        (face < FACES).then_some(face)
+        more.then_some(face & 7)
     })
 }
 
@@ -158,15 +197,15 @@ impl pool::Lane for Lane {
     }
 
     fn new() -> Lane {
-        let solved = [Cube::solved(); 2];
         Lane {
-            lookups: [NO_LOOKUP; FACES],
+            lookups: [NO_LOOKUP; 8],
             depth: 0,
-            at_root: false,
+            open_nodes: 0,
+            stage: Stage::Search,
             prefix: [0; MAX_JOB_LEN],
             prefix_len: 0,
             outcome: Outcome::default(),
-            nodes: [Node::new(solved, [0; 2], [NO_TURN; 2], Again::NONE, 1); MAX_NODES],
+            nodes: [Node::new(); MAX_NODES],
         }
     }
 
@@ -188,19 +227,21 @@ impl pool::Lane for Lane {
         self.prefix_len = u8::try_from(prefix.len()).unwrap_or(0);
         self.outcome.stat = 0;
         self.depth = 0;
+        self.open_nodes = 0;
         let remaining = target.saturating_sub(self.prefix_len);
-        let known = bounds.unwrap_or([0; 2]);
         let last = [last_of(prefix), NO_TURN];
-        self.nodes[0] = Node::new(cubes, known, last, Again::NONE, remaining);
+        let node = &mut self.nodes[0];
+        node.cubes = cubes;
+        node.enter(bounds.unwrap_or([0; 2]), last, Again::NONE, remaining);
         self.outcome.root_bounds = bounds;
-        self.at_root = bounds.is_none();
-        if self.at_root {
+        if bounds.is_none() {
+            self.stage = Stage::Root;
             for (lookup, cube) in self.lookups.iter_mut().zip(cubes) {
                 *lookup = prefetched(solver, cube);
             }
             self.outcome.stats.lookups += 2;
         } else {
-            self.look_up(solver);
+            self.start_search(solver);
         }
     }
 
@@ -213,20 +254,15 @@ impl pool::Lane for Lane {
     /// Search on to the next lookups.
     #[inline(always)]
     fn visit(&mut self, solver: &Solver, (): &mut ()) -> Visit {
-        if self.at_root {
-            if let Some(result) = self.enter_root(solver) {
-                return result;
+        match self.stage {
+            Stage::Search => {
+                if self.resolve(solver) {
+                    return Visit::Pending;
+                }
+                self.step(solver)
             }
-        } else {
-            self.resolve(solver);
-        }
-        loop {
-            if self.look_up(solver) {
-                return Visit::Pending;
-            }
-            if let Some(result) = self.step() {
-                return result;
-            }
+            Stage::Root => self.enter_root(solver),
+            Stage::LastTurn => self.last_turn(),
         }
     }
 
@@ -239,13 +275,11 @@ impl pool::Lane for Lane {
     /// of the first node of the path that has any, or all of them if the
     /// path goes on below it.
     fn split(&mut self) -> Option<Piece> {
-        if self.at_root {
+        if self.open_nodes == 0 {
             return None;
         }
         let depth = self.depth;
-        let i = self.nodes[..=depth]
-            .iter()
-            .position(|node| node.open != 0)?;
+        let i = self.open_nodes.trailing_zeros() as usize;
         let node = &mut self.nodes[i];
         let busy = i < depth || node.todo | node.other_todo != 0;
         if node.remaining < SPLIT_REMAINING || (!busy && node.open.is_power_of_two()) {
@@ -256,6 +290,7 @@ impl pool::Lane for Lane {
             given &= given - 1;
         }
         node.open &= !given;
+        self.open_nodes &= !(u64::from(node.open == 0) << i);
         let mut nodes = self.nodes[..=i].to_vec();
         for node in &mut nodes {
             (node.open, node.todo, node.other_todo) = (0, 0, 0);
@@ -278,145 +313,158 @@ impl pool::Lane for Lane {
         self.depth = piece.nodes.len().saturating_sub(1);
         self.prefix = piece.prefix;
         self.prefix_len = piece.prefix_len;
-        self.at_root = false;
+        self.open_nodes = 1 << self.depth;
+        self.stage = Stage::Search;
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
     }
 }
 
 impl Lane {
-    /// The job's root is looked up. `Some` if the job ends there.
-    fn enter_root(&mut self, solver: &Solver) -> Option<Visit> {
-        self.at_root = false;
+    /// The job's root is looked up.
+    #[cold]
+    fn enter_root(&mut self, solver: &Solver) -> Visit {
         let [normal, twin, ..] = self.lookups;
         let bounds = [normal, twin].map(|x| solver.value(x.index, x.corner_bound));
         self.outcome.root_bounds = Some(bounds);
         let root = &mut self.nodes[0];
-        if bounds[0].max(bounds[1]) > root.remaining || root.cubes[0].is_solved() {
-            return Some(Visit::Done);
-        }
         root.bounds = bounds;
-        None
+        if bounds[0].max(bounds[1]) > root.remaining || root.cubes[0].is_solved() {
+            self.end_search();
+            return Visit::Done;
+        }
+        self.start_search(solver);
+        Visit::Pending
     }
 
-    /// Read the lookups of the current node.
-    #[inline(always)]
-    fn resolve(&mut self, solver: &Solver) {
-        let node = &mut self.nodes[self.depth];
-        // (At most this for a child: one move less, and `todo` faces only
-        // with more than one left.)
-        let left = node.remaining.saturating_sub(1);
-        let moved = node.todo != 0;
-        let mut allowed = 0;
-        let asked = node.todo | node.other_todo;
-        self.outcome.stat += u64::from(asked.count_ones()) * weight(left);
-        for face in faces(asked) {
-            let lookup = self.lookups[face];
-            let value = solver.value(lookup.index, lookup.corner_bound);
-            if moved {
-                node.moved_bounds[face] = value;
-            } else {
-                node.other_bounds[face] = value;
-            }
-            allowed |= u8::from(value <= left) << face;
-        }
-        if moved {
-            self.outcome.stats.nodes += u64::from(node.todo.count_ones());
-            node.todo = 0;
-            node.other_todo = allowed;
-            // The other side's bound of a turn made again is known.
-            let Again { side, face, bound } = node.again;
-            if side == node.side && allowed >> face & 1 == 1 {
-                node.other_bounds[usize::from(face)] = bound;
-                node.other_todo &= !(1 << face);
-                node.open = 1 << face;
-            }
+    /// Search the job from its root, whose bounds are known.
+    fn start_search(&mut self, solver: &Solver) {
+        let root = &self.nodes[0];
+        if root.remaining == 1 {
+            self.stage = Stage::LastTurn;
         } else {
-            node.other_todo = 0;
-            node.open |= allowed;
+            self.stage = Stage::Search;
+            let cube = root.cubes[usize::from(root.side & 1)];
+            for face in faces(root.todo) {
+                self.lookups[face] = prefetched(solver, turn(cube, face));
+            }
+            self.outcome.stats.lookups += u64::from(root.todo.count_ones());
         }
     }
 
-    /// Prefetch what the current node looks up next. False if all is known.
-    #[inline(always)]
-    fn look_up(&mut self, solver: &Solver) -> bool {
-        let node = &self.nodes[self.depth];
-        let side = usize::from(node.side & 1);
-        if node.todo != 0 {
-            for face in faces(node.todo) {
-                self.lookups[face] = prefetched(solver, turn(node.cubes[side], face));
-            }
-        } else {
-            for face in faces(node.other_todo) {
-                self.lookups[face] = prefetched(solver, turn_other(node.cubes[side ^ 1], face));
-            }
-        }
-        let asked = node.todo | node.other_todo;
-        self.outcome.stats.lookups += u64::from(asked.count_ones());
-        asked != 0
+    /// The job is done: the next visit finds nothing to search.
+    fn end_search(&mut self) {
+        self.stage = Stage::Search;
+        self.nodes[0].todo = 0;
     }
 
-    /// Go into the next open child of the path (`None`: it has lookups to
-    /// make), or end the job.
-    #[inline(always)]
-    fn step(&mut self) -> Option<Visit> {
-        loop {
-            let node = &mut self.nodes[self.depth];
-            if node.remaining == 1 {
-                // (Only at the root of a job, and once.)
-                node.remaining = 0;
-                let cube = node.cubes[0];
-                return Some(self.finish_path(cube));
-            }
-            if node.open == 0 {
-                let Some(depth) = self.depth.checked_sub(1) else {
-                    return Some(Visit::Done);
-                };
-                self.depth = depth;
-                continue;
-            }
-            #[expect(clippy::cast_possible_truncation, reason = "a face")]
-            let face = node.open.trailing_zeros() as u8;
-            node.open &= node.open - 1;
-            let index = usize::from(face);
-            let side = usize::from(node.side & 1);
-            let (mut cubes, mut last, mut bounds) = (node.cubes, node.last, [0; 2]);
-            cubes[side] = turn(cubes[side], index);
-            cubes[1 - side] = turn_other(cubes[1 - side], index);
-            last[side] = turned(last[side], index);
-            bounds[side] = node.moved_bounds[index];
-            bounds[1 - side] = node.other_bounds[index];
-            if bounds == [0; 2] && cubes[0].is_solved() {
-                continue;
-            }
-            let again = Again {
-                side: node.side,
-                face,
-                bound: node.bounds[1 - side],
-            };
-            let remaining = node.remaining - 1;
-            if remaining == 1 {
-                if let Some(end) = last_turn(cubes[0]) {
-                    self.outcome.solution = self.path(self.depth + 1, &[(side, face), (0, end)]);
-                    return Some(Visit::Found);
-                }
-                continue;
-            }
-            self.depth += 1;
-            self.nodes[self.depth] = Node::new(cubes, bounds, last, again, remaining);
-            return None;
-        }
-    }
-
-    /// The solution by `last_turn` at the root of a job, if any.
+    /// Try the last turn at the root of the job.
     #[cold]
-    fn finish_path(&mut self, cube: Cube) -> Visit {
-        match last_turn(cube) {
+    fn last_turn(&mut self) -> Visit {
+        self.end_search();
+        match last_turn(self.nodes[0].cubes[0]) {
             Some(end) => {
                 self.outcome.solution = self.path(1, &[(0, end)]);
                 Visit::Found
             }
             None => Visit::Done,
+        }
+    }
+
+    /// Read the lookups of the current node. True if they lead to others,
+    /// on its other side.
+    #[inline(always)]
+    fn resolve(&mut self, solver: &Solver) -> bool {
+        let depth = self.depth;
+        let Some(node) = self.nodes.get_mut(depth) else {
+            return false;
+        };
+        let left = node.remaining.wrapping_sub(1);
+        let moved = node.todo != 0;
+        let asked = if moved { node.todo } else { node.other_todo };
+        let bounds = if moved {
+            &mut node.moved_bounds
+        } else {
+            &mut node.other_bounds
+        };
+        let mut allowed = 0;
+        self.outcome.stat += u64::from(asked.count_ones()) * weight(left);
+        for face in faces(asked) {
+            let lookup = self.lookups[face];
+            let value = solver.value(lookup.index, lookup.corner_bound);
+            bounds[face] = value;
+            allowed |= u8::from(value <= left) << face;
+        }
+        if !moved {
+            node.other_todo = 0;
+            node.open |= allowed;
+            self.open_nodes |= u64::from(node.open != 0) << depth;
+            return false;
+        }
+        self.outcome.stats.nodes += u64::from(asked.count_ones());
+        node.todo = 0;
+        // The other side's bound of a turn made again is known. (Of another
+        // turn, it is overwritten or not read.)
+        let Again { side, face, bound } = node.again;
+        node.other_bounds[usize::from(face & 7)] = bound;
+        node.open = allowed & u8::from(side == node.side) << (face & 7);
+        self.open_nodes |= u64::from(node.open != 0) << depth;
+        node.other_todo = allowed ^ node.open;
+        let cube = node.cubes[usize::from(node.side & 1) ^ 1];
+        for face in faces(node.other_todo) {
+            self.lookups[face] = prefetched(solver, turn_other(cube, face));
+        }
+        self.outcome.stats.lookups += u64::from(node.other_todo.count_ones());
+        node.other_todo != 0
+    }
+
+    /// Go into the next open child of the path and look its turns up, or end
+    /// the job.
+    #[inline(always)]
+    fn step(&mut self, solver: &Solver) -> Visit {
+        loop {
+            let Some(depth) = self.open_nodes.checked_ilog2() else {
+                return Visit::Done;
+            };
+            let depth = depth as usize;
+            // (The path ends above the last node: `MAX_NODES`.)
+            let below = self.nodes.get_mut(depth..);
+            let Some([node, child]) = below.and_then(<[Node]>::first_chunk_mut) else {
+                return Visit::Done;
+            };
+            let face = (node.open.trailing_zeros() & 7) as usize;
+            node.open &= node.open.wrapping_sub(1);
+            self.open_nodes ^= u64::from(node.open == 0) << depth;
+            let side = usize::from(node.side & 1);
+            child.cubes[side] = turn(node.cubes[side], face);
+            child.cubes[1 - side] = turn_other(node.cubes[1 - side], face);
+            let bounds = by_side(side, node.moved_bounds[face], node.other_bounds[face]);
+            if bounds == [0; 2] && child.cubes[0].is_solved() {
+                continue;
+            }
+            #[expect(clippy::cast_possible_truncation, reason = "a face")]
+            let again = Again {
+                side: node.side,
+                face: face as u8,
+                bound: node.bounds[1 - side],
+            };
+            let remaining = node.remaining.wrapping_sub(1);
+            if remaining == 1 {
+                if let Some(end) = last_turn(child.cubes[0]) {
+                    self.outcome.solution = self.path(depth + 1, &[(side, again.face), (0, end)]);
+                    return Visit::Found;
+                }
+                continue;
+            }
+            let last = by_side(side, turned(node.last[side], face), node.last[1 - side]);
+            child.enter(bounds, last, again, remaining);
+            let cube = child.cubes[usize::from(child.side & 1)];
+            for face in faces(child.todo) {
+                self.lookups[face] = prefetched(solver, turn(cube, face));
+            }
+            self.outcome.stats.lookups += u64::from(child.todo.count_ones());
+            self.depth = depth + 1;
+            return Visit::Pending;
         }
     }
 
