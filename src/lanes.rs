@@ -540,9 +540,26 @@ const NO_CHILD_ORDER: ChildOrder = ChildOrder {
 /// they ran last.
 const UNSEEN_CODE: u8 = 48;
 
-/// A run entry (`Lane::runs`): key (bits 24..32), job (bits 5..24) and a
-/// child move (bits 0..5), or `RUN_ALL` for the job's children not run yet.
+/// The move of a run entry (`run_entry`) for all the job's children not run
+/// yet.
 const RUN_ALL: u32 = 31;
+
+/// An entry of `RunState::runs`: its sort key (bits 24..32), job (bits 5..24)
+/// and child move, or `RUN_ALL` (bits 0..5).
+#[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "job indices are below 2^19"
+)]
+fn run_entry(key: u8, job: usize, mv: u32) -> u32 {
+    u32::from(key) << 24 | (job as u32) << 5 | mv
+}
+
+/// The job of a run entry.
+#[inline(always)]
+fn run_entry_job(entry: u32) -> usize {
+    (entry >> 5 & 0x7_FFFF) as usize
+}
 
 /// Monotone 8-bit code of a non-negative statistic: 4 steps per octave
 /// (exponent and top two mantissa bits of the f32), 0 below 1.
@@ -758,15 +775,25 @@ enum Phase {
     WaitOther = 1,
 }
 
+/// The part of an iteration that a stream lane is in
+/// (`Lane::start_iteration`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Whole jobs, in order (`Lane::job_pos`).
+    WholeJobs,
+    /// The first part of a split iteration (`RunState::runs`).
+    First,
+    /// The rest of a split iteration (`RunState::runs`).
+    Rest,
+}
+
 /// Stream mode's run state of a lane (see `Lane::start_iteration`).
 struct RunState {
     /// Child ordering state of the jobs (stream mode, full-length jobs).
     child_orders: Vec<ChildOrder>,
     /// Whether runs record `child_orders` (the jobs have their full length).
     full: bool,
-    /// Part of the iteration: 0 whole jobs (`job_pos`), 1 the first part of
-    /// a split iteration (`runs`), 2 its rest (`runs`).
-    part: u8,
+    part: Part,
     /// Run entries of the current part, in order, and scratch.
     runs: Vec<u32>,
     runs_tmp: Vec<u32>,
@@ -788,9 +815,9 @@ struct RunState {
 /// the parameter only gives them machine code of their own, so that the
 /// lanes of a search for one solution (`ALL` false, the default) compile
 /// as without that mode, whatever calls the others add.
-pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
+struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// The cube's index in the input.
-    pub cube_index: usize,
+    cube_index: usize,
     /// When the current cube was started.
     started: std::time::Instant,
     /// The cube and its inverse.
@@ -832,7 +859,7 @@ pub struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// The lane's work. Its `lookups` are counted by the round loops, not by
     /// the visits: each visit resolves one lookup, and each round visits
     /// every active lane once.
-    pub stats: Stats,
+    stats: Stats,
     /// (Stream mode) The number of the round in which the cube was started
     /// (`run_lanes_metric`).
     start_round: u64,
@@ -890,7 +917,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             run_state: Box::new(RunState {
                 child_orders: Vec::new(),
                 full: false,
-                part: 0,
+                part: Part::WholeJobs,
                 runs: Vec::new(),
                 runs_tmp: Vec::new(),
                 run_pos: 0,
@@ -1002,7 +1029,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.run_state.full = job_len == MAX_JOB_LEN && !self.shared;
             if self.run_state.full && was_full && !extended {
                 self.build_first();
-                self.run_state.part = 1;
+                self.run_state.part = Part::First;
             } else {
                 if job_len > 0 {
                     sort_jobs(&mut self.jobs, &mut self.jobs_tmp);
@@ -1014,7 +1041,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         .child_orders
                         .resize(self.jobs.len(), NO_CHILD_ORDER);
                 }
-                self.run_state.part = 0;
+                self.run_state.part = Part::WholeJobs;
                 self.job_pos = 0;
             }
             if self.setup_run() {
@@ -1066,15 +1093,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,
             clippy::cast_ptr_alignment,
-            reason = "job indices are below 2^19 (19 bits of a run entry); the low 16 \
-                      moves; unaligned load"
-        )
-    )]
-    #[cfg_attr(
-        not(avx512),
-        expect(
-            clippy::cast_possible_truncation,
-            reason = "job indices are below 2^19 (19 bits of a run entry)"
+            reason = "job indices are below 2^19; the low 16 moves; unaligned load"
         )
     )]
     fn build_first(&mut self) {
@@ -1116,7 +1135,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 _mm512_mask_compressstoreu_epi32(dst.cast::<i32>(), low_candidates, entry);
                 let mut end = n_runs + low_candidates.count_ones() as usize;
                 for mv in 16..18 {
-                    let entry = u32::from(order.codes[mv]) << 24 | (job as u32) << 5 | mv as u32;
+                    let entry = run_entry(order.codes[mv], job, mv as u32);
                     dst.add(end - n_runs).write(entry);
                     end += (candidates >> mv & 1) as usize;
                 }
@@ -1129,7 +1148,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 while moves != 0 {
                     let mv = moves.trailing_zeros();
                     moves ^= moves.isolate_lowest_one();
-                    let entry = u32::from(order.codes[mv as usize]) << 24 | (job as u32) << 5 | mv;
+                    let entry = run_entry(order.codes[mv as usize], job, mv);
                     // SAFETY: as above.
                     unsafe {
                         self.run_state
@@ -1163,10 +1182,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// this iteration's first part included: a job whose best child ran
     /// without a solution is still more promising than one whose best child
     /// is weaker; -0.5% nodes against the best of those left, c8).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "job indices are below 2^19 (19 bits of a run entry)"
-    )]
     fn build_rest(&mut self) {
         let n_jobs = self.run_state.child_orders.len();
         debug_assert_eq!(n_jobs, self.jobs.len());
@@ -1194,7 +1209,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                         .runs_tmp
                         .as_mut_ptr()
                         .add(n_runs)
-                        .write(u32::from(key) << 24 | (job as u32) << 5 | RUN_ALL);
+                        .write(run_entry(key, job, RUN_ALL));
                 }
                 n_runs += 1;
             }
@@ -1215,7 +1230,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// Whether every child of every feasible job root was run in this
     /// iteration (split iterations; for debug assertions at their end).
     fn iteration_covered(&self) -> bool {
-        if self.run_state.part == 0 {
+        if self.run_state.part == Part::WholeJobs {
             return true;
         }
         let tag = u32::from(self.target) << 24;
@@ -1262,7 +1277,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 root.twins()
             };
             debug_assert!(QTM || root.normal);
-            let order = if self.run_state.part == 0 {
+            let order = if self.run_state.part == Part::WholeJobs {
                 // A whole run: the entry is all new (not read: it is not
                 // in the cache; reading it took 2-3% of the samples, c7).
                 ChildOrder {
@@ -1298,7 +1313,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     #[inline(never)]
     fn next_run(&mut self, solver: &Solver) -> bool {
         self.finish_run();
-        if self.run_state.part == 0 {
+        if self.run_state.part == Part::WholeJobs {
             self.job_pos += 1;
         }
         if self.setup_run() {
@@ -1312,18 +1327,18 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// Set up the root node of the next run of this iteration. Returns
     /// false if the iteration is exhausted.
     fn setup_run(&mut self) -> bool {
-        if self.run_state.part == 0 {
+        if self.run_state.part == Part::WholeJobs {
             return self.setup_job();
         }
         let tag = u32::from(self.target) << 24;
         loop {
             // (`>=`, not `==`: then the index below needs no check.)
             if self.run_state.run_pos >= self.run_state.runs.len() {
-                if self.run_state.part == 2 {
+                if self.run_state.part == Part::Rest {
                     return false;
                 }
                 self.build_rest();
-                self.run_state.part = 2;
+                self.run_state.part = Part::Rest;
                 continue;
             }
             let entry = self.run_state.runs[self.run_state.run_pos];
@@ -1337,11 +1352,11 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                     .run_state
                     .runs
                     .get_unchecked(self.run_state.run_pos.min(self.run_state.runs.len() - 1));
-                let next_job = (next >> 5 & 0x7_FFFF) as usize;
+                let next_job = run_entry_job(next);
                 crate::prefetch::read(self.run_state.child_orders.as_ptr().add(next_job));
                 crate::prefetch::read(self.jobs.as_ptr().add(next_job));
             }
-            let job_index = (entry >> 5 & 0x7_FFFF) as usize;
+            let job_index = run_entry_job(entry);
             let mv = entry & 31;
             // SAFETY (`job_index` here and below): run entries are built from
             // the indices of `child_orders`, which has an entry per job (the
@@ -2546,11 +2561,11 @@ mod tests {
                 if iter == 0 {
                     lane.run_state.child_orders.clear();
                     lane.run_state.child_orders.resize(n_jobs, NO_CHILD_ORDER);
-                    lane.run_state.part = 0;
+                    lane.run_state.part = Part::WholeJobs;
                     lane.job_pos = 0;
                 } else {
                     lane.build_first();
-                    lane.run_state.part = 1;
+                    lane.run_state.part = Part::First;
                 }
                 let remaining = |job: &Job| lane.target - if QTM { job.cost } else { job.len };
                 let remaining_of: Vec<u8> = lane.jobs.iter().map(remaining).collect();
@@ -2634,7 +2649,7 @@ mod tests {
                         }
                     }
                     lane.finish_run();
-                    if lane.run_state.part == 0 {
+                    if lane.run_state.part == Part::WholeJobs {
                         lane.job_pos += 1;
                     }
                 }
