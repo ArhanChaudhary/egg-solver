@@ -176,6 +176,7 @@ mod tests {
 
     /// Orders known from elsewhere, or by counting.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn orders() {
         const ALL: u128 = 43_252_003_274_489_856_000;
         for (set, order) in [
@@ -206,6 +207,7 @@ mod tests {
 
     /// The elements of small groups, and only those, are in them.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn members() {
         for set in [&["U2", "R2", "F2"][..], &["R U R' U'", "F2"], &["U", "D"]] {
             let generators = states(set);
@@ -237,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn the_whole_group_holds_solvable_cubes_only() {
         let group = Group::generated_by(&states(&["U L", "F R B"]));
         let mut rng = Rng(5);

@@ -500,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn bases_fit_the_size() {
         let base = |text, metric, k| best_base(&GeneratorSet::parse(text, metric).unwrap(), k);
         assert_eq!(base("U L, F R B", Metric::Qtm, 0), 15);

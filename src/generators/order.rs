@@ -312,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn rules_that_are_found() {
         let of = |text, metric| cubes_and_order(text, metric).1;
         let moves = |order: &Order, state| -> Vec<MoveIndex> {

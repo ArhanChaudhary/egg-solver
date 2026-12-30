@@ -293,6 +293,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn moves_of_each_metric() {
         let text = "U L, F R B";
         let qtm = set(text, Metric::Qtm);
@@ -316,6 +317,7 @@ mod tests {
 
     /// Every move does what its text and its face turns say.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn moves_do_what_is_written() {
         for metric in [Metric::Htm, Metric::Qtm, Metric::Cw] {
             for text in ["U L, F R B", "U, R2, (F D)'", "(R U R' U')3, B2 D"] {
@@ -355,6 +357,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn repeats_are_written_together() {
         let cw = set("U L; F", Metric::Cw);
         let sequence = [vec![0; 104], vec![1, 1], vec![0]].concat();
@@ -366,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn sets_with_the_same_moves() {
         let six = set("U, D, R, L, F, B", Metric::Qtm);
         assert!(six.same_moves(&set("B', L, U, R, (D')3, F", Metric::Qtm)));

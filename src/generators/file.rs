@@ -237,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn damaged_headers_are_refused() {
         let set = set("U L, (F R)2 B'", Metric::Qtm);
         let header = Header {
