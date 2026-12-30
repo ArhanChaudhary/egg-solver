@@ -451,19 +451,23 @@ impl pool::Lane for Lane {
     /// Search on to the next lookups.
     #[inline(always)]
     fn visit(&mut self, _: &Solver, batch: &mut Batch) -> Visit {
-        if self.asked != 0 {
-            self.resolve(&batch.made);
-        } else if self.phase != Phase::Search {
-            if let Some(result) = self.visit_root(batch) {
-                return result;
+        let mut todo = if self.asked != 0 {
+            self.resolve(&batch.made)
+        } else {
+            if self.phase != Phase::Search {
+                if let Some(result) = self.visit_root(batch) {
+                    return result;
+                }
             }
+            self.nodes[self.depth].todo
+        };
+        if todo == 0 {
+            todo = match self.step() {
+                Ok(todo) => todo,
+                Err(result) => return result,
+            };
         }
-        if self.nodes[self.depth].todo == 0 {
-            if let Some(result) = self.step() {
-                return result;
-            }
-        }
-        self.ask(batch);
+        self.ask(batch, todo);
         Visit::Pending
     }
 
@@ -584,9 +588,9 @@ impl Lane {
         self.phase = Phase::Search;
     }
 
-    /// Take the values of the node's lookups in.
+    /// Take the values of the node's lookups in. The moves left to look up.
     #[inline(always)]
-    fn resolve(&mut self, made: &Lookups) {
+    fn resolve(&mut self, made: &Lookups) -> u64 {
         let node = &mut self.nodes[self.depth];
         let step = usize::from(node.step) % CLASSES;
         let values = made.values[usize::from(self.visit % GROUP)];
@@ -608,7 +612,8 @@ impl Lane {
         let asked = self.asked & counted;
         let known = asked & (fail | moves);
         self.outcome.stats.nodes += u64::from(known.count_ones());
-        node.todo &= !known & kept;
+        let todo = node.todo & !known & kept;
+        node.todo = todo;
         node.open = (node.open | asked & !fail & moves) & kept;
         node.values[step] = values;
         node.step = (node.step + u8::from(step != MOVES)) % 4;
@@ -617,6 +622,7 @@ impl Lane {
             let value = values >> (first_far.trailing_zeros() as usize & 0x30) & 0xF;
             self.prune_path(value);
         }
+        todo
     }
 
     /// Prune the path above the current node, which is at least `value` moves
@@ -645,25 +651,25 @@ impl Lane {
     }
 
     /// Ask for what the current node needs next: a lookup for each axis with
-    /// moves left.
+    /// moves left (`todo`, its moves to look up).
     #[inline(always)]
-    fn ask(&mut self, batch: &mut Batch) {
-        let node = &mut self.nodes[self.depth];
+    fn ask(&mut self, batch: &mut Batch, todo: u64) {
+        let node = &self.nodes[self.depth];
         let asked = &mut batch.asked;
         let visit = asked.visits % GROUP;
         let step = usize::from(node.step) % CLASSES;
-        let axes = (node.todo + (TOPS - ONES)) & TOPS;
+        let axes = (todo + (TOPS - ONES)) & TOPS;
         // (Bits 0, 16 and 32 to 0, 1 and 2.)
         let set = (axes >> 15).wrapping_mul(1 << 32 | 1 << 17 | 1 << 2) >> 32 & 7;
         let list = AXIS_LISTS[set as usize];
         // The lowest move of each axis, or its class.
-        let lowest = |axis: usize| (node.todo >> (FIELD * axis)).trailing_zeros();
+        let lowest = |axis: usize| (todo >> (FIELD * axis)).trailing_zeros();
         let lowest = (lowest(0) | lowest(1) << 8 | lowest(2) << 16) + 0x0020_1000;
         let class = (u32::from(CLASS_TURNS) + 4 * u32::from(node.step)) * 0x0101_0101 + 0x0002_0100;
         let cube = u32::from(CUBES + visit) * 0x0101_0101;
         // (On the moved side a turn comes last, on the other one first.)
         let moves = step == MOVES;
-        let lowest_moves = node.todo & !(node.todo - (axes >> 15));
+        let lowest_moves = todo & !(todo - (axes >> 15));
         let (left, right) = select_unpredictable(moves, (cube, lowest), (class, cube));
         self.asked = select_unpredictable(moves, lowest_moves, CLASS_FIELDS[step]);
         self.visit = visit;
@@ -682,18 +688,18 @@ impl Lane {
     }
 
     /// Go into the next open child of the path, or end the job: all children
-    /// of the current node are looked up.
+    /// of the current node are looked up. The child's moves to look up.
     #[inline(always)]
-    fn step(&mut self) -> Option<Visit> {
+    fn step(&mut self) -> Result<u64, Visit> {
         self.asked = 0;
         self.open_nodes |= u32::from(self.nodes[self.depth].open != 0) << self.depth;
         loop {
             if self.open_nodes == 0 {
-                return Some(self.finish_root());
+                return Err(self.finish_root());
             }
             let depth = self.open_nodes.ilog2() as usize % (MAX_NODES - 1);
             let [node, child, ..] = &mut self.nodes[depth..] else {
-                return Some(Visit::Done);
+                return Err(Visit::Done);
             };
             let bit = node.open.trailing_zeros() as usize % (FIELD * AXES);
             node.open &= node.open.wrapping_sub(1);
@@ -716,13 +722,13 @@ impl Lane {
                 if let Some(solution) = self.solution_by_last(depth, mv) {
                     self.depth = depth;
                     self.outcome.solution = solution;
-                    return Some(Visit::Found);
+                    return Err(Visit::Found);
                 }
                 continue;
             }
             child.enter(axis, other_bound, node.remaining - 1, mv);
             self.depth = depth + 1;
-            return None;
+            return Ok(child.todo);
         }
     }
 
