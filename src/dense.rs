@@ -453,13 +453,18 @@ mod tests {
     /// those of its h11 entries, and of the table.
     #[test]
     fn indices_of_cubes_and_entries() {
-        let corners = Cocsep::generate().unwrap();
+        // (Under Miri without symmetries, and few cubes.)
+        let corners = if cfg!(miri) {
+            Cocsep::truncated(1)
+        } else {
+            Cocsep::generate().unwrap()
+        };
         let mut rng = Rng(5);
         for k in 0..=MAX_K {
             let shape = Shape::new(k);
             let end = (h48_bytes(k) / 64) << LINE_SHIFT;
             let mut variants = 0;
-            for i in 0..1000 {
+            for i in 0..if cfg!(miri) { 4 } else { 1000 } {
                 let mut cube = Cube::from_cubie(&CubieCube::random(&mut rng));
                 if i % 2 == 1 {
                     // (Near solved, more corners have symmetries.)
@@ -480,7 +485,7 @@ mod tests {
                     }
                 });
             }
-            assert!(variants > 100, "{variants}");
+            assert!(cfg!(miri) || variants > 100, "{variants}");
         }
     }
 
@@ -488,6 +493,7 @@ mod tests {
     /// than without: the superflip and its like are far from solved, but would
     /// have no bound.
     #[test]
+    #[cfg_attr(miri, ignore = "Cocsep::generate is too slow under Miri")]
     fn flipped_slices_are_not_solved() {
         let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
         for k in 0..=MAX_K {
@@ -510,6 +516,7 @@ mod tests {
     /// Up to k = 7, a half turn of a slice leads to the same entry. (If the
     /// corner class has symmetries, perhaps to that of another variant.)
     #[test]
+    #[cfg_attr(miri, ignore = "Cocsep::generate is too slow under Miri")]
     fn slice_turns_share_entries() {
         let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
         let mut rng = Rng(6);

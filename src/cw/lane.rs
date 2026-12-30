@@ -474,17 +474,22 @@ mod tests {
     /// its node, as they decide what is barred below.
     #[test]
     fn pieces_hold_all_faces_that_passed() {
-        let corners = crate::tables::Cocsep::generate_metric(Metric::Cw).unwrap();
+        // (Under Miri with corner bounds that are quick to make, and few.)
+        let corners = if cfg!(miri) {
+            crate::tables::Cocsep::truncated(1)
+        } else {
+            crate::tables::Cocsep::generate_metric(Metric::Cw).unwrap()
+        };
         let table = crate::tables::H48Table::zeroed(0, 14);
         let solver = Solver::with_metric(&corners, &table, Metric::Cw).unwrap();
         let mut rng = Rng(3);
         let mut batch = Batch::default();
         let mut made_again = 0;
-        for _ in 0..50 {
+        for _ in 0..if cfg!(miri) { 1 } else { 50 } {
             let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
             let mut lane = Lane::new();
             lane.start(&solver, Lane::sides(cube), &[], 15, None);
-            for _ in 0..400 {
+            for _ in 0..if cfg!(miri) { 40 } else { 400 } {
                 Lane::read_lookups(&mut batch, &solver);
                 let visit = lane.visit(&solver, &mut batch);
                 Lane::make_lookups(&mut batch, &solver);
@@ -508,6 +513,6 @@ mod tests {
                 made_again += u32::from(again);
             }
         }
-        assert!(made_again > 100, "{made_again}");
+        assert!(cfg!(miri) || made_again > 100, "{made_again}");
     }
 }

@@ -312,12 +312,17 @@ mod tests {
     /// Every lane's turns get their own values, whatever the others ask for.
     #[test]
     fn a_batch_gives_each_lane_its_bounds() {
-        let corners = crate::tables::Cocsep::generate_metric(Metric::Cw).unwrap();
+        // (Under Miri with corner bounds that are quick to make, and few.)
+        let corners = if cfg!(miri) {
+            crate::tables::Cocsep::truncated(1)
+        } else {
+            crate::tables::Cocsep::generate_metric(Metric::Cw).unwrap()
+        };
         let table = crate::tables::H48Table::zeroed(0, 14);
         let solver = Solver::with_metric(&corners, &table, Metric::Cw).unwrap();
         let mut batch = Batch::default();
         let mut rng = Rng(9);
-        for _ in 0..200 {
+        for _ in 0..if cfg!(miri) { 4 } else { 200 } {
             batch.read(&solver);
             let asked: Vec<_> = (0..=rng.below_usize(GROUP))
                 .map(|_| {

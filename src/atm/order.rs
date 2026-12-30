@@ -104,6 +104,7 @@ mod tests {
     /// The paths that are kept reach every position up to 3 moves away, by
     /// a shortest path, and few of them twice.
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn kept_paths_reach_every_position() {
         let mut seen = HashSet::from([Cube::solved().to_cubie()]);
         let (mut all, mut kept) = (seen.clone(), vec![(Cube::solved(), NO_AXIS)]);
