@@ -66,7 +66,7 @@ svg { max-width:100%; height:auto; }
 <main id="docs-content"><h1 id="user-guide">User guide</h1>
 <p><a href="../index.html">Documentation</a> · <a href="../guide/QUICKSTART.html">Quick start</a> · <a href="../comparisons/index.html">Benchmarks</a></p>
 <p>Commands below run from the project root. The examples use the executables under <code>target/release/</code>. Every binary has <code>--help</code>; use it for the complete option list.</p>
-<details class="contents"><summary>On this page</summary><ul><li><a href="#build">Build</a></li><li><a href="#choose-and-generate-a-table">Choose and generate a table</a></li><li><a href="#solve-scrambles">Solve scrambles</a></li><li><a href="#quarter-turn-metric">Quarter-turn metric</a></li><li><a href="#axial-turn-metric">Axial-turn metric</a></li><li><a href="#clockwise-turns-only">Clockwise turns only</a></li><li><a href="#all-solutions">All solutions</a></li><li><a href="#tune-and-benchmark">Tune and benchmark</a></li><li><a href="#table-files">Table files</a></li><li><a href="#shared-memory-on-linux">Shared memory on Linux</a></li><li><a href="#portable-builds">Portable builds</a></li><li><a href="#webassembly">WebAssembly</a></li><li><a href="#library-use">Library use</a></li><li><a href="#historical-measurements">Historical measurements</a></li><li><a href="#development-and-publishing">Development and publishing</a></li></ul></details>
+<details class="contents"><summary>On this page</summary><ul><li><a href="#build">Build</a></li><li><a href="#choose-and-generate-a-table">Choose and generate a table</a></li><li><a href="#solve-scrambles">Solve scrambles</a></li><li><a href="#quarter-turn-metric">Quarter-turn metric</a></li><li><a href="#axial-turn-metric">Axial-turn metric</a></li><li><a href="#clockwise-turns-only">Clockwise turns only</a></li><li><a href="#generators-of-your-own">Generators of your own</a></li><li><a href="#all-solutions">All solutions</a></li><li><a href="#tune-and-benchmark">Tune and benchmark</a></li><li><a href="#table-files">Table files</a></li><li><a href="#shared-memory-on-linux">Shared memory on Linux</a></li><li><a href="#portable-builds">Portable builds</a></li><li><a href="#webassembly">WebAssembly</a></li><li><a href="#library-use">Library use</a></li><li><a href="#historical-measurements">Historical measurements</a></li><li><a href="#development-and-publishing">Development and publishing</a></li></ul></details>
 <h2 id="build">Build</h2>
 <pre><code class="language-sh">cargo build --release --locked
 </code></pre>
@@ -97,14 +97,15 @@ target/release/solve --table tables/h7 -c 1 &lt; testdata/random_state.txt
 </thead>
 <tbody>
 <tr><td><code>-t N</code> / <code>--threads N</code></td><td>Worker threads; default is the program's detected thread count</td></tr>
-<tr><td><code>-l N</code> / <code>--lanes N</code></td><td>Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with <code>--metric cw</code>)</td></tr>
+<tr><td><code>-l N</code> / <code>--lanes N</code></td><td>Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with <code>--metric cw</code>, 8 with <code>--generators</code>)</td></tr>
 <tr><td><code>-c 0</code></td><td>Allow the complete input batch in progress; the default</td></tr>
 <tr><td><code>-c 1</code></td><td>Complete one input before starting the next; workers still cooperate within a cube</td></tr>
 <tr><td><code>-n N</code></td><td>Read at most N scrambles in batch mode</td></tr>
 <tr><td><code>--json</code></td><td>Per-cube JSON and a batch total; <code>--fast</code> emits one JSON result</td></tr>
 <tr><td><code>--metric qtm</code></td><td>Solve in the <a href="#quarter-turn-metric">quarter-turn metric</a>; the default <code>htm</code> counts every face turn as one move</td></tr>
 <tr><td><code>--metric atm</code></td><td>Solve in the <a href="#axial-turn-metric">axial-turn metric</a>, on a table made for it</td></tr>
-<tr><td><code>--metric cw</code></td><td>Solve with <a href="#clockwise-turns-only">clockwise quarter turns only</a></td></tr>
+<tr><td><code>--metric cw</code></td><td>Solve with <a href="#clockwise-turns-only">clockwise quarter turns only</a>; <code>ctm</code> is another name</td></tr>
+<tr><td><code>--generators LIST</code></td><td>Solve with <a href="#generators-of-your-own">move sequences of your own</a> as the moves, such as <code>&quot;U L, F R B&quot;</code></td></tr>
 <tr><td><code>--all-optimal</code>, <code>--plus K</code>, <code>--max-length N</code></td><td>List <a href="#all-solutions">every distinct solution</a> up to a length instead of one optimal solution</td></tr>
 <tr><td><code>-v</code></td><td>Loading and configuration diagnostics on stderr</td></tr>
 </tbody>
@@ -157,6 +158,44 @@ target/release/solve --fast --table tables/h7c --metric cw &quot;R U R' U' F2&qu
 <p>Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks): a CW h7 (base 14) was generated in 47 s, and <code>solve -c 1</code> on it took 290 ms per state on average over those 500 (median 181 ms, at most 3.0 s; 176 M nodes per cube), and 148 ms for the superflip. On two Xeon X5650 with 24 threads the same table took 469 s. The best number of lanes is smaller than in the other metrics, so the default is 16 without a tune record. With that many threads the table's memory is the limit: a CW search reads it more than once per node.</p>
 <p>Expect a CW solve to take several times as long as one in another metric on a table of the same size (four to five times HTM on those 500 states and h7). To search two turns deeper takes about 29 times as long. On an ATM h7, a state that took 2.4 s with the CW h7 was not solved in 40 s.</p>
 <p>The CW search (<code>src/cw.rs</code>) was checked against brute force: lengths up to 14, all solutions up to 10 turns, and the tables of small bases.</p>
+<h2 id="generators-of-your-own">Generators of your own</h2>
+<p>With <code>--generators</code>, the moves are not face turns but any move sequences you give, separated by commas. <code>U L</code> and <code>F R B</code>, for example, generate the whole cube group, so every cube can be solved with these two alone:</p>
+<pre><code class="language-sh">target/release/gen 7 auto tables/two --generators &quot;U L, F R B&quot; --metric qtm
+target/release/solve --fast --table tables/two --generators &quot;U L, F R B&quot; --metric qtm &quot;U L U L F R B&quot;
+</code></pre>
+<p><code>--metric</code> says what counts as one move:</p>
+<div class="table-wrap" role="region" aria-label="Generators of your own" tabindex="0"><table id="docs-table-3"><caption>Generators of your own</caption>
+<thead>
+<tr><th><code>--metric</code></th><th>One move is</th><th>Example with <code>U L, F R B</code></th></tr>
+</thead>
+<tbody>
+<tr><td><code>htm</code> (default)</td><td>A generator repeated any number of times, in either direction</td><td><code>(U L)10</code> and <code>(F R B)6'</code> are one move each</td></tr>
+<tr><td><code>qtm</code></td><td>A generator or its inverse</td><td><code>(U L)10</code> is ten moves, <code>(F R B)'</code> one</td></tr>
+<tr><td><code>ctm</code> (or <code>cw</code>)</td><td>A generator as it is written</td><td><code>(U L)'</code> is not a move; <code>(U L)104</code> does the same in 104 moves, as <code>U L</code> has order 105</td></tr>
+</tbody>
+</table></div>
+<p>There is no axial-turn metric for generators. The solution has the fewest such moves, not the fewest face turns. A <code>solved</code> line writes it in the generators, <code>(U L)2' (F R B)</code>, where a count and a prime mean repeats and the inverse; <code>--fast</code> and JSON (<code>turns</code>) also give its face turns. JSON also has the <code>generators</code> in its last line, or in the object of <code>--fast</code>.</p>
+<p>A generator is a sequence of the turns of the six faces, <code>U R2 F'</code>, with groups in parentheses if you like: <code>(R U R' U')3</code>. There is no notation for slices, wide moves or turns of the whole cube. A scramble can have groups too when <code>--generators</code> is given. Generators that do the same as another move of the set, or nothing, are left out. If the moves are those of the six faces, the usual tables and searches are used, and solutions are written as usual.</p>
+<p>Cubes one move from solved can be far from it in <code>ctm</code>: after the scramble <code>U L</code>, the way back with <code>U L</code> alone is <code>(U L)104</code>.</p>
+<p>Generators need not reach every position. A cube that they cannot solve is an input error, found before the search; <code>-v</code> shows how many positions they reach. With at most two million positions, <code>solve</code> needs no table: it goes through all of them at the start. <code>U L</code> alone has 105.</p>
+<h3 id="tables-for-generators">Tables for generators</h3>
+<p>A table is for one set of moves: another set or another metric needs another table, and <code>solve</code> says so when they differ. The order of the generators and the way they are written do not matter. A table has 19 MiB times 2^K, K from 0 to 11, and twice as much if the inverse of some move is no move, as in <code>ctm</code>: 2.5 GB for K = 7, or 5 GB. A step of K halved the nodes searched with <code>U L, F R B</code> (K = 1 to 5 in <code>qtm</code>, 1 to 4 in <code>ctm</code>) and took about half off the time, so take the largest that fits in memory.</p>
+<p><code>auto</code> estimates the base from the number of positions within each number of moves. A larger one makes a better table but takes longer to generate: each step multiplies that time by about the number of moves that can follow a move. The table is generated in memory. <code>gen check</code> works on it; <code>--parts</code>, <code>--codes</code>, derived tables, <code>gen derive</code> and <code>gen compare</code> do not, nor do shared memory segments and <code>bench</code>. The web page has no generators.</p>
+<h3 id="what-to-expect">What to expect</h3>
+<p>Expect seconds to minutes for a random cube, not milliseconds. With <code>U L, F R B</code>, on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks), six random cubes took:</p>
+<div class="table-wrap" role="region" aria-label="What to expect" tabindex="0"><table id="docs-table-4"><caption>What to expect</caption>
+<thead>
+<tr><th>Metric</th><th>Table</th><th>Generated in</th><th>Solutions</th><th>Time per cube</th></tr>
+</thead>
+<tbody>
+<tr><td><code>qtm</code></td><td>K = 8, 5 GB</td><td>108 s</td><td>41 or 42 moves</td><td>25 to 123 s, 67 s on average</td></tr>
+<tr><td><code>ctm</code></td><td>K = 7, 5 GB</td><td>69 s</td><td>60 to 65 moves</td><td>4 to 175 s, 83 s on average</td></tr>
+</tbody>
+</table></div>
+<p>In <code>htm</code> the 193 moves of these two make a random cube much harder: one was not solved in 270 s with K = 8. On an 8-core Apple M2 with K = 5 (0.6 GB), scrambles that need 9 moves took less than a second, and those that need 10 took 4 to 166 s. Cubes near to solved are quick in every metric: with K = 5 on the M2, scrambles that need 32 moves in <code>qtm</code> took 0.07 s.</p>
+<p>A search with generators has less to go by than one with face turns. The solutions have more moves, the tables cannot use the symmetries of the cube, and an entry knows only the corners' orientation and tetrads, the places of four edges and K edge flips.</p>
+<p><code>--all-optimal</code>, <code>--plus</code> and <code>--max-length</code> work as <a href="#all-solutions">below</a>, up to 250 moves, with one difference: any two different sequences of moves are different solutions, also when they differ only in the order of moves that commute. Sequences that come to a position twice are left out, and in <code>htm</code> so are those with the same generator twice in a row.</p>
+<p>The search (<code>src/generators/</code>) was checked against brute force: eleven sets in the tests, and once about 2,000 random sets of up to 34 generators in all three metrics, with 79,000 shortest solutions and 49,500 lists of all solutions. The turns of the six faces as generators gave the lengths of the usual searches.</p>
 <h2 id="all-solutions">All solutions</h2>
 <p>By default <code>solve</code> prints one optimal solution per cube. The shortest algorithm is not always the easiest to execute, so <code>solve</code> can also list every distinct solution up to a length:</p>
 <pre><code class="language-sh"># Every optimal solution:
@@ -166,7 +205,7 @@ target/release/solve --fast --table tables/h7 --plus 1 &quot;R U R' U' F2 D L2 B
 # Every solution of at most 12 moves, for each scramble of a file:
 target/release/solve --table tables/h7 --max-length 12 &lt; scrambles.txt
 </code></pre>
-<div class="table-wrap" role="region" aria-label="All solutions" tabindex="0"><table id="docs-table-3"><caption>All solutions</caption>
+<div class="table-wrap" role="region" aria-label="All solutions" tabindex="0"><table id="docs-table-5"><caption>All solutions</caption>
 <thead>
 <tr><th>Option</th><th>Lists</th></tr>
 </thead>
@@ -210,7 +249,7 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 </code></pre>
 <h3 id="the-limit-on-the-number-of-solutions">The limit on the number of solutions</h3>
 <p>The number of solutions grows about 13 times per extra move, so a list is capped at <code>--max-solutions</code> solutions. A cube with more is never cut silently: its search stops, and the output says so.</p>
-<div class="table-wrap" role="region" aria-label="The limit on the number of solutions" tabindex="0"><table id="docs-table-4"><caption>The limit on the number of solutions</caption>
+<div class="table-wrap" role="region" aria-label="The limit on the number of solutions" tabindex="0"><table id="docs-table-6"><caption>The limit on the number of solutions</caption>
 <thead>
 <tr><th>Output</th><th>A truncated list</th></tr>
 </thead>
@@ -228,7 +267,7 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 <li>Ctrl-C (SIGINT) stops the lists being searched. The cubes of a batch that were not started are left out, the total line counts the cubes printed, and the exit status is 130. A second Ctrl-C ends the program at once. Without the list options Ctrl-C ends <code>solve</code> as before.</li>
 </ul>
 <p>A stopped list is marked like a truncated one, with the reason and the largest length up to which it is complete:</p>
-<div class="table-wrap" role="region" aria-label="Stopping a list" tabindex="0"><table id="docs-table-5"><caption>Stopping a list</caption>
+<div class="table-wrap" role="region" aria-label="Stopping a list" tabindex="0"><table id="docs-table-7"><caption>Stopping a list</caption>
 <thead>
 <tr><th>Output</th><th>A stopped list</th></tr>
 </thead>
@@ -249,7 +288,7 @@ stopped: the time limit was reached; complete up to 14 moves
 <h3 id="limits-and-cost">Limits and cost</h3>
 <p>Searches go up to 20 moves, God's number, to 26 quarter turns with <code>--metric qtm</code>, to 20 axial turns with <code>--metric atm</code> and to 60 clockwise turns with <code>--metric cw</code>; <code>--max-length</code> above that is refused, and <code>--plus K</code> stops there. In QTM the lengths are QTM lengths, all solutions of a cube have the same parity, and a half turn is written as one move (<code>U2</code>, never <code>U U</code>). In ATM the lengths are ATM lengths, and a loop is a run of whole axial turns that changes nothing. In CW the lengths are counts of clockwise quarter turns, a half turn is written as two (<code>U U</code>), and all solutions of a cube have the same parity, as in QTM.</p>
 <p>A list costs more than one solution, because the search cannot stop at the first solution: it must finish the optimal length, and then each further length takes about 13 times the nodes of the one before. The table shows the 25 scrambles of each optimal length from the nissy benchmark sets on h7: nodes per cube, and the solutions of all 25 cubes together.</p>
-<div class="table-wrap" role="region" aria-label="Limits and cost" tabindex="0"><table id="docs-table-6"><caption>Limits and cost</caption>
+<div class="table-wrap" role="region" aria-label="Limits and cost" tabindex="0"><table id="docs-table-8"><caption>Limits and cost</caption>
 <thead>
 <tr><th>Optimal length</th><th>One solution</th><th><code>--all-optimal</code></th><th><code>--plus 1</code></th><th><code>--plus 2</code></th></tr>
 </thead>
@@ -274,7 +313,7 @@ target/release/bench --help
 <p>The historical positional benchmark syntax remains supported. Use <code>bench --help</code> and each subcommand's help for named syntax, warm-up and measurement windows. Record the actual command with benchmark output.</p>
 <h2 id="table-files">Table files</h2>
 <p>A table has pruning data and a 4 KiB metadata trailer containing k, base, distribution and checksum (and, for a <a href="#quarter-turn-metric">QTM</a>, <a href="#axial-turn-metric">ATM</a> or <a href="#clockwise-turns-only">CW table</a>, the metric). Padding can separate data and trailer. <code>gen check TABLE</code> verifies stored integrity; a checksum alone does not prove that every bound is admissible.</p>
-<div class="table-wrap" role="region" aria-label="Table files" tabindex="0"><table id="docs-table-7"><caption>Table files</caption>
+<div class="table-wrap" role="region" aria-label="Table files" tabindex="0"><table id="docs-table-9"><caption>Table files</caption>
 <thead>
 <tr><th>Load mode</th><th>Storage used during search</th><th>Notes</th></tr>
 </thead>
@@ -359,7 +398,7 @@ bun wasm/demo.mjs --table tables/h6 --threads 8 --batch &lt; scrambles.txt
 <p>These records were measured during development on the project's Zen 5 server and were previously kept in an earlier edition of this guide (dated 2026-11-07). Each block links the record of the commit that introduced the figures. Later source changes, lane defaults and engines can give different results; they are not predictions for another machine.</p>
 <details>
 <summary>Native table sizes, generation times and solve rates (recorded 2026-11-04)</summary>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-8"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-10"><caption>Historical measurements</caption>
 <thead>
 <tr><th>RAM</th><th>table</th><th align="right">size</th><th align="right">generation</th><th align="right">cubes/s, 1 core</th><th align="right">cubes/s, 8 cores</th></tr>
 </thead>
@@ -389,7 +428,7 @@ key        shmid      owner      perms      bytes      nattch     status
 <summary>WebAssembly timings (recorded 2026-11-04 and 2026-11-05)</summary>
 <p><a id="speed"></a></p>
 <p>Time per random-state cube, one at a time, mean and median of 10 cubes (h4: 5), on Zen 5 cores (8 threads: one L3 domain), in V8 (Chrome's engine; measured in Node 26) and in Bun (JavaScriptCore, Safari's engine):</p>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-9"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-11"><caption>Historical measurements</caption>
 <thead>
 <tr><th>table</th><th align="right">size</th><th>runs in</th><th>made by</th><th>1 thread: V8</th><th>1 thread: Bun</th><th>8 threads: V8</th><th>8 threads: Bun</th></tr>
 </thead>
@@ -402,7 +441,7 @@ key        shmid      owner      perms      bytes      nattch     status
 </table></div>
 <p>Loading from a file took seconds (from a local server into headless Chromium: h6 3-13 s; <code>verify</code> adds a checksum pass).</p>
 <p>100 depth-17 cubes on h6 (14.8M nodes each), one thread, <code>solveMany</code> / <code>bench</code> batch mode, on one Zen 5 core:</p>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-10"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-12"><caption>Historical measurements</caption>
 <thead>
 <tr><th>build</th><th align="right">time</th><th align="right">Mnodes/s</th></tr>
 </thead>

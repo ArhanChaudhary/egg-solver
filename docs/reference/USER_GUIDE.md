@@ -46,14 +46,15 @@ A cube can also be given as its 54 stickers instead of a scramble, wherever a sc
 | Option | Meaning |
 |---|---|
 | `-t N` / `--threads N` | Worker threads; default is the program's detected thread count |
-| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with `--metric cw`) |
+| `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with `--metric cw`, 8 with `--generators`) |
 | `-c 0` | Allow the complete input batch in progress; the default |
 | `-c 1` | Complete one input before starting the next; workers still cooperate within a cube |
 | `-n N` | Read at most N scrambles in batch mode |
 | `--json` | Per-cube JSON and a batch total; `--fast` emits one JSON result |
 | `--metric qtm` | Solve in the [quarter-turn metric](#quarter-turn-metric); the default `htm` counts every face turn as one move |
 | `--metric atm` | Solve in the [axial-turn metric](#axial-turn-metric), on a table made for it |
-| `--metric cw` | Solve with [clockwise quarter turns only](#clockwise-turns-only) |
+| `--metric cw` | Solve with [clockwise quarter turns only](#clockwise-turns-only); `ctm` is another name |
+| `--generators LIST` | Solve with [move sequences of your own](#generators-of-your-own) as the moves, such as `"U L, F R B"` |
 | `--all-optimal`, `--plus K`, `--max-length N` | List [every distinct solution](#all-solutions) up to a length instead of one optimal solution |
 | `-v` | Loading and configuration diagnostics on stderr |
 
@@ -130,6 +131,54 @@ Measured on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, no
 Expect a CW solve to take several times as long as one in another metric on a table of the same size (four to five times HTM on those 500 states and h7). To search two turns deeper takes about 29 times as long. On an ATM h7, a state that took 2.4 s with the CW h7 was not solved in 40 s.
 
 The CW search (`src/cw.rs`) was checked against brute force: lengths up to 14, all solutions up to 10 turns, and the tables of small bases.
+
+## Generators of your own
+
+With `--generators`, the moves are not face turns but any move sequences you give, separated by commas. `U L` and `F R B`, for example, generate the whole cube group, so every cube can be solved with these two alone:
+
+```sh
+target/release/gen 7 auto tables/two --generators "U L, F R B" --metric qtm
+target/release/solve --fast --table tables/two --generators "U L, F R B" --metric qtm "U L U L F R B"
+```
+
+`--metric` says what counts as one move:
+
+| `--metric` | One move is | Example with `U L, F R B` |
+|---|---|---|
+| `htm` (default) | A generator repeated any number of times, in either direction | `(U L)10` and `(F R B)6'` are one move each |
+| `qtm` | A generator or its inverse | `(U L)10` is ten moves, `(F R B)'` one |
+| `ctm` (or `cw`) | A generator as it is written | `(U L)'` is not a move; `(U L)104` does the same in 104 moves, as `U L` has order 105 |
+
+There is no axial-turn metric for generators. The solution has the fewest such moves, not the fewest face turns. A `solved` line writes it in the generators, `(U L)2' (F R B)`, where a count and a prime mean repeats and the inverse; `--fast` and JSON (`turns`) also give its face turns. JSON also has the `generators` in its last line, or in the object of `--fast`.
+
+A generator is a sequence of the turns of the six faces, `U R2 F'`, with groups in parentheses if you like: `(R U R' U')3`. There is no notation for slices, wide moves or turns of the whole cube. A scramble can have groups too when `--generators` is given. Generators that do the same as another move of the set, or nothing, are left out. If the moves are those of the six faces, the usual tables and searches are used, and solutions are written as usual.
+
+Cubes one move from solved can be far from it in `ctm`: after the scramble `U L`, the way back with `U L` alone is `(U L)104`.
+
+Generators need not reach every position. A cube that they cannot solve is an input error, found before the search; `-v` shows how many positions they reach. With at most two million positions, `solve` needs no table: it goes through all of them at the start. `U L` alone has 105.
+
+### Tables for generators
+
+A table is for one set of moves: another set or another metric needs another table, and `solve` says so when they differ. The order of the generators and the way they are written do not matter. A table has 19 MiB times 2^K, K from 0 to 11, and twice as much if the inverse of some move is no move, as in `ctm`: 2.5 GB for K = 7, or 5 GB. A step of K halved the nodes searched with `U L, F R B` (K = 1 to 5 in `qtm`, 1 to 4 in `ctm`) and took about half off the time, so take the largest that fits in memory.
+
+`auto` estimates the base from the number of positions within each number of moves. A larger one makes a better table but takes longer to generate: each step multiplies that time by about the number of moves that can follow a move. The table is generated in memory. `gen check` works on it; `--parts`, `--codes`, derived tables, `gen derive` and `gen compare` do not, nor do shared memory segments and `bench`. The web page has no generators.
+
+### What to expect
+
+Expect seconds to minutes for a random cube, not milliseconds. With `U L, F R B`, on an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks), six random cubes took:
+
+| Metric | Table | Generated in | Solutions | Time per cube |
+|---|---|---|---|---|
+| `qtm` | K = 8, 5 GB | 108 s | 41 or 42 moves | 25 to 123 s, 67 s on average |
+| `ctm` | K = 7, 5 GB | 69 s | 60 to 65 moves | 4 to 175 s, 83 s on average |
+
+In `htm` the 193 moves of these two make a random cube much harder: one was not solved in 270 s with K = 8. On an 8-core Apple M2 with K = 5 (0.6 GB), scrambles that need 9 moves took less than a second, and those that need 10 took 4 to 166 s. Cubes near to solved are quick in every metric: with K = 5 on the M2, scrambles that need 32 moves in `qtm` took 0.07 s.
+
+A search with generators has less to go by than one with face turns. The solutions have more moves, the tables cannot use the symmetries of the cube, and an entry knows only the corners' orientation and tetrads, the places of four edges and K edge flips.
+
+`--all-optimal`, `--plus` and `--max-length` work as [below](#all-solutions), up to 250 moves, with one difference: any two different sequences of moves are different solutions, also when they differ only in the order of moves that commute. Sequences that come to a position twice are left out, and in `htm` so are those with the same generator twice in a row.
+
+The search (`src/generators/`) was checked against brute force: eleven sets in the tests, and once about 2,000 random sets of up to 34 generators in all three metrics, with 79,000 shortest solutions and 49,500 lists of all solutions. The turns of the six faces as generators gave the lengths of the usual searches.
 
 ## All solutions
 

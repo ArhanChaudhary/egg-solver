@@ -72,6 +72,14 @@ three moves. It works with an HTM or QTM table, and best with one of its own
 (`gen 7 auto tables/h7c --metric cw`). See the
 [user guide](docs/reference/USER_GUIDE.md#clockwise-turns-only).
 
+`--generators "U L, F R B"` solves with move sequences of your own as the
+moves, on a table made for them:
+`gen 7 auto tables/two --generators "U L, F R B" --metric qtm`.
+With `--metric qtm` a move is a generator or its inverse, with `htm` any number
+of repeats of one, and with `ctm` a generator as it is written. A random cube
+can take minutes or longer. See the
+[user guide](docs/reference/USER_GUIDE.md#generators-of-your-own).
+
 `--all-optimal` lists every distinct optimal solution instead of one,
 `--plus K` every solution of at most K moves more than optimal, and
 `--max-length N` every solution of at most N moves; `--max-solutions M` caps
