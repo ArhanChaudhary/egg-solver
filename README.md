@@ -58,7 +58,7 @@ A cube can also be given as its 54 stickers (faces U R F D L B, as the web
 page shows a random cube) instead of a scramble.
 
 `--metric qtm` solves in the quarter-turn metric, where a half turn counts as
-two moves. It works with any table; a QTM table (`gen 7 auto tables/h7q
+two moves. It works with an HTM table; a QTM table (`gen 7 auto tables/h7q
 --metric qtm`) gives it tighter bounds. See the
 [user guide](docs/reference/USER_GUIDE.md#quarter-turn-metric).
 
@@ -68,8 +68,8 @@ own (`gen 7 auto tables/h7a --metric atm`). See the
 [user guide](docs/reference/USER_GUIDE.md#axial-turn-metric).
 
 `--metric cw` solves with clockwise quarter turns only: `U'` is `U U U`,
-three moves. It works with any table, and best with one of its own (`gen 7
-auto tables/h7c --metric cw`). See the
+three moves. It works with an HTM or QTM table, and best with one of its own
+(`gen 7 auto tables/h7c --metric cw`). See the
 [user guide](docs/reference/USER_GUIDE.md#clockwise-turns-only).
 
 `--all-optimal` lists every distinct optimal solution instead of one,
