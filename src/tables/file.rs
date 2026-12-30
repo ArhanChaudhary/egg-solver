@@ -584,7 +584,7 @@ pub struct LoadOptions {
     pub prefault: bool,
     /// With `Shm`: the page sizes a new segment may get.
     pub shm_pages: ShmPages,
-    /// The segment's key [default: `shm::key` of the table's k and base].
+    /// The segment's key [default: `shm::table_key` of the table].
     pub shm_key: Option<u32>,
 }
 

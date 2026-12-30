@@ -55,21 +55,14 @@ unsafe fn copy_published_trailer(start: *mut u8, out: &mut [u8]) {
     }
 }
 
-/// The first two bytes of every key: legacy ASCII "co" (retained for compatibility).
-pub const KEY_PREFIX: u32 = 0x636f_0000;
+/// The first two bytes of every key: ASCII "co".
+const KEY_PREFIX: u32 = 0x636f_0000;
 
-/// The segment key of table hk with `base`: `KEY_PREFIX`, then k and base,
-/// a byte each (`ipcs -m` shows 0x636f0709 for h7 base 9).
-#[must_use]
-pub fn key(k: u32, base: u8) -> u32 {
-    KEY_PREFIX | (k & 0xFF) << 8 | u32::from(base)
-}
-
-/// The segment key of table hk with `base` of `metric`: `key`, with the top
-/// bit of the k byte set for QTM (0x636f8709 for a QTM h7 of base 9) and
-/// the next one for ATM (0x636f4709), both for CW (0x636fc709), and the one
-/// after them for dense codes (0x636f6707), so that the tables of every
-/// layout can be loaded at once.
+/// The segment key of a table: `KEY_PREFIX`, then k and base, a byte each
+/// (`ipcs -m` shows 0x636f0709 for h7 base 9). The top bit of the k byte is
+/// set for QTM (0x636f8709), the next one for ATM (0x636f4709), both for CW
+/// (0x636fc709), and the one after them for dense codes (0x636f6707), so that
+/// the tables of every layout can be loaded at once.
 #[must_use]
 pub fn table_key(meta: &H48Meta) -> u32 {
     let metric = match meta.metric {
@@ -82,18 +75,7 @@ pub fn table_key(meta: &H48Meta) -> u32 {
         Codes::Min => 0,
         Codes::Dense => 0x2000,
     };
-    key(meta.k, meta.base) | metric | codes
-}
-
-/// The segment key of the table of `trailer`.
-#[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
-fn trailer_key(trailer: &file::Trailer) -> u32 {
-    table_key(&H48Meta {
-        k: trailer.k,
-        base: trailer.base,
-        metric: trailer.metric,
-        codes: trailer.codes,
-    })
+    KEY_PREFIX | (meta.k & 0xFF) << 8 | u32::from(meta.base) | metric | codes
 }
 
 /// A key as `ipcs` shows it (`0x636f0709`) or in decimal; not 0
@@ -228,11 +210,12 @@ pub(crate) fn open(
 /// Whether the table file `path` has its segment loaded (under its key,
 /// holding this table): `LoadMode::Auto` and `Shm` attach it, so a load
 /// needs no memory.
-#[must_use]
+///
 /// # Safety
 /// Any segment inspected must follow this module's publication protocol:
 /// its trailer is written once, before the Release marker, and immutable
 /// thereafter for the duration of this call.
+#[must_use]
 pub unsafe fn loaded(path: &str, options: &LoadOptions) -> bool {
     linux::loaded(path, options)
 }
@@ -251,6 +234,7 @@ pub fn new_segment_page(path: &str, options: &LoadOptions) -> Option<u64> {
 ///
 /// # Errors
 /// If it cannot be removed (it belongs to another user), or off Linux.
+///
 /// # Safety
 /// Any segment inspected must follow the publication and immutability
 /// contract of [`loaded`] until this call returns.
@@ -291,7 +275,7 @@ mod linux {
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux {
     use super::{
-        file, page_name, segment_bytes, trailer_key, LoadOptions, Memory, Removed, Segment,
+        file, page_name, segment_bytes, table_key, LoadOptions, Memory, Removed, Segment,
         TableError, NORMAL_PAGE,
     };
     use crate::tables::file::Trailer;
@@ -354,6 +338,13 @@ mod linux {
         }
     }
 
+    /// The key of the segment of the table of `trailer`.
+    fn segment_key(options: &LoadOptions, trailer: &Trailer) -> u32 {
+        options
+            .shm_key
+            .unwrap_or_else(|| table_key(&trailer.table()))
+    }
+
     /// How to remove segment `key` of the table at `path`.
     fn remove_hint(path: &str, key: u32) -> String {
         format!("`solve --shm-remove {path}` or `ipcrm -M {key:#010x}`")
@@ -406,7 +397,7 @@ mod linux {
     fn alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks.
         let sent = unsafe { libc::kill(pid, 0) } == 0;
-        sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        sent || is(&io::Error::last_os_error(), libc::EPERM)
     }
 
     /// An attachment of a segment, detached on drop (unless made `Memory`).
@@ -447,9 +438,8 @@ mod linux {
 
         /// Its last 4 KiB (the trailer, once loaded).
         fn last_page(&self) -> Option<Vec<u8>> {
-            let page = usize::try_from(file::TRAILER_BYTES).ok()?;
-            let offset = usize::try_from(self.bytes()).ok()?.checked_sub(page)?;
-            let mut bytes = vec![0u8; page];
+            let offset = self.ds.shm_segsz.checked_sub(file::TRAILER_LEN)?;
+            let mut bytes = vec![0u8; file::TRAILER_LEN];
             // SAFETY: the last 4 KiB of the attached segment. Its first byte
             // is written last, with Release (`write_trailer`): a reader that
             // sees it sees the rest, and the data.
@@ -463,11 +453,22 @@ mod linux {
         /// The attachment as `Memory`, unmapped on drop (`munmap` detaches a
         /// segment as `shmdt` does; the length is the mapping's, as segments
         /// are whole pages).
-        fn into_memory(self) -> io::Result<Memory> {
-            let len = usize::try_from(self.bytes()).map_err(io::Error::other)?;
-            isize::try_from(len).map_err(io::Error::other)?;
-            let memory = Memory { ptr: self.ptr, len };
+        fn into_memory(self) -> Memory {
+            let memory = Memory {
+                ptr: self.ptr,
+                len: self.ds.shm_segsz,
+            };
             std::mem::forget(self);
+            memory
+        }
+
+        /// `into_memory` of a loaded segment, all its pages mapped now if the
+        /// options say so.
+        fn into_table_memory(self, key: u32, options: &LoadOptions) -> Result<Memory, TableError> {
+            let memory = self.into_memory();
+            if options.prefault {
+                memory.prefault().map_err(call_error(key, "prefault"))?;
+            }
             Ok(memory)
         }
     }
@@ -550,7 +551,7 @@ mod linux {
                 Ok(None)
             };
         };
-        let key = options.shm_key.unwrap_or_else(|| trailer_key(&trailer));
+        let key = segment_key(options, &trailer);
         // (A few rounds: other processes may make or remove it meanwhile.)
         for _ in 0..4 {
             let id = match shmget(key, 0, 0) {
@@ -581,10 +582,7 @@ mod linux {
                         source: header.source,
                         creator: attachment.ds.shm_cpid,
                     };
-                    let memory = attachment.into_memory().map_err(call_error(key, "shmat"))?;
-                    if options.prefault {
-                        memory.prefault().map_err(call_error(key, "prefault"))?;
-                    }
+                    let memory = attachment.into_table_memory(key, options)?;
                     return Ok(Some((memory, segment)));
                 }
                 Found::Loading(pid) => return Err(TableError::ShmLoading { key, pid }),
@@ -628,9 +626,8 @@ mod linux {
         let Ok(Some(trailer)) = file::read_trailer(path) else {
             return false;
         };
-        let key = options.shm_key.unwrap_or_else(|| trailer_key(&trailer));
         trailer.checksum.is_some()
-            && shmget(key, 0, 0)
+            && shmget(segment_key(options, &trailer), 0, 0)
                 .and_then(|id| Attachment::new(id, true))
                 .is_ok_and(|attachment| matches!(examine(&attachment, &trailer), Found::Same(_)))
     }
@@ -643,26 +640,17 @@ mod linux {
             .find(|&page| preflight(page, segment_bytes(trailer.data_bytes, page)).is_ok())
     }
 
-    /// Removes a segment on drop, unless disarmed: a failed load leaves none.
-    struct RemoveOnDrop(Option<i32>);
-
-    impl RemoveOnDrop {
-        fn disarm(mut self) {
-            self.0 = None;
-        }
-    }
+    /// Removes a segment on drop: a failed load leaves none.
+    struct RemoveOnDrop(i32);
 
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
-            if let Some(id) = self.0 {
-                let _ = mark_removed(id);
-            }
+            let _ = mark_removed(self.0);
         }
     }
 
-    /// Make segment `key` from the table file: on the first page size that
-    /// can be had, the data copied in and its checksum checked, then the
-    /// trailer. Returns it attached read-only, or `None` if another process
+    /// Make segment `key` from the table file, on the first page size that
+    /// can be had. Returns it attached read-only, or `None` if another process
     /// made it first.
     fn make(
         key: u32,
@@ -671,7 +659,36 @@ mod linux {
         options: &LoadOptions,
         notes: &mut Vec<String>,
     ) -> Result<Option<(Memory, Segment)>, TableError> {
-        let mut made = None;
+        let Some((id, page)) = new_segment(key, trailer, options, notes)? else {
+            return Ok(None);
+        };
+        let guard = RemoveOnDrop(id);
+        fill(id, key, page, path, trailer)?;
+        let read_only = Attachment::new(id, true).map_err(call_error(key, "shmat"))?;
+        // (Loaded: it stays.)
+        std::mem::forget(guard);
+        let segment = Segment {
+            key,
+            id,
+            bytes: segment_bytes(trailer.data_bytes, page),
+            page_bytes: page,
+            created: true,
+            source: path.to_string(),
+            creator: std::process::id().cast_signed(),
+        };
+        let memory = read_only.into_table_memory(key, options)?;
+        Ok(Some((memory, segment)))
+    }
+
+    /// An empty segment `key` for the table of `trailer`: its id and page
+    /// size, the first one that can be had (with a note on each that cannot),
+    /// or `None` if there is a segment of that key by now.
+    fn new_segment(
+        key: u32,
+        trailer: &Trailer,
+        options: &LoadOptions,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<(i32, u64)>, TableError> {
         for page in options.shm_pages.sizes() {
             let bytes = segment_bytes(trailer.data_bytes, page);
             let huge = huge_page(page);
@@ -693,26 +710,24 @@ mod linux {
                 bytes,
                 libc::IPC_CREAT | libc::IPC_EXCL | 0o600 | page_flags,
             ) {
-                Ok(id) => {
-                    made = Some((id, page, bytes));
-                    break;
-                }
+                Ok(id) => return Ok(Some((id, page))),
                 Err(e) if is(&e, libc::EEXIST) => return Ok(None),
                 Err(e) if huge => notes.push(huge_page_failure(page, &e)),
                 Err(e) => return Err(call_error(key, "shmget")(e)),
             }
         }
-        let Some((id, page, bytes)) = made else {
-            return Err(TableError::Shm {
-                key,
-                message: format!("no allowed page size can be had: {}", notes.join("; ")),
-            });
-        };
-        let guard = RemoveOnDrop(Some(id));
+        Err(TableError::Shm {
+            key,
+            message: format!("no allowed page size can be had: {}", notes.join("; ")),
+        })
+    }
+
+    /// Load the table file at `path` into the new segment `id`: the data, then,
+    /// if its checksum is right, the trailer; the segment is read-only then.
+    fn fill(id: i32, key: u32, page: u64, path: &str, trailer: &Trailer) -> Result<(), TableError> {
         let writable = Attachment::new(id, false)
             .map_err(call_error(key, "shmat"))?
-            .into_memory()
-            .map_err(call_error(key, "shmat"))?;
+            .into_memory();
         if !huge_page(page) {
             // Transparent huge pages, where shared memory gets them
             // (/sys/kernel/mm/transparent_hugepage/shmem_enabled: advise).
@@ -744,23 +759,7 @@ mod linux {
                 io::Error::last_os_error(),
             ));
         }
-        drop(writable);
-        let read_only = Attachment::new(id, true).map_err(call_error(key, "shmat"))?;
-        guard.disarm();
-        let segment = Segment {
-            key,
-            id,
-            bytes,
-            page_bytes: page,
-            created: true,
-            source: path.to_string(),
-            creator: std::process::id().cast_signed(),
-        };
-        let memory = read_only.into_memory().map_err(call_error(key, "shmat"))?;
-        if options.prefault {
-            memory.prefault().map_err(call_error(key, "prefault"))?;
-        }
-        Ok(Some((memory, segment)))
+        Ok(())
     }
 
     fn huge_page(page: u64) -> bool {
@@ -962,7 +961,7 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::{key, parse_key, segment_bytes, table_key, ShmPages, NORMAL_PAGE};
+    use super::{parse_key, segment_bytes, table_key, ShmPages, NORMAL_PAGE};
     use super::{Codes, H48Meta};
     use crate::metric::Metric;
 
@@ -970,16 +969,16 @@ mod tests {
     /// lists are any order of 1g, 2m and 4k, tried largest first.
     #[test]
     fn keys_and_page_lists() {
-        assert_eq!(key(11, 10), 0x636f_0b0a);
-        assert_eq!(key(7, 9), 0x636f_0709);
-        let of = |base, metric, codes| {
+        let key = |k, base, metric, codes| {
             table_key(&H48Meta {
-                k: 7,
+                k,
                 base,
                 metric,
                 codes,
             })
         };
+        assert_eq!(key(11, 10, Metric::Htm, Codes::Min), 0x636f_0b0a);
+        let of = |base, metric, codes| key(7, base, metric, codes);
         assert_eq!(of(9, Metric::Htm, Codes::Min), 0x636f_0709);
         assert_eq!(of(9, Metric::Qtm, Codes::Min), 0x636f_8709);
         assert_eq!(of(9, Metric::Atm, Codes::Min), 0x636f_4709);
