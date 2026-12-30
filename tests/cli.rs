@@ -1,8 +1,8 @@
 //! The binaries' command lines on a small table (h0, made here by `gen`):
-//! every form that scripts and the README use (the forms from before clap)
-//! still works and prints the same format, and the newer options (`--json`,
-//! subcommands, `--help`, completions, environment variables) work. Exit
-//! statuses: 0, 1 for a failed check or an error, 2 for unusable input.
+//! every form that scripts and the README use (`solve <table>`, `bench <table>
+//! <file>`, `gen <k> auto <out>`: legacy forms) prints the format they expect,
+//! and the other options (`--json`, subcommands, `--help`, completions,
+//! environment variables) work. Exit statuses: 0, 1 for a failed check or an error, 2 for unusable input.
 
 use egg_solver::metric::Metric;
 use egg_solver::tables::default_base_metric;
@@ -48,9 +48,8 @@ extern "C" fn remove_scratch() {
     }
 }
 
-/// Removes the scratch folders of test processes that are gone (killed, or
-/// from before the folders were removed at exit: 25 of them once filled a
-/// disk). On Linux only, where `/proc` tells whether a process is alive.
+/// Removes the scratch folders of test processes that were killed (they would
+/// fill the disk in time). On Linux only, where `/proc` tells whether a process is alive.
 fn remove_stale_scratch() {
     if !cfg!(target_os = "linux") {
         return;
@@ -123,6 +122,8 @@ fn run_env(binary: &str, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Ou
 
 /// Start `binary` as `run_env` runs it, with `stdin` written and closed.
 fn start(binary: &str, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> std::process::Child {
+    // (Shown if the test fails.)
+    eprintln!("{binary} {args:?} {env:?}");
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -168,6 +169,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// stdout of a run that must succeed.
+#[track_caller]
 fn ok(out: &Output) -> String {
     assert_eq!(
         out.status.code(),
@@ -180,20 +182,22 @@ fn ok(out: &Output) -> String {
 }
 
 /// The JSON value that a run that must succeed prints.
+#[track_caller]
 fn json(out: &Output) -> Value {
     serde_json::from_str(ok(out).trim()).unwrap()
 }
 
 /// The JSON value of each line that a run that must succeed prints.
+#[track_caller]
 fn json_lines(out: &Output) -> Vec<Value> {
-    let lines = ok(out);
-    let values = lines
+    ok(out)
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap());
-    values.collect()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 /// Check that a run was refused: exit status 2, with `message` in the log.
+#[track_caller]
 fn check_refused(out: &Output, message: &str) {
     let log = text(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{log}");
@@ -275,7 +279,7 @@ fn solve_legacy_forms() {
     let out = run(SOLVE, &[table], SCRAMBLES);
     let threads = std::thread::available_parallelism().unwrap().to_string();
     check_solve_output(&ok(&out), 4, &threads, "24", "0");
-    assert_eq!(text(&out.stderr), "", "stderr as before: nothing");
+    assert_eq!(text(&out.stderr), "", "nothing on stderr");
     // Scripts: `solve <table> -t T -c C [-n N] [-l L]`.
     let out = run(SOLVE, &[table, "-t", "2", "-c", "1", "-n", "3"], SCRAMBLES);
     check_solve_output(&ok(&out), 3, "2", "24", "1");
@@ -349,7 +353,7 @@ fn bench_tune_and_its_record() {
     check_solve_output(&ok(&out), 4, "1", "24", "0");
     let log = text(&out.stderr);
     assert!(log.contains("of an earlier `bench tune`"), "{log}");
-    // The text output, in the form before subcommands.
+    // The text output, in the legacy form.
     let out = ok(&run(BENCH, &[&table, "tune", "0.05"], ""));
     assert!(out.contains("batch threads 1 lanes 8: "), "{out}");
     assert!(out.contains(" M nodes/s"), "{out}");
@@ -1075,7 +1079,7 @@ fn atm_metric() {
     // Lists.
     let out = solve_in(atm, &table, &["--max-length", "2"], "U2 D2 R2 L2\n");
     let (list, total) = parse_lists(&ok(&out), 1);
-    assert_eq!(list[0].0[2..5], ["2", "2", "2"]);
+    assert_eq!(list[0].head[2..5], ["2", "2", "2"]);
     assert!(total.ends_with(" metric atm"), "{total}");
     let out = solve_in(atm, &table, &["--max-length", "21"], "U\n");
     assert_eq!(out.status.code(), Some(2));
@@ -1140,7 +1144,7 @@ fn cw_metric() {
     // Lists.
     let out = solve_in(cw, &table, &["--max-length", "4"], "U2 D2\n");
     let (list, total) = parse_lists(&ok(&out), 1);
-    assert_eq!(list[0].0[2..5], ["1", "4", "4"]);
+    assert_eq!(list[0].head[2..5], ["1", "4", "4"]);
     assert!(total.ends_with(" metric cw"), "{total}");
     let out = solve_in(cw, &table, &["--max-length", "61"], "U\n");
     assert_eq!(out.status.code(), Some(2));
@@ -1149,14 +1153,23 @@ fn cw_metric() {
     }
 }
 
-/// The lists of `solve`'s text output with `--all-optimal`, `--plus` or
-/// `--max-length`: per cube (in input order) its `solutions` line's words,
-/// its `truncated` or `stopped` line's (if any) and its solutions as
-/// (length, moves); then the total line. Each cube's lines are together,
-/// and its `solutions` line counts its `solution` lines.
-type Lists = Vec<(Vec<String>, Option<Vec<String>>, Vec<(usize, String)>)>;
-fn parse_lists(output: &str, cubes: usize) -> (Lists, String) {
-    let mut lists: Lists = vec![Default::default(); cubes];
+/// A cube's list in `solve`'s text output with `--all-optimal`, `--plus` or
+/// `--max-length`.
+#[derive(Clone, Default)]
+struct List {
+    /// The words of its `solutions` line.
+    head: Vec<String>,
+    /// Its `truncated` or `stopped` line, if any.
+    cut: Option<String>,
+    /// Its solutions: length and moves.
+    solutions: Vec<(usize, String)>,
+}
+
+/// The lists of `cubes` cubes in `solve`'s text output (in input order) and
+/// its total line. Each cube's lines are together, and its `solutions` line
+/// counts its `solution` lines.
+fn parse_lists(output: &str, cubes: usize) -> (Vec<List>, String) {
+    let mut lists = vec![List::default(); cubes];
     let mut lines = output.lines().peekable();
     let mut total = String::new();
     while let Some(line) = lines.next() {
@@ -1169,12 +1182,12 @@ fn parse_lists(output: &str, cubes: usize) -> (Lists, String) {
         let head: Vec<String> = line.split(' ').map(str::to_string).collect();
         assert_eq!(head.len(), 7, "{line}");
         let index: usize = head[1].parse().unwrap();
-        assert!(lists[index].0.is_empty(), "cube {index} listed twice");
-        let truncated = lines
+        assert!(lists[index].head.is_empty(), "cube {index} listed twice");
+        let cut = lines
             .next_if(|line| line.starts_with("truncated ") || line.starts_with("stopped "))
-            .map(|line| line.split(' ').map(str::to_string).collect::<Vec<_>>());
-        if let Some(truncated) = &truncated {
-            assert_eq!(truncated[1], head[1], "{output}");
+            .map(str::to_string);
+        if let Some(cut) = &cut {
+            assert_eq!(cut.split(' ').nth(1), Some(&*head[1]), "{output}");
         }
         let mut solutions = Vec::new();
         while let Some(line) = lines.next_if(|line| line.starts_with("solution ")) {
@@ -1192,9 +1205,13 @@ fn parse_lists(output: &str, cubes: usize) -> (Lists, String) {
             solutions.is_sorted_by_key(|solution| solution.0),
             "{output}"
         );
-        lists[index] = (head, truncated, solutions);
+        lists[index] = List {
+            head,
+            cut,
+            solutions,
+        };
     }
-    assert!(lists.iter().all(|list| !list.0.is_empty()), "{output}");
+    assert!(lists.iter().all(|list| !list.head.is_empty()), "{output}");
     (lists, total)
 }
 
@@ -1203,14 +1220,30 @@ fn parse_lists(output: &str, cubes: usize) -> (Lists, String) {
 const LISTED: &str = "U2 D2 R2 L2 F2 B2\nR U R' U'\n\nU2 D2 R2 L2\n";
 
 /// `solve <h0> -t 2 <args>` on `LISTED`: its lists and total line.
-fn lists(args: &[&str]) -> (Lists, String) {
-    let args = [&[h0(), "-t", "2"], args].concat();
-    parse_lists(&ok(&run(SOLVE, &args, LISTED)), 3)
+fn lists(args: &[&str]) -> (Vec<List>, String) {
+    parse_lists(&ok(&solve(args, LISTED)), 3)
 }
 
 /// The solutions of each cube of some lists.
-fn listed(lists: &Lists) -> Vec<Vec<(usize, String)>> {
-    lists.iter().map(|list| list.2.clone()).collect()
+fn listed(lists: &[List]) -> Vec<&[(usize, String)]> {
+    lists.iter().map(|list| &*list.solutions).collect()
+}
+
+/// The solution of the first cube of `LISTED` in a solve for one solution.
+fn one_solution() -> String {
+    let out = ok(&solve(&["-n", "1"], LISTED));
+    // `solved <index> <length> <nodes> <seconds> <moves>`
+    let line = out.lines().next().unwrap();
+    line.splitn(6, ' ').nth(5).unwrap().to_string()
+}
+
+/// Check the total line of `lists`.
+fn check_total(total: &str, concurrency: u32) {
+    let pattern = "total 3 cubes wall # wall/cube # nodes/cube # threads 2 lanes 24 concurrency";
+    assert!(
+        matches(total, &format!("{pattern} {concurrency}")),
+        "{total}"
+    );
 }
 
 /// `--max-length N`: every distinct solution of each cube of at most N
@@ -1218,53 +1251,39 @@ fn listed(lists: &Lists) -> Vec<Vec<(usize, String)>> {
 /// by `--max-solutions` says so; and what cannot be searched is refused.
 #[test]
 fn solve_max_length() {
-    let table = h0();
     let (short, total) = lists(&["--max-length", "4", "-c", "1"]);
-    assert!(
-        matches(
-            &total,
-            "total 3 cubes wall # wall/cube # nodes/cube # threads 2 lanes 24 concurrency 1"
-        ),
-        "{total}"
-    );
+    check_total(&total, 1);
     // (No solution of at most 4 moves: no optimal length.)
-    assert_eq!(short[0].0[2..5], ["0", "-", "4"]);
-    assert_eq!(short[1].2, [(4, "U R U' R'".to_string())]);
+    assert_eq!(short[0].head[2..5], ["0", "-", "4"]);
+    assert_eq!(short[1].solutions, [(4, "U R U' R'".into())]);
     assert_eq!(
-        short[2].2,
-        [
-            (4, "U2 D2 R2 L2".to_string()),
-            (4, "R2 L2 U2 D2".to_string())
-        ]
+        short[2].solutions,
+        [(4, "U2 D2 R2 L2".into()), (4, "R2 L2 U2 D2".into())]
     );
-    assert!(short.iter().all(|list| list.1.is_none()));
+    assert!(short.iter().all(|list| list.cut.is_none()));
     // Up to 8 moves: by length.
     let (long, _) = lists(&["--max-length", "8"]);
-    let lengths: Vec<usize> = long[0].2.iter().map(|solution| solution.0).collect();
+    let lengths: Vec<usize> = long[0]
+        .solutions
+        .iter()
+        .map(|solution| solution.0)
+        .collect();
     assert_eq!(lengths, [vec![6; 6], vec![8; 12]].concat());
-    assert_eq!(long[0].0[3..5], ["6", "8"], "optimal and limit");
-    assert_eq!(long[0].2[0], (6, "U2 D2 R2 L2 F2 B2".to_string()));
+    assert_eq!(long[0].head[3..5], ["6", "8"], "optimal and limit");
+    assert_eq!(long[0].solutions[0], (6, "U2 D2 R2 L2 F2 B2".to_string()));
     // The one solution of the default solve is among the shortest (in the
     // order of the list: U before D).
-    let one = ok(&run(SOLVE, &[table, "-t", "2", "-n", "1"], LISTED));
-    let one: Vec<&str> = one.lines().next().unwrap().split(' ').skip(5).collect();
-    assert!(long[0].2[..6].contains(&(6, one.join(" "))), "{one:?}");
+    let one = one_solution();
+    assert!(long[0].solutions[..6].contains(&(6, one)));
     // More solutions than --max-solutions: said, with the last complete
     // length (5: the 6 optimal ones do not fit; 7: those of 8 do not).
-    let truncated = |cap: &str, complete: &str| {
-        Some(
-            ["truncated", "0", cap, complete]
-                .map(str::to_string)
-                .to_vec(),
-        )
-    };
     let (cut, _) = lists(&["--max-length", "8", "--max-solutions", "5"]);
-    assert_eq!(cut[0].1, truncated("5", "5"));
-    assert_eq!(cut[0].2.len(), 5);
+    assert_eq!(cut[0].cut.as_deref(), Some("truncated 0 5 5"));
+    assert_eq!(cut[0].solutions.len(), 5);
     let (cut, _) = lists(&["--max-length", "8", "--max-solutions", "7"]);
-    assert_eq!(cut[0].1, truncated("7", "7"));
-    assert_eq!(cut[0].2[..6], long[0].2[..6]);
-    assert_eq!(cut[0].2.len(), 7);
+    assert_eq!(cut[0].cut.as_deref(), Some("truncated 0 7 7"));
+    assert_eq!(cut[0].solutions[..6], long[0].solutions[..6]);
+    assert_eq!(cut[0].solutions.len(), 7);
     // Refused: a length that no search reaches, a cap without a list, no
     // room for any solution.
     for (args, message) in [
@@ -1279,10 +1298,8 @@ fn solve_max_length() {
             "--max-solutions",
         ),
     ] {
-        let out = run(SOLVE, &[&[table, "-t", "2"], args].concat(), LISTED);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        let error = text(&out.stderr);
-        assert!(error.contains(message), "{args:?}: {error}");
+        let out = solve(args, LISTED);
+        check_refused(&out, message);
         assert_eq!(text(&out.stdout), "", "{args:?}");
     }
 }
@@ -1290,41 +1307,18 @@ fn solve_max_length() {
 /// `--max-length` as JSON lines.
 #[test]
 fn solve_max_length_json() {
-    let table = h0();
-    let args = [
-        table,
-        "-t",
-        "2",
-        "--max-length",
-        "8",
-        "--max-solutions",
-        "7",
-        "--json",
-    ];
-    let json = ok(&run(SOLVE, &args, LISTED));
-    let values: Vec<Value> = json
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let args = ["--max-length", "8", "--max-solutions", "7", "--json"];
+    let values = json_lines(&solve(&args, LISTED));
     assert_eq!(values.len(), 4);
     assert_eq!(values[3]["type"], "total");
     let first = values.iter().find(|value| value["index"] == 0).unwrap();
     assert_eq!(first["type"], "solutions");
-    assert_eq!(
-        (first["count"].as_u64(), first["optimal"].as_u64()),
-        (Some(7), Some(6))
-    );
-    assert_eq!(
-        (
-            first["max_length"].as_u64(),
-            first["complete_length"].as_u64()
-        ),
-        (Some(8), Some(7))
-    );
-    assert_eq!(
-        (first["truncated"].as_bool(), first["ok"].as_bool()),
-        (Some(true), Some(true))
-    );
+    assert_eq!(first["count"], 7);
+    assert_eq!(first["optimal"], 6);
+    assert_eq!(first["max_length"], 8);
+    assert_eq!(first["complete_length"], 7);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["ok"], true);
     assert_eq!(first["metric"], "htm");
     assert_eq!(
         first["by_length"],
@@ -1337,21 +1331,20 @@ fn solve_max_length_json() {
     );
     // (One solution of 4 moves and two of 8.)
     let second = values.iter().find(|value| value["index"] == 1).unwrap();
-    assert_eq!(
-        (second["truncated"].as_bool(), second["count"].as_u64()),
-        (Some(false), Some(3))
-    );
+    assert_eq!(second["truncated"], false);
+    assert_eq!(second["count"], 3);
     assert_eq!(second["complete_length"], 8);
 }
 
 /// `--max-length` with `--fast`, and in the quarter-turn metric.
 #[test]
 fn solve_max_length_fast() {
-    let table = h0();
     // --fast: the solutions under a line per length.
-    let fast = ["--fast", "--table", table, "-t", "2"];
-    let args = [&fast[..], &["--max-length", "8", "U2 D2 R2 L2 F2 B2"]].concat();
-    let out = ok(&run(SOLVE, &args, ""));
+    let out = ok(&solve_fast_on_h0(&[
+        "--max-length",
+        "8",
+        "U2 D2 R2 L2 F2 B2",
+    ]));
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 26, "{out}");
     assert_eq!(lines[2], "scramble U2 D2 R2 L2 F2 B2");
@@ -1365,47 +1358,49 @@ fn solve_max_length_fast() {
     assert_eq!(lines[12], "8 moves: 12 solutions");
     assert!(lines[25].starts_with("time     "), "{out}");
     let args = [
-        &fast[..],
-        &[
-            "--max-length",
-            "6",
-            "--max-solutions",
-            "4",
-            "U2 D2 R2 L2 F2 B2",
-        ],
-    ]
-    .concat();
-    let out = ok(&run(SOLVE, &args, ""));
+        "--max-length",
+        "6",
+        "--max-solutions",
+        "4",
+        "U2 D2 R2 L2 F2 B2",
+    ];
+    let out = ok(&solve_fast_on_h0(&args));
     assert!(
         out.contains("\nlisted   4 solutions of at most 6 moves (verified)\n"),
         "{out}"
     );
     let cut = "\ntruncated: there are more than 4 (--max-solutions); complete up to 5 moves\n";
     assert!(out.contains(cut), "{out}");
-    let args = [&fast[..], &["--max-length", "3", "R U R' U'"]].concat();
-    let out = ok(&run(SOLVE, &args, ""));
+    let out = ok(&solve_fast_on_h0(&["--max-length", "3", "R U R' U'"]));
     let none = "\noptimal  more than 3 moves\nlisted   0 solutions of at most 3 moves";
     assert!(out.contains(none), "{out}");
-    let args = [&fast[..], &["--max-length", "4", "--json", "U2 D2 R2 L2"]].concat();
-    let report: Value = serde_json::from_str(ok(&run(SOLVE, &args, "")).trim()).unwrap();
-    assert_eq!(
-        (report["count"].as_u64(), report["optimal"].as_u64()),
-        (Some(2), Some(4))
-    );
+    let report = json(&solve_fast_on_h0(&[
+        "--max-length",
+        "4",
+        "--json",
+        "U2 D2 R2 L2",
+    ]));
+    assert_eq!(report["count"], 2);
+    assert_eq!(report["optimal"], 4);
     assert_eq!(report["scramble"], "U2 D2 R2 L2");
     assert_eq!(report["solutions"][1]["moves"], "R2 L2 U2 D2");
     assert_eq!(report["truncated"], false);
     // The quarter-turn metric: lengths in quarter turns.
-    let args = [table, "-t", "2", "--metric", "qtm", "--max-length", "8"];
-    let out = ok(&run(SOLVE, &args, "U2 D2 R2 L2\nR U2\n"));
+    let args = ["--metric", "qtm", "--max-length", "8"];
+    let out = ok(&solve(&args, "U2 D2 R2 L2\nR U2\n"));
     let (qtm, total) = parse_lists(&out, 2);
-    assert_eq!(qtm[0].0[3..5], ["8", "8"]);
-    assert_eq!(qtm[0].2.len(), 2);
-    assert_eq!(qtm[1].2[0], (3, "U2 R'".to_string()));
+    assert_eq!(qtm[0].head[3..5], ["8", "8"]);
+    assert_eq!(qtm[0].solutions.len(), 2);
+    assert_eq!(qtm[1].solutions[0], (3, "U2 R'".to_string()));
     assert!(out.contains("\nsolution 1 3 U2 R' (3q)\n"), "{out}");
     assert!(total.ends_with(" metric qtm"), "{total}");
-    let args = [&fast[..], &["--metric", "qtm", "--max-length", "4", "U2"]].concat();
-    let out = ok(&run(SOLVE, &args, ""));
+    let out = ok(&solve_fast_on_h0(&[
+        "--metric",
+        "qtm",
+        "--max-length",
+        "4",
+        "U2",
+    ]));
     let quarter =
         "\noptimal  2q\nlisted   1 solution of at most 4q (verified)\n2q: 1 solution\n  U2\n";
     assert!(out.contains(quarter), "{out}");
@@ -1416,24 +1411,16 @@ fn solve_max_length_fast() {
 /// smaller limit.
 #[test]
 fn solve_all_optimal_and_plus() {
-    let table = h0();
     let (optimal, total) = lists(&["--all-optimal"]);
-    assert!(
-        matches(
-            &total,
-            "total 3 cubes wall # wall/cube # nodes/cube # threads 2 lanes 24 concurrency 0"
-        ),
-        "{total}"
-    );
-    let counts: Vec<usize> = optimal.iter().map(|list| list.2.len()).collect();
+    check_total(&total, 0);
+    let counts: Vec<usize> = optimal.iter().map(|list| list.solutions.len()).collect();
     assert_eq!(counts, [6, 1, 2]);
-    assert_eq!(optimal[0].0[3..5], ["6", "6"], "optimal and limit");
-    assert_eq!(optimal[1].0[3..5], ["4", "4"]);
-    assert!(optimal.iter().all(|list| list.1.is_none()));
+    assert_eq!(optimal[0].head[3..5], ["6", "6"], "optimal and limit");
+    assert_eq!(optimal[1].head[3..5], ["4", "4"]);
+    assert!(optimal.iter().all(|list| list.cut.is_none()));
     // The one solution of the default solve is among them.
-    let one = ok(&run(SOLVE, &[table, "-t", "2", "-n", "1"], LISTED));
-    let one: Vec<&str> = one.lines().next().unwrap().split(' ').skip(5).collect();
-    assert!(optimal[0].2.contains(&(6, one.join(" "))), "{one:?}");
+    let one = one_solution();
+    assert!(optimal[0].solutions.contains(&(6, one)));
     // --plus 0 is the same, and --max-length <optimal> for each cube.
     assert_eq!(listed(&lists(&["--plus", "0"]).0), listed(&optimal));
     assert_eq!(
@@ -1446,8 +1433,8 @@ fn solve_all_optimal_and_plus() {
     );
     // --plus 2: what --max-length <optimal + 2> lists.
     let (plus, _) = lists(&["--plus", "2"]);
-    assert_eq!(plus[0].0[3..5], ["6", "8"]);
-    assert_eq!(plus[1].0[3..5], ["4", "6"]);
+    assert_eq!(plus[0].head[3..5], ["6", "8"]);
+    assert_eq!(plus[1].head[3..5], ["4", "6"]);
     assert_eq!(
         listed(&plus)[0],
         listed(&lists(&["--max-length", "8"]).0)[0]
@@ -1456,60 +1443,41 @@ fn solve_all_optimal_and_plus() {
         listed(&plus)[1..],
         listed(&lists(&["--max-length", "6"]).0)[1..]
     );
-    assert_eq!(plus[0].2[..6], optimal[0].2[..]);
+    assert_eq!(plus[0].solutions[..6], optimal[0].solutions[..]);
     // Both limits: the smaller.
     let both = lists(&["--plus", "2", "--max-length", "7"]).0;
-    assert_eq!(listed(&both)[0], optimal[0].2);
-    assert_eq!(both[0].0[3..5], ["6", "7"]);
+    assert_eq!(listed(&both)[0], optimal[0].solutions);
+    assert_eq!(both[0].head[3..5], ["6", "7"]);
     assert_eq!(
         listed(&lists(&["--plus", "0", "--max-length", "9"]).0),
         listed(&optimal)
     );
     // Truncated within the optimal solutions: complete below them.
     let (cut, _) = lists(&["--all-optimal", "--max-solutions", "4"]);
-    let truncated = ["truncated", "0", "4", "5"].map(str::to_string).to_vec();
-    assert_eq!(cut[0].1, Some(truncated));
-    assert_eq!(cut[0].2.len(), 4);
+    assert_eq!(cut[0].cut.as_deref(), Some("truncated 0 4 5"));
+    assert_eq!(cut[0].solutions.len(), 4);
     // JSON and --fast.
-    let fast = ["--fast", "--table", table, "-t", "2"];
-    let args = [&fast[..], &["--all-optimal", "--json", "U2 D2 R2 L2"]].concat();
-    let report: Value = serde_json::from_str(ok(&run(SOLVE, &args, "")).trim()).unwrap();
-    assert_eq!(
-        (report["count"].as_u64(), report["max_length"].as_u64()),
-        (Some(2), Some(4))
-    );
-    let args = [&fast[..], &["--plus", "2", "U2 D2 R2 L2 F2 B2"]].concat();
-    let out = ok(&run(SOLVE, &args, ""));
+    let report = json(&solve_fast_on_h0(&[
+        "--all-optimal",
+        "--json",
+        "U2 D2 R2 L2",
+    ]));
+    assert_eq!(report["count"], 2);
+    assert_eq!(report["max_length"], 4);
+    let out = ok(&solve_fast_on_h0(&["--plus", "2", "U2 D2 R2 L2 F2 B2"]));
     let listing = "\noptimal  6 moves\nlisted   18 solutions of at most 8 moves (verified)\n";
     assert!(out.contains(listing), "{out}");
     // The quarter-turn metric.
-    let args = [table, "-t", "2", "--metric", "qtm", "--all-optimal"];
-    let (qtm, _) = parse_lists(&ok(&run(SOLVE, &args, "U2 D2 R2 L2\nR U2\n")), 2);
-    assert_eq!(qtm[0].0[2..5], ["2", "8", "8"]);
-    assert_eq!(qtm[1].2, [(3, "U2 R'".to_string())]);
+    let args = ["--metric", "qtm", "--all-optimal"];
+    let (qtm, _) = parse_lists(&ok(&solve(&args, "U2 D2 R2 L2\nR U2\n")), 2);
+    assert_eq!(qtm[0].head[2..5], ["2", "8", "8"]);
+    assert_eq!(qtm[1].solutions, [(3, "U2 R'".into())]);
     // (God's number as --max-length is accepted; with --plus the search
     // ends early.)
-    let args = [
-        table,
-        "-t",
-        "2",
-        "--metric",
-        "qtm",
-        "--max-length",
-        "26",
-        "--plus",
-        "0",
-    ];
-    assert!(ok(&run(SOLVE, &args, "U2\n")).starts_with("solutions 0 1 2 2 "));
+    let args = ["--metric", "qtm", "--max-length", "26", "--plus", "0"];
+    assert!(ok(&solve(&args, "U2\n")).starts_with("solutions 0 1 2 2 "));
     // Refused: two limits above the optimum at once.
-    let args = [table, "-t", "2", "--all-optimal", "--plus", "1"];
-    let out = run(SOLVE, &args, LISTED);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        text(&out.stderr).contains("--plus"),
-        "{}",
-        text(&out.stderr)
-    );
+    check_refused(&solve(&["--all-optimal", "--plus", "1"], LISTED), "--plus");
 }
 
 /// A scramble whose list up to 16 moves takes long on h0.
@@ -1520,93 +1488,58 @@ const LONG_LIST: &str = "R U F2 D L' B\n";
 /// length) and is no error; a limit that is not reached changes nothing.
 #[test]
 fn solve_time_limit() {
-    let table = h0();
-    let limited = [
-        table,
-        "-t",
-        "2",
-        "--max-length",
-        "16",
-        "--time-limit",
-        "0.05",
-    ];
-    let out = ok(&run(SOLVE, &limited, LONG_LIST));
+    let limited = ["--max-length", "16", "--time-limit", "0.05"];
+    let out = ok(&solve(&limited, LONG_LIST));
     let (stopped, total) = parse_lists(&out, 1);
     assert!(total.starts_with("total 1 cubes "), "{total}");
-    let line = stopped[0].1.clone().expect("no stopped line");
-    assert_eq!(line[..3], ["stopped", "0", "time"], "{out}");
-    let complete: usize = line[3].parse().unwrap();
+    let line = stopped[0].cut.as_deref().expect("no stopped line");
+    let complete = line.strip_prefix("stopped 0 time ").expect(line);
+    let complete: usize = complete.parse().unwrap();
     assert!((5..16).contains(&complete), "{out}");
-    assert_eq!(stopped[0].0[3..5], ["6", "16"], "optimal and limit");
+    assert_eq!(stopped[0].head[3..5], ["6", "16"], "optimal and limit");
     // All of the solutions up to the complete length, some longer ones.
-    let args = [table, "-t", "2", "--max-length", "11"];
-    let (full, _) = parse_lists(&ok(&run(SOLVE, &args, LONG_LIST)), 1);
+    let args = ["--max-length", "11"];
+    let (full, _) = parse_lists(&ok(&solve(&args, LONG_LIST)), 1);
     let up_to = |list: &[(usize, String)], length: usize| -> Vec<(usize, String)> {
         let short = |solution: &&(usize, String)| solution.0 <= length;
         list.iter().filter(short).cloned().collect()
     };
     let common = complete.min(11);
-    assert_eq!(up_to(&stopped[0].2, common), up_to(&full[0].2, common));
-    assert!(stopped[0].2.iter().all(|solution| solution.0 <= 16));
-    // JSON.
-    let lines = ok(&run(
-        SOLVE,
-        &[&limited[..], &["--json"]].concat(),
-        LONG_LIST,
-    ));
-    let value: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
-    assert_eq!(value["stopped"], "time");
     assert_eq!(
-        (value["truncated"].as_bool(), value["ok"].as_bool()),
-        (Some(false), Some(true))
+        up_to(&stopped[0].solutions, common),
+        up_to(&full[0].solutions, common)
     );
+    assert!(stopped[0].solutions.iter().all(|solution| solution.0 <= 16));
+    // JSON.
+    let value = &json_lines(&solve(&[&limited[..], &["--json"]].concat(), LONG_LIST))[0];
+    assert_eq!(value["stopped"], "time");
+    assert_eq!(value["truncated"], false);
+    assert_eq!(value["ok"], true);
     assert!(value["complete_length"].as_u64().unwrap() < 16);
     assert_eq!(value["max_length"], 16);
     // --fast.
-    let fast = ["--fast", "--table", table, "-t", "2"];
-    let list = [
-        "--max-length",
-        "16",
-        "--time-limit",
-        "0.05",
-        "R U F2 D L' B",
-    ];
+    let list = [&limited[..], &["R U F2 D L' B"]].concat();
     let out = ok(&solve_fast_on_h0(&list));
     assert!(out.contains("\noptimal  6 moves\n"), "{out}");
     let flag = "\nstopped: the time limit was reached; complete up to ";
     assert!(out.contains(flag), "{out}");
-    let report = json(&run(
-        SOLVE,
-        &[&fast[..], &list[..], &["--json"]].concat(),
-        "",
-    ));
+    let report = json(&solve_fast_on_h0(&[&list[..], &["--json"]].concat()));
     assert_eq!(report["stopped"], "time");
     // A limit that is not reached: the list without it, not marked.
-    let args = [
-        table,
-        "-t",
-        "2",
-        "--max-length",
-        "11",
-        "--time-limit",
-        "3600",
-    ];
-    let (roomy, _) = parse_lists(&ok(&run(SOLVE, &args, LONG_LIST)), 1);
-    assert!(roomy[0].1.is_none());
-    assert_eq!(roomy[0].2, full[0].2);
-    let args = [table, "-t", "2", "--plus", "0", "--json"];
-    let lines = ok(&run(SOLVE, &args, LONG_LIST));
-    let value: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
-    assert!(value["stopped"].is_null(), "{lines}");
+    let args = ["--max-length", "11", "--time-limit", "3600"];
+    let (roomy, _) = parse_lists(&ok(&solve(&args, LONG_LIST)), 1);
+    assert!(roomy[0].cut.is_none());
+    assert_eq!(roomy[0].solutions, full[0].solutions);
+    let args = ["--plus", "0", "--json"];
+    let value = &json_lines(&solve(&args, LONG_LIST))[0];
+    assert!(value["stopped"].is_null(), "{value}");
     // Refused: no time, and a limit without a list.
     for args in [
         &["--plus", "1", "--time-limit", "0"][..],
         &["--plus", "1", "--time-limit", "soon"][..],
         &["--time-limit", "5"][..],
     ] {
-        let out = run(SOLVE, &[&[table, "-t", "2"], args].concat(), LONG_LIST);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(text(&out.stderr).contains("--time-limit"), "{args:?}");
+        check_refused(&solve(args, LONG_LIST), "--time-limit");
     }
 }
 
@@ -1644,9 +1577,9 @@ fn solve_list_interrupted() {
     assert_eq!(out.status.code(), Some(130));
     let output = text(&out.stdout);
     let (lists, total) = parse_lists(&output, 1);
-    let line = lists[0].1.clone().expect("no stopped line");
-    assert_eq!(line[..3], ["stopped", "0", "cancelled"]);
-    assert!(lists[0].2.len() > 10, "what was found is listed");
+    let line = lists[0].cut.as_deref().expect("no stopped line");
+    assert!(line.starts_with("stopped 0 cancelled "), "{line}");
+    assert!(lists[0].solutions.len() > 10, "what was found is listed");
     // (The second cube was not started: the total is of the first.)
     assert!(total.starts_with("total 1 cubes "), "{total}");
     // --fast and JSON.
