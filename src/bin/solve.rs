@@ -1,49 +1,17 @@
-//! Solve scrambles read from stdin (one per line, e.g. `R3 B1 F2 L2 U3`, as
-//! in `cube_solver_test`) optimally with the work-sharing lanes
-//! (`lanes::share`).
-//!
-//! ```text
-//! Usage: solve [OPTIONS] <TABLE> < scrambles
-//!   -t  threads (default: all cores)
-//!   -l  interleaved lanes per thread (default: from `<table>.tune` if
-//!       `bench <table> tune` made one, else `tables::file::untuned_lanes`)
-//!   -c  cubes in progress at once: 1 solves one cube at a time with all
-//!       threads (latency); 0 (default) solves the whole input as a batch
-//!   -n  solve only the first `count` scrambles
-//! ```
-//! (`solve --help` has all options.)
-//!
-//! Output, one line per cube in completion order, then a summary:
-//!
-//! ```text
-//! solved <index> <length> <nodes> <seconds> <solution>
-//! total <cubes> cubes wall <seconds> wall/cube <seconds> nodes/cube <n> ...
-//! ```
-//!
-//! `seconds` is the cube's time from its start to its solution (with -c 1,
-//! its latency). Every solution is verified; a wrong one is reported as
-//! `BAD <index>` and makes the exit status 1. With `--json`, the same as
-//! JSON lines (`Line`).
-//!
-//! `--metric qtm` solves in the quarter-turn metric (a half turn is two
-//! moves), `--metric atm` in the axial-turn metric (turns of two opposite
-//! faces together are one move) and `--metric cw` with clockwise quarter
-//! turns only (`metric`): lengths are of that metric, and each solution is
-//! followed by its length marked as such, e.g. `(22q)`, `(14a)` or `(27c)`.
-//!
-//! `solve --fast --table TABLE [SCRAMBLE]...` uses all selected threads on
-//! one cube. Without arguments it reads one scramble from stdin. Warm-up
-//! solves are optional; see `run_fast`.
+//! Solve scrambles read from stdin (one per line, e.g. `R3 B1 F2 L2 U3`)
+//! optimally with the work-sharing lanes (`lanes::share`): `run_batch`, or
+//! with `--fast` one scramble with all threads: `run_fast`. Every solution is
+//! verified. `solve --help` has the options and the output (`OUTPUT_HELP`).
 //!
 //! `--all-optimal`, `--plus K` and `--max-length N` list every distinct
 //! solution of each cube up to a length instead of one optimal solution
-//! (`egg_solver::solutions`; `list_batch`, `list_fast`), at most
-//! `--max-solutions` of them. A list ends early, with what was found, after
-//! `--time-limit` seconds per cube or on Ctrl-C (exit status 130).
+//! (`egg_solver::solutions`), at most `--max-solutions` of them. A list ends
+//! early, with what was found, after `--time-limit` seconds per cube or on
+//! Ctrl-C (exit status 130).
 //!
 //! `solve --shm-load TABLE` loads a table into a shared memory segment that
-//! later runs attach at once (`--shm`; `docs/reference/USER_GUIDE.md` "Shared memory"), `solve
-//! --shm-remove TABLE` removes it.
+//! later runs attach at once (`--shm`; `docs/reference/USER_GUIDE.md` "Shared
+//! memory"), `solve --shm-remove TABLE` removes it.
 
 // No intentional panics in shipped code (user request; asserts, which no
 // lint covers, are checked by tests/no_runtime_panics.rs).
@@ -63,13 +31,13 @@ use anyhow::Context as _;
 use clap::{parser::ValueSource, CommandFactory as _, FromArgMatches as _, Parser};
 use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{format_moves, CubieCube};
-use egg_solver::lanes::share::Pool;
+use egg_solver::lanes::share::{all_solutions, Pool};
 use egg_solver::metric::Metric;
 use egg_solver::solutions::{Options, Solutions, Stopped, DEFAULT_MAX_SOLUTIONS};
 use egg_solver::solver::{Solver, Stats};
 use egg_solver::tables::file::TuneMode;
 use egg_solver::tables::Cocsep;
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::io::{BufRead, IsTerminal as _, Stdout, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -77,10 +45,9 @@ use std::time::Instant;
 
 // `share::Worker::rounds`'s section starts on a page boundary, `SHARE_LINE`
 // bytes before the library's 64-byte pad (a binary's module asm comes before
-// the library's), so the round loop starts at page offset 0x310, as on main,
-// whatever code or data is added before it (`.text` starts after the
-// unwind tables, which grow with every function). Only in `solve`: `bench`
-// keeps main's layout (s9).
+// the library's), so the round loop starts at page offset 0x310 whatever code
+// or data is added before it (`.text` starts after the unwind tables, which
+// grow with every function): its speed depends on that offset.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const SHARE_LINE: usize = 0x300;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -93,8 +60,7 @@ core::arch::global_asm!(
 );
 
 /// `share::solve_all` with `Pool::run_pinned`: each worker's state and stack
-/// frames at fixed offsets within a page (main's offsets, so -c 1 is
-/// unchanged; see `Pool::run_pinned`).
+/// frames at fixed offsets within a page, which the speed of -c 1 depends on.
 fn solve_all_pinned(
     solver: &Solver,
     cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
@@ -380,22 +346,16 @@ fn main() -> ExitCode {
     } else if let Some(path) = &args.shm_remove {
         // SAFETY: the table segment follows the documented storage contract.
         unsafe { args.load.shm_remove(path) }
-    } else if let Some(options) = args.listing() {
-        if args.fast {
-            list_fast(&args, &options)
-        } else {
-            list_batch(&args, &options)
-        }
     } else if args.fast {
-        run_fast(&args)
+        run_fast(&args, args.listing().as_ref())
     } else {
-        run(&args)
+        run_batch(&args, args.listing().as_ref())
     };
     cli::exit_status("solve", result)
 }
 
 /// The cubes of the scrambles on stdin, one per line (blank lines
-/// skipped), at most `count`.
+/// skipped): at least one, at most `count`.
 fn read_scrambles(count: usize) -> anyhow::Result<Vec<CubieCube>> {
     if std::io::stdin().is_terminal() {
         return Err(BadInput("provide scrambles on stdin, one per line".into()).into());
@@ -413,19 +373,65 @@ fn read_scrambles(count: usize) -> anyhow::Result<Vec<CubieCube>> {
             .map_err(|message| BadInput(format!("line {}: {message}", n + 1)))?;
         cubes.push(cube);
     }
-    Ok(cubes)
-}
-
-#[expect(clippy::cast_precision_loss, reason = "statistics")]
-fn run(args: &Args) -> anyhow::Result<ExitCode> {
-    let path = (args.table.as_deref())
-        .or(args.table_flag.as_deref())
-        .context("no table")?;
-    let cubes = read_scrambles(args.count.unwrap_or(usize::MAX))?;
     if cubes.is_empty() {
         return Err(BadInput("no scrambles on stdin".into()).into());
     }
+    Ok(cubes)
+}
+
+/// The output of a batch: each cube's lines as it is done, and what the
+/// summary needs.
+struct BatchOutput {
+    json: bool,
+    stdout: Mutex<Stdout>,
+    cubes: AtomicUsize,
+    nodes: AtomicU64,
+    /// Whether a solution was wrong or missing.
+    bad: AtomicBool,
+}
+
+impl BatchOutput {
+    /// Print the result of cube `i`: `line` with `--json`, else what `text`
+    /// writes, after a `BAD` line if the result is not `ok`.
+    fn cube(
+        &self,
+        i: usize,
+        ok: bool,
+        nodes: u64,
+        line: impl FnOnce() -> Line,
+        text: impl FnOnce(&mut Stdout) -> std::io::Result<()>,
+    ) {
+        self.cubes.fetch_add(1, Ordering::Relaxed);
+        self.nodes.fetch_add(nodes, Ordering::Relaxed);
+        if !ok {
+            self.bad.store(true, Ordering::Relaxed);
+        }
+        // (A cube's lines together.)
+        let mut out = self.stdout.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.json {
+            let _ = serde_json::to_writer(&mut *out, &line());
+            let _ = writeln!(out);
+        } else {
+            if !ok {
+                let _ = writeln!(out, "BAD {i}");
+            }
+            let _ = text(&mut out);
+        }
+        let _ = out.flush();
+    }
+}
+
+/// Solve the scrambles on stdin, or with `listing` list every solution of
+/// each within those limits.
+fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let path = (args.table.as_deref())
+        .or(args.table_flag.as_deref())
+        .context("no table")?;
     let metric = args.metric.metric;
+    if let Some(options) = listing {
+        start_listing(options, metric)?;
+    }
+    let cubes = read_scrambles(args.count.unwrap_or(usize::MAX))?;
     let corners = Cocsep::generate_metric(metric)?;
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
@@ -434,8 +440,9 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
     let mode = TuneMode::of_concurrency(concurrency);
     let lanes = cli::lanes(args.lanes, path, metric, threads, mode);
     log::info!(
-        "{} cubes, at most {concurrency} at once (0: all), {metric}",
-        cubes.len()
+        "{} cubes, at most {concurrency} at once (0: all), {metric}{}",
+        cubes.len(),
+        listing.map_or_else(String::new, |options| format!(", {options:?}"))
     );
     let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
@@ -444,63 +451,88 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
     } else {
         concurrency
     };
-    let json = args.json;
-    let stdout = Mutex::new(std::io::stdout());
-    let nodes = AtomicU64::new(0);
-    let bad = AtomicBool::new(false);
-    let n_done = AtomicUsize::new(0);
-    let done = |i: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64| {
-        // (No solution, or one that does not solve the cube: BAD.)
-        let solves_cube = |moves: &[u8]| {
-            cubes.get(i).and_then(|cube| cube.apply_moves(moves)) == Some(CubieCube::SOLVED)
+    let output = BatchOutput {
+        json: args.json,
+        stdout: Mutex::new(std::io::stdout()),
+        cubes: AtomicUsize::new(0),
+        nodes: AtomicU64::new(0),
+        bad: AtomicBool::new(false),
+    };
+    let start = Instant::now();
+    if let Some(options) = listing {
+        let done = |index: usize, list: Solutions, stats: Stats, seconds: f64| {
+            let ok = list_ok(cubes.get(index), &list, metric);
+            let line = || Line::Solutions {
+                index,
+                listing: Listing::new(&list, metric),
+                nodes: stats.nodes,
+                lookups: stats.lookups,
+                seconds,
+                ok,
+            };
+            output.cube(index, ok, stats.nodes, line, |out| {
+                write_list(out, index, &list, stats, seconds, metric, options)
+            });
         };
-        let ok = solution.as_deref().is_some_and(solves_cube);
-        let solution = solution.unwrap_or_default();
-        nodes.fetch_add(stats.nodes, Ordering::Relaxed);
-        n_done.fetch_add(1, Ordering::Relaxed);
-        let mut out = stdout.lock().unwrap_or_else(PoisonError::into_inner);
-        if !ok {
-            bad.store(true, Ordering::Relaxed);
-        }
-        if json {
-            let line = Line::Solved {
-                index: i,
+        all_solutions(&solver, &get, threads, lanes, max_active, options, &done)
+            .context("a thread panicked")?;
+    } else {
+        let done = |index: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64| {
+            // (No solution, or one that does not solve the cube: BAD.)
+            let ok = (solution.as_deref()).is_some_and(|moves| solves(cubes.get(index), moves));
+            let solution = solution.unwrap_or_default();
+            let length = metric.length(&solution);
+            let line = || Line::Solved {
+                index,
                 moves: format_moves(&solution),
-                length: metric.length(&solution),
+                length,
                 metric,
                 nodes: stats.nodes,
                 lookups: stats.lookups,
                 seconds,
                 ok,
             };
-            let _ = serde_json::to_writer(&mut *out, &line);
-            let _ = writeln!(out);
-        } else {
-            if !ok {
-                let _ = writeln!(out, "BAD {i}");
-            }
-            let _ = writeln!(
-                out,
-                "solved {i} {} {} {seconds:.6} {}{}",
-                metric.length(&solution),
-                stats.nodes,
-                format_moves(&solution),
-                length_mark(metric, &solution)
-            );
-        }
-        let _ = out.flush();
-    };
-    let start = Instant::now();
-    solve_all_pinned(&solver, &get, threads, lanes, max_active, &done)?;
+            output.cube(index, ok, stats.nodes, line, |out| {
+                writeln!(
+                    out,
+                    "solved {index} {length} {} {seconds:.6} {}{}",
+                    stats.nodes,
+                    format_moves(&solution),
+                    length_mark(metric, &solution)
+                )
+            });
+        };
+        solve_all_pinned(&solver, &get, threads, lanes, max_active, &done)?;
+    }
     let wall = start.elapsed().as_secs_f64();
-    let n = cubes.len();
-    let reported = n_done.load(Ordering::Relaxed);
+    let reported = output.cubes.into_inner();
+    // (After Ctrl-C the cubes not started are not reported: the total is
+    // of those that were.)
+    let n = if INTERRUPTED.load(Ordering::SeqCst) {
+        reported
+    } else {
+        cubes.len()
+    };
     anyhow::ensure!(reported == n, "{reported} of {n} cubes reported");
-    let wall_per_cube = wall / n.max(1) as f64;
-    let nodes_per_cube = nodes.load(Ordering::Relaxed) as f64 / n.max(1) as f64;
-    if json {
-        print_json(&Line::Total {
-            cubes: n,
+    print_total(args, lanes, n, output.nodes.into_inner(), wall)?;
+    Ok(final_status(output.bad.into_inner()))
+}
+
+/// Print the summary of a batch: `cubes` done with `nodes` in `wall` seconds.
+#[expect(clippy::cast_precision_loss, reason = "statistics")]
+fn print_total(
+    args: &Args,
+    lanes: usize,
+    cubes: usize,
+    nodes: u64,
+    wall: f64,
+) -> anyhow::Result<()> {
+    let (threads, concurrency, metric) = (args.threads, args.concurrency, args.metric.metric);
+    let wall_per_cube = wall / cubes.max(1) as f64;
+    let nodes_per_cube = nodes as f64 / cubes.max(1) as f64;
+    if args.json {
+        return print_json(&Line::Total {
+            cubes,
             wall,
             wall_per_cube,
             nodes_per_cube,
@@ -508,32 +540,28 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
             lanes,
             concurrency,
             metric,
-        })?;
-    } else {
-        let metric_note = metric_note(metric);
-        println!(
-            "total {n} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
-        );
+        });
     }
-    Ok(if bad.load(Ordering::Relaxed) {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    let metric_note = match metric {
+        Metric::Htm => String::new(),
+        _ => format!(" metric {metric}"),
+    };
+    println!(
+        "total {cubes} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
+    );
+    Ok(())
 }
 
 /// Read one explicit scramble, rejecting empty or multi-cube input before
 /// loading a table. An explicitly supplied empty argument represents the
 /// solved cube; a blank stdin line is ignored, as in batch mode.
 fn fast_scramble(args: &Args) -> anyhow::Result<String> {
-    if args.table.is_some() || !args.scramble.is_empty() {
-        return Ok(args
-            .table
-            .iter()
-            .chain(&args.scramble)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" "));
+    // (`TABLE`'s position starts the scramble.)
+    let words: Vec<&str> = (args.table.iter().chain(&args.scramble))
+        .map(String::as_str)
+        .collect();
+    if !words.is_empty() {
+        return Ok(words.join(" "));
     }
     if std::io::stdin().is_terminal() {
         return Err(BadInput("provide a scramble as arguments or on stdin".into()).into());
@@ -557,6 +585,15 @@ fn fast_scramble(args: &Args) -> anyhow::Result<String> {
     })
 }
 
+/// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,
+/// `27c` in CW.
+fn length_text(metric: Metric, length: usize) -> String {
+    match metric {
+        Metric::Htm => format!("{length} moves"),
+        _ => format!("{length}{}", metric.suffix()),
+    }
+}
+
 /// What follows a solution in the text output: nothing in HTM, else its
 /// length marked with the metric (` (22q)`).
 fn length_mark(metric: Metric, solution: &[u8]) -> String {
@@ -566,11 +603,72 @@ fn length_mark(metric: Metric, solution: &[u8]) -> String {
     }
 }
 
-/// The end of the summary line: nothing in HTM, else the metric.
-fn metric_note(metric: Metric) -> String {
-    match metric {
-        Metric::Htm => String::new(),
-        _ => format!(" metric {metric}"),
+/// Whether `moves` solve `cube` (false without a cube).
+fn solves(cube: Option<&CubieCube>, moves: &[u8]) -> bool {
+    cube.and_then(|cube| cube.apply_moves(moves)) == Some(CubieCube::SOLVED)
+}
+
+/// What `--fast` found.
+enum Found {
+    Solution(Vec<u8>),
+    List(Solutions),
+}
+
+/// `Found` in `--fast`'s JSON object.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum FoundReport {
+    Solution {
+        solution: String,
+        /// In the metric of the search.
+        length: usize,
+        metric: Metric,
+    },
+    List(Listing),
+}
+
+impl Found {
+    /// Fails unless every solution solves `cube`.
+    fn check(&self, cube: &CubieCube) -> anyhow::Result<()> {
+        match self {
+            Found::Solution(solution) => anyhow::ensure!(
+                solves(Some(cube), solution),
+                "BAD: {} does not solve the scramble",
+                format_moves(solution)
+            ),
+            Found::List(list) => anyhow::ensure!(
+                list.solutions.iter().all(|moves| solves(Some(cube), moves)),
+                "BAD: a listed solution does not solve the scramble"
+            ),
+        }
+        Ok(())
+    }
+
+    fn report(&self, metric: Metric) -> FoundReport {
+        match self {
+            Found::Solution(solution) => FoundReport::Solution {
+                solution: format_moves(solution),
+                length: metric.length(solution),
+                metric,
+            },
+            Found::List(list) => FoundReport::List(Listing::new(list, metric)),
+        }
+    }
+
+    /// Print the text lines (`OUTPUT_HELP`).
+    fn print(&self, metric: Metric, max_solutions: usize) {
+        match self {
+            Found::Solution(solution) => {
+                println!("solution {}", format_moves(solution));
+                let length = length_text(metric, metric.length(solution));
+                let note = match metric {
+                    Metric::Htm => String::new(),
+                    _ => format!("{}; ", metric.long_name()),
+                };
+                println!("length   {length} ({note}optimal, verified)");
+            }
+            Found::List(list) => print_fast_list(list, metric, max_solutions),
+        }
     }
 }
 
@@ -581,10 +679,8 @@ struct FastReport<'a> {
     threads: usize,
     lanes: usize,
     scramble: &'a str,
-    solution: String,
-    /// In the metric of the search.
-    length: usize,
-    metric: Metric,
+    #[serde(flatten)]
+    found: FoundReport,
     nodes: u64,
     lookups: u64,
     seconds: f64,
@@ -592,65 +688,77 @@ struct FastReport<'a> {
     nodes_per_second: f64,
 }
 
-/// Solve the supplied scramble with all selected threads. Table loading
-/// and an explicitly requested warm-up are excluded from the reported time.
+/// Solve the supplied scramble with all selected threads, or with `listing`
+/// list every solution within those limits. Table loading and an explicitly
+/// requested warm-up are excluded from the reported time.
 #[expect(clippy::cast_precision_loss, reason = "statistics")]
-fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
-    let path = args
-        .table_flag
-        .as_deref()
-        .context("--fast requires --table PATH")?;
+fn run_fast(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let path = (args.table_flag.as_deref()).context("--fast requires --table PATH")?;
+    let metric = args.metric.metric;
+    if let Some(options) = listing {
+        start_listing(options, metric)?;
+    }
     let scramble = fast_scramble(args)?;
     let parse = |text: &str| cli::input_cube(text).map_err(BadInput);
+    // The warm-up cube if any, then the scramble's.
     let mut cubes = Vec::new();
     let warmup = args.warmup.as_deref().unwrap_or("");
     if !warmup.trim().is_empty() {
         cubes.push(parse(warmup)?);
     }
-    cubes.push(parse(&scramble)?);
+    let last = cubes.len();
+    let cube = parse(&scramble)?;
+    cubes.push(cube);
     let threads = args.threads;
     if !args.json {
         println!("table    {path}");
         println!("threads  {threads} (all on this one cube)");
         println!("scramble {scramble}");
     }
-    let metric = args.metric.metric;
     let corners = Cocsep::generate_metric(metric)?;
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
     let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
     let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
-    // (The scramble, after the warm-up cube if any.)
-    let (last, &cube) = cubes
-        .iter()
-        .enumerate()
-        .next_back()
-        .context("no scramble")?;
+    // (`found`: None for a cube without a solution.)
     let result = Mutex::new(None);
-    let done = |i: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64| {
+    let keep = |i: usize, found: Option<Found>, stats: Stats, seconds: f64| {
         if i == last {
-            *result.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((solution, stats, seconds));
+            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some((found, stats, seconds));
         }
     };
-    solve_all_pinned(&solver, &get, threads, lanes, 1, &done)?;
+    if let Some(options) = listing {
+        let done = |i: usize, list: Solutions, stats: Stats, seconds: f64| {
+            let found = (!unsolved(&list, metric)).then_some(Found::List(list));
+            keep(i, found, stats, seconds);
+        };
+        log::info!("listing, {metric}, {options:?}");
+        all_solutions(&solver, &get, threads, lanes, 1, options, &done)
+            .context("a thread panicked")?;
+    } else {
+        let done = |i: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64| {
+            keep(i, solution.map(Found::Solution), stats, seconds);
+        };
+        solve_all_pinned(&solver, &get, threads, lanes, 1, &done)?;
+    }
     let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let (solution, stats, seconds) = result.context("not solved")?;
-    let solution = solution.with_context(|| {
+    let Some((found, stats, seconds)) = result else {
+        // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
+        anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
+        return Ok(final_status(false));
+    };
+    let found = found.with_context(|| {
         format!(
             "no solution within {} moves ({metric}): is the table damaged?",
             metric.max_target()
         )
     })?;
-    anyhow::ensure!(
-        cube.apply_moves(&solution) == Some(CubieCube::SOLVED),
-        "BAD: {} does not solve the scramble",
-        format_moves(&solution)
-    );
+    found.check(&cube)?;
     // Match the precision of the plain-text solve output.
     let seconds: f64 = format!("{seconds:.6}").parse()?;
-    let rate = if seconds > 0.0 {
+    let ms = seconds * 1000.0;
+    let nodes_per_second = if seconds > 0.0 {
         stats.nodes as f64 / seconds
     } else {
         0.0
@@ -661,33 +769,22 @@ fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
             threads,
             lanes,
             scramble: &scramble,
-            solution: format_moves(&solution),
-            length: metric.length(&solution),
-            metric,
+            found: found.report(metric),
             nodes: stats.nodes,
             lookups: stats.lookups,
             seconds,
-            ms: seconds * 1000.0,
-            nodes_per_second: rate,
+            ms,
+            nodes_per_second,
         })?;
     } else {
-        println!("solution {}", format_moves(&solution));
-        let length = length_text(metric, metric.length(&solution));
-        match metric {
-            Metric::Htm => println!("length   {length} (optimal, verified)"),
-            _ => println!(
-                "length   {length} ({}; optimal, verified)",
-                metric.long_name()
-            ),
-        }
+        found.print(metric, args.max_solutions);
         println!(
-            "time     {:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
-            seconds * 1000.0,
+            "time     {ms:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
             stats.nodes as f64 / 1e6,
-            rate / 1e6
+            nodes_per_second / 1e6
         );
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(final_status(false))
 }
 
 impl Args {
@@ -745,9 +842,9 @@ fn catch_interrupt() {
     }
 }
 
-/// The exit status of a list: 130 after Ctrl-C (as a process killed by
-/// SIGINT reports), else 1 if a listed solution was wrong, else 0.
-fn list_status(bad: bool) -> ExitCode {
+/// The exit status after the output: 130 if Ctrl-C ended a list (as a process
+/// killed by SIGINT reports), else 1 if a solution was wrong, else 0.
+fn final_status(bad: bool) -> ExitCode {
     if INTERRUPTED.load(Ordering::SeqCst) {
         ExitCode::from(130)
     } else if bad {
@@ -773,7 +870,7 @@ struct LengthCount {
 }
 
 /// A cube's solutions up to a length, in JSON (`Line::Solutions`,
-/// `FastListing`); lengths in the metric of the search.
+/// `FoundReport`); lengths in the metric of the search.
 #[derive(serde::Serialize)]
 struct Listing {
     count: usize,
@@ -816,9 +913,10 @@ impl Listing {
     }
 }
 
-/// The limits of a listing checked against the metric: `--max-length`
-/// above God's number is refused (no search goes further).
-fn check_listing(options: &Options, metric: Metric) -> anyhow::Result<()> {
+/// Before a listing: check its limits against the metric (`--max-length`
+/// above God's number is refused: no search goes further) and let Ctrl-C stop
+/// it (also one while the table loads: the search then stops as it starts).
+fn start_listing(options: &Options, metric: Metric) -> anyhow::Result<()> {
     let longest = metric.max_target();
     if options.max_length.is_some_and(|n| n > longest) {
         return Err(BadInput(format!(
@@ -827,131 +925,20 @@ fn check_listing(options: &Options, metric: Metric) -> anyhow::Result<()> {
         ))
         .into());
     }
+    catch_interrupt();
     Ok(())
 }
 
+/// Whether a list searched up to God's number has no solution, which every
+/// cube has (unless the search was stopped).
+fn unsolved(list: &Solutions, metric: Metric) -> bool {
+    list.optimal.is_none() && list.max_length >= metric.max_target() && list.stopped.is_none()
+}
+
 /// Whether a list is right as far as can be checked here: every solution
-/// solves `cube`, and a cube searched up to God's number has a solution
-/// (unless its search was stopped).
+/// solves `cube`, and there is one if there must be.
 fn list_ok(cube: Option<&CubieCube>, list: &Solutions, metric: Metric) -> bool {
-    let solves =
-        |moves: &Vec<u8>| cube.and_then(|cube| cube.apply_moves(moves)) == Some(CubieCube::SOLVED);
-    let none_possible = list.max_length < metric.max_target() || list.stopped.is_some();
-    list.solutions.iter().all(solves) && (list.optimal.is_some() || none_possible)
-}
-
-/// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,
-/// `27c` in CW.
-fn length_text(metric: Metric, length: usize) -> String {
-    match metric {
-        Metric::Htm => format!("{length} moves"),
-        _ => format!("{length}{}", metric.suffix()),
-    }
-}
-
-/// `solve` with `--all-optimal`, `--plus` or `--max-length`: every
-/// distinct solution of each scramble on stdin up to that length (`run`
-/// for lists).
-#[expect(clippy::cast_precision_loss, reason = "statistics")]
-fn list_batch(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
-    let path = (args.table.as_deref())
-        .or(args.table_flag.as_deref())
-        .context("no table")?;
-    let metric = args.metric.metric;
-    check_listing(options, metric)?;
-    // (From here on: a Ctrl-C while the table loads stops the search as it
-    // starts.)
-    catch_interrupt();
-    let cubes = read_scrambles(args.count.unwrap_or(usize::MAX))?;
-    if cubes.is_empty() {
-        return Err(BadInput("no scrambles on stdin".into()).into());
-    }
-    let corners = Cocsep::generate_metric(metric)?;
-    // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
-    let table = unsafe { args.load.open(path) }?;
-    let threads = args.threads;
-    let concurrency = args.concurrency;
-    let mode = TuneMode::of_concurrency(concurrency);
-    let lanes = cli::lanes(args.lanes, path, metric, threads, mode);
-    log::info!(
-        "{} cubes, at most {concurrency} at once (0: all), {metric}, {options:?}",
-        cubes.len()
-    );
-    let solver = cli::solver(&corners, &table, metric, path)?;
-    let get = |i: usize| cubes.get(i).copied();
-    let max_active = if concurrency == 0 {
-        usize::MAX
-    } else {
-        concurrency
-    };
-    let json = args.json;
-    let stdout = Mutex::new(std::io::stdout());
-    let nodes = AtomicU64::new(0);
-    let bad = AtomicBool::new(false);
-    let n_done = AtomicUsize::new(0);
-    let done = |i: usize, list: Solutions, stats: Stats, seconds: f64| {
-        let ok = list_ok(cubes.get(i), &list, metric);
-        nodes.fetch_add(stats.nodes, Ordering::Relaxed);
-        n_done.fetch_add(1, Ordering::Relaxed);
-        if !ok {
-            bad.store(true, Ordering::Relaxed);
-        }
-        // (A cube's lines together.)
-        let mut out = stdout.lock().unwrap_or_else(PoisonError::into_inner);
-        if json {
-            let line = Line::Solutions {
-                index: i,
-                listing: Listing::new(&list, metric),
-                nodes: stats.nodes,
-                lookups: stats.lookups,
-                seconds,
-                ok,
-            };
-            let _ = serde_json::to_writer(&mut *out, &line);
-            let _ = writeln!(out);
-        } else {
-            if !ok {
-                let _ = writeln!(out, "BAD {i}");
-            }
-            let _ = write_list(&mut *out, i, &list, stats, seconds, metric, options);
-        }
-        let _ = out.flush();
-    };
-    let start = Instant::now();
-    egg_solver::lanes::share::all_solutions(
-        &solver, &get, threads, lanes, max_active, options, &done,
-    )
-    .context("a thread panicked")?;
-    let wall = start.elapsed().as_secs_f64();
-    let reported = n_done.load(Ordering::Relaxed);
-    // (After Ctrl-C the cubes not started are not reported: the total is
-    // of those that were.)
-    let n = if INTERRUPTED.load(Ordering::SeqCst) {
-        reported
-    } else {
-        cubes.len()
-    };
-    anyhow::ensure!(reported == n, "{reported} of {n} cubes reported");
-    let wall_per_cube = wall / n.max(1) as f64;
-    let nodes_per_cube = nodes.load(Ordering::Relaxed) as f64 / n.max(1) as f64;
-    if json {
-        print_json(&Line::Total {
-            cubes: n,
-            wall,
-            wall_per_cube,
-            nodes_per_cube,
-            threads,
-            lanes,
-            concurrency,
-            metric,
-        })?;
-    } else {
-        let metric_note = metric_note(metric);
-        println!(
-            "total {n} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
-        );
-    }
-    Ok(list_status(bad.load(Ordering::Relaxed)))
+    list.solutions.iter().all(|moves| solves(cube, moves)) && !unsolved(list, metric)
 }
 
 /// The text lines of cube `i`'s list (`OUTPUT_HELP`): `solutions`,
@@ -1002,121 +989,11 @@ fn write_list(
     Ok(())
 }
 
-/// `--fast`'s JSON object with a listing.
-#[derive(serde::Serialize)]
-struct FastListing<'a> {
-    table: &'a str,
-    threads: usize,
-    lanes: usize,
-    scramble: &'a str,
-    #[serde(flatten)]
-    listing: Listing,
-    nodes: u64,
-    lookups: u64,
-    seconds: f64,
-    ms: f64,
-    nodes_per_second: f64,
-}
-
-/// `solve --fast` with `--all-optimal`, `--plus` or `--max-length`: every
-/// distinct solution of the supplied scramble up to that length, with all
-/// selected threads (`run_fast` for a list).
-#[expect(clippy::cast_precision_loss, reason = "statistics")]
-fn list_fast(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
-    let path = args
-        .table_flag
-        .as_deref()
-        .context("--fast requires --table PATH")?;
-    let metric = args.metric.metric;
-    check_listing(options, metric)?;
-    catch_interrupt();
-    let scramble = fast_scramble(args)?;
-    let parse = |text: &str| cli::input_cube(text).map_err(BadInput);
-    let mut cubes = Vec::new();
-    let warmup = args.warmup.as_deref().unwrap_or("");
-    if !warmup.trim().is_empty() {
-        cubes.push(parse(warmup)?);
-    }
-    cubes.push(parse(&scramble)?);
-    let threads = args.threads;
-    if !args.json {
-        println!("table    {path}");
-        println!("threads  {threads} (all on this one cube)");
-        println!("scramble {scramble}");
-    }
-    let corners = Cocsep::generate_metric(metric)?;
-    // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
-    let table = unsafe { args.load.open(path) }?;
-    let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
-    let solver = cli::solver(&corners, &table, metric, path)?;
-    let get = |i: usize| cubes.get(i).copied();
-    // (The scramble, after the warm-up cube if any.)
-    let (index, cube) = cubes
-        .iter()
-        .enumerate()
-        .next_back()
-        .context("no scramble")?;
-    let result = Mutex::new(None);
-    let done = |i: usize, list: Solutions, stats: Stats, seconds: f64| {
-        if i == index {
-            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some((list, stats, seconds));
-        }
-    };
-    log::info!("listing, {metric}, {options:?}");
-    egg_solver::lanes::share::all_solutions(&solver, &get, threads, lanes, 1, options, &done)
-        .context("a thread panicked")?;
-    let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let Some((list, stats, seconds)) = result else {
-        // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
-        anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
-        return Ok(list_status(false));
-    };
-    anyhow::ensure!(
-        list.optimal.is_some() || list.max_length < metric.max_target() || list.stopped.is_some(),
-        "no solution within {} moves ({metric}): is the table damaged?",
-        metric.max_target()
-    );
-    anyhow::ensure!(
-        list_ok(Some(cube), &list, metric),
-        "BAD: a listed solution does not solve the scramble"
-    );
-    // Match the precision of the plain-text solve output.
-    let seconds: f64 = format!("{seconds:.6}").parse()?;
-    let rate = if seconds > 0.0 {
-        stats.nodes as f64 / seconds
-    } else {
-        0.0
-    };
-    if args.json {
-        print_json(&FastListing {
-            table: path,
-            threads,
-            lanes,
-            scramble: &scramble,
-            listing: Listing::new(&list, metric),
-            nodes: stats.nodes,
-            lookups: stats.lookups,
-            seconds,
-            ms: seconds * 1000.0,
-            nodes_per_second: rate,
-        })?;
-        return Ok(list_status(false));
-    }
-    print_fast_list(&list, metric, options);
-    println!(
-        "time     {:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
-        seconds * 1000.0,
-        stats.nodes as f64 / 1e6,
-        rate / 1e6
-    );
-    Ok(list_status(false))
-}
-
 /// `--fast`'s text lines of a list (`OUTPUT_HELP`): the optimal length,
 /// how many solutions are listed up to which length (and whether there are
 /// more, or the search was stopped), then the solutions under a line per
 /// length.
-fn print_fast_list(list: &Solutions, metric: Metric, options: &Options) {
+fn print_fast_list(list: &Solutions, metric: Metric, max_solutions: usize) {
     let limit = length_text(metric, usize::from(list.max_length));
     let complete = length_text(metric, usize::from(list.complete_length));
     match list.optimal {
@@ -1132,8 +1009,7 @@ fn print_fast_list(list: &Solutions, metric: Metric, options: &Options) {
     );
     if list.truncated {
         println!(
-            "truncated: there are more than {} (--max-solutions); complete up to {complete}",
-            options.max_solutions,
+            "truncated: there are more than {max_solutions} (--max-solutions); complete up to {complete}"
         );
     }
     match list.stopped {
