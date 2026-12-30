@@ -140,6 +140,8 @@ for(const [,pages] of siteMap)for(const [,target] of pages)if(!targets.has(path.
 
 for (const input of files) {
   const output=htmlPath(input),directory=path.dirname(output),source=await readFile(input,'utf8');
+  const linkTo=file=>escape(path.relative(directory,targets.get(file)));
+  const hrefTo=target=>linkTo(path.join(root,target));
   const relative=path.relative(root,input).split(path.sep).join('/');
   const title=(source.match(/^# (.*)$/m)?.[1] || path.basename(input,'.md')).replaceAll('`','');
   let body=Bun.markdown.html(source);
@@ -157,7 +159,7 @@ for (const input of files) {
   body=body.replace(/href="([^"#]+)(#[^"]*)?"/g,(match,url,fragment='')=>{
     if(/^[a-z][a-z0-9+.-]*:|^\//i.test(url))return match;
     const destination=path.resolve(path.dirname(input),decodeURIComponent(url.replaceAll('&amp;','&')));
-    if(targets.has(destination))return `href="${escape(path.relative(directory,targets.get(destination)))}${fragment}"`;
+    if(targets.has(destination))return `href="${linkTo(destination)}${fragment}"`;
     return match;
   });
   let heading=title,tableNumber=0;
@@ -170,14 +172,14 @@ for (const input of files) {
   let diagramNumber=0;
   body=body.replace(/<pre><code class="language-mermaid">[\s\S]*?<\/code><\/pre>/g,block=>laneDiagram(block,++diagramNumber));
   const notice=archiveNotice(relative);
-  if(notice)body=body.replace(/<\/h1>/,`</h1>\n<p class="archive-note">${notice} <a href="${escape(path.relative(directory,targets.get(path.join(root,'README.md'))))}">Documentation home</a>.</p>`);
+  if(notice)body=body.replace(/<\/h1>/,`</h1>\n<p class="archive-note">${notice} <a href="${hrefTo('README.md')}">Documentation home</a>.</p>`);
   if(sections.length>2){
     const toc=`<details class="contents"><summary>On this page</summary><ul>${sections.map(section=>`<li><a href="#${section.id}">${section.title}</a></li>`).join('')}</ul></details>\n`;
     body=body.replace(/(?=<h2\b)/,toc);
   }
   const links=[['Home','README.md'],['Learn','guide/OVERVIEW.md'],['Benchmarks','comparisons/README.md'],['Performance','performance/README.md'],['Safety','safety/README.md'],['Experiments','history/DELETED_EXPERIMENTS.md'],['Catalog','BENCHMARK_CATALOG.md']];
-  const siteNav=`<nav class="site-nav" aria-label="All documentation pages"><details class="site-menu" open><summary>All pages</summary>${siteMap.map(([group,pages])=>`<p class="nav-group">${group}</p><ul>${pages.map(([label,target])=>`<li><a href="${escape(path.relative(directory,targets.get(path.join(root,target))))}"${input===path.join(root,target)?' aria-current="page"':''}>${label}</a></li>`).join('')}</ul>`).join('')}</details></nav>`;
-  const nav=links.map(([label,target])=>`<a href="${escape(path.relative(directory,targets.get(path.join(root,target))))}"${input===path.join(root,target)?' aria-current="page"':''}>${label}</a>`).join('\n')+'\n<a href="https://egg-solver.arhan.sh/">Solver demo ↗</a>';
+  const siteNav=`<nav class="site-nav" aria-label="All documentation pages"><details class="site-menu" open><summary>All pages</summary>${siteMap.map(([group,pages])=>`<p class="nav-group">${group}</p><ul>${pages.map(([label,target])=>`<li><a href="${hrefTo(target)}"${input===path.join(root,target)?' aria-current="page"':''}>${label}</a></li>`).join('')}</ul>`).join('')}</details></nav>`;
+  const nav=links.map(([label,target])=>`<a href="${hrefTo(target)}"${input===path.join(root,target)?' aria-current="page"':''}>${label}</a>`).join('\n')+'\n<a href="https://egg-solver.arhan.sh/">Solver demo ↗</a>';
   const document=`<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)} — egg-solver</title><style>${css}</style></head>
@@ -187,7 +189,7 @@ for (const input of files) {
 <div class="layout">${siteNav}
 <main id="docs-content">${body}
 <p class="source-link"><a href="${escape(path.basename(input))}">Markdown source</a></p></main></div>
-<footer><a href="${escape(path.relative(directory,targets.get(path.join(root,'PROVENANCE.md'))))}">Sources and evidence scope</a></footer>
+<footer><a href="${hrefTo('PROVENANCE.md')}">Sources and evidence scope</a></footer>
 <script>${interactions}</script>
 </body></html>\n`;
   if (checkOnly) {
