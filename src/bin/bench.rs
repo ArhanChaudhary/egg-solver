@@ -11,8 +11,9 @@
 //!       over lane counts, in its batch mode and with one cube at a time,
 //!       at 1 thread, half the threads and all threads; prints the best
 //!       and saves it next to the table (`<table>.tune`).
-//! `--metric qtm` solves in the quarter-turn metric and `--metric atm` in the
-//! axial-turn metric (lengths are of that metric). lanes = 0 uses the
+//! `--metric qtm` solves in the quarter-turn metric, `--metric atm` in the
+//! axial-turn metric and `--metric cw` with clockwise quarter turns only
+//! (lengths are of that metric). lanes = 0 uses the
 //! recursive single-cube solver.
 //! `--share[=C]` uses the work-sharing mode (`lanes::share`, `solve`'s
 //! search) with at most C cubes in progress at once (default: threads *
@@ -387,7 +388,8 @@ struct RunArgs {
     threads: usize,
     /// Interleaved lanes per thread (0: the recursive single-cube solver)
     /// [default: with --share from `<TABLE>.tune` if `bench tune` made
-    /// one, else 24; without, a default for the table's size].
+    /// one, else 24, or 8 with `--metric cw`; without, a default for the
+    /// table's size].
     #[arg(short, long)]
     lanes: Option<usize>,
     /// The work-sharing mode, with at most C cubes in progress at once
@@ -875,9 +877,9 @@ fn run_command(command: &Command, json: bool) -> anyhow::Result<()> {
     let lanes = |run: &RunArgs| {
         if let Some(cubes) = run.share {
             let mode = TuneMode::of_concurrency(cubes);
-            cli::lanes(run.lanes, path, k, run.threads, mode)
+            cli::lanes(run.lanes, path, metric, run.threads, mode)
         } else {
-            let default = egg_solver::tables::file::untuned_stream_lanes(k);
+            let default = egg_solver::tables::file::untuned_stream_lanes(k, metric);
             let lanes = run.lanes.unwrap_or(default);
             log::info!("{} threads, {lanes} lanes per thread", run.threads);
             lanes
@@ -885,7 +887,7 @@ fn run_command(command: &Command, json: bool) -> anyhow::Result<()> {
     };
     match command {
         Command::Tune(args) => {
-            let default = egg_solver::tables::file::untuned_lanes(k);
+            let default = egg_solver::tables::file::untuned_lanes(metric);
             tune(&solver, path, default, args.window, json)
         }
         Command::Stream(args) => stream(&solver, args, lanes(&args.run), json),

@@ -26,10 +26,10 @@
 //! JSON lines (`Line`).
 //!
 //! `--metric qtm` solves in the quarter-turn metric (a half turn is two
-//! moves) and `--metric atm` in the axial-turn metric (turns of two opposite
-//! faces together are one move; `metric`): lengths are of that metric, and
-//! each solution is followed by its length marked as such, e.g. `(22q)` or
-//! `(14a)`.
+//! moves), `--metric atm` in the axial-turn metric (turns of two opposite
+//! faces together are one move) and `--metric cw` with clockwise quarter
+//! turns only (`metric`): lengths are of that metric, and each solution is
+//! followed by its length marked as such, e.g. `(22q)`, `(14a)` or `(27c)`.
 //!
 //! `solve --fast --table TABLE [SCRAMBLE]...` uses all selected threads on
 //! one cube. Without arguments it reads one scramble from stdin. Warm-up
@@ -135,7 +135,8 @@ fn solve_all_pinned(
 
 /// Solve Rubik's cube scrambles from stdin optimally (fewest moves: any
 /// face turn is one move; with --metric qtm a quarter turn is one and a half
-/// turn two; with --metric atm turns of two opposite faces together are one).
+/// turn two; with --metric atm turns of two opposite faces together are one;
+/// with --metric cw clockwise quarter turns are the only moves).
 #[derive(Parser, Debug)]
 #[command(
     name = "solve",
@@ -173,7 +174,8 @@ struct Args {
     )]
     threads: usize,
     /// Interleaved lanes per thread [default: from `<TABLE>.tune` if `bench
-    /// tune` made one, else 24].
+    /// tune` made one, else 24, or 8 with
+    /// `--metric cw`].
     #[arg(short, long, value_parser = cli::positive())]
     lanes: Option<usize>,
     /// Cubes in progress at once: 1 solves one cube at a time with all
@@ -211,7 +213,7 @@ struct Args {
     plus: Option<u8>,
     /// List every distinct solution of at most N moves (with --plus K: of at
     /// most K above optimal and at most N). At most 20 (with --metric qtm:
-    /// 26).
+    /// 26, with cw: 60).
     #[arg(long, value_name = "N", group = "listing", display_order = 72)]
     max_length: Option<u8>,
     /// With the three options above: list at most M solutions per cube. If
@@ -272,9 +274,10 @@ Output, one line per cube in completion order, then a summary:
   total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> concurrency <c>
 <seconds> is the cube's time from its start to its solution (with -c 1, its
 latency). Every solution is verified: a wrong one is reported as BAD <index>
-and makes the exit status 1. With --metric qtm or atm, <length> is of that
-metric, each solution is followed by it as (<length>q) or (<length>a), and the
-summary ends with metric qtm or metric atm. With --json, the same as JSON lines (\"length\" in the metric):
+and makes the exit status 1. With --metric qtm, atm or cw, <length> is of that
+metric, each solution is followed by it as (<length>q), (<length>a) or
+(<length>c), and the summary ends with metric qtm, atm or cw. With --json, the
+same as JSON lines (\"length\" in the metric):
   {\"type\":\"solved\",\"index\":..,\"moves\":..,\"length\":..,\"metric\":\"htm\",\"nodes\":..,\"lookups\":..,\"seconds\":..,\"ok\":true}
   {\"type\":\"total\",\"cubes\":..,\"wall\":..,\"wall_per_cube\":..,\"nodes_per_cube\":..,\"threads\":..,\"lanes\":..,\"concurrency\":..,\"metric\":\"htm\"}
 
@@ -285,7 +288,7 @@ With --fast:
   solution <moves>
   length   <n> moves (optimal, verified)
   time     <ms> ms   (<n> M nodes, <rate> M nodes/s)
-(with --metric qtm: length <n>q, atm: <n>a; with --json one object: table, threads,
+(with --metric qtm: length <n>q, atm: <n>a, cw: <n>c; with --json one object: table, threads,
 lanes, scramble, solution, length, metric, nodes, lookups, seconds, ms,
 nodes_per_second).
 
@@ -434,7 +437,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
     let threads = args.threads;
     let concurrency = args.concurrency;
     let mode = TuneMode::of_concurrency(concurrency);
-    let lanes = cli::lanes(args.lanes, path, table.meta().k, threads, mode);
+    let lanes = cli::lanes(args.lanes, path, metric, threads, mode);
     log::info!(
         "{} cubes, at most {concurrency} at once (0: all), {metric}",
         cubes.len()
@@ -637,7 +640,7 @@ fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
     let corners = Cocsep::generate_metric(metric)?;
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
-    let lanes = cli::lanes(args.lanes, path, table.meta().k, threads, TuneMode::OneCube);
+    let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
     let solver = solver_of(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     // (The scramble, after the warm-up cube if any.)
@@ -860,7 +863,7 @@ fn list_ok(cube: Option<&CubieCube>, list: &Solutions, metric: Metric) -> bool {
 }
 
 /// A length as `--fast`'s text names it: `18 moves`, in QTM `22q`, in ATM
-/// `14a`.
+/// `14a`, in CW `27c`.
 fn length_text(metric: Metric, length: usize) -> String {
     match metric {
         Metric::Htm => format!("{length} moves"),
@@ -891,7 +894,7 @@ fn list_batch(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
     let threads = args.threads;
     let concurrency = args.concurrency;
     let mode = TuneMode::of_concurrency(concurrency);
-    let lanes = cli::lanes(args.lanes, path, table.meta().k, threads, mode);
+    let lanes = cli::lanes(args.lanes, path, metric, threads, mode);
     log::info!(
         "{} cubes, at most {concurrency} at once (0: all), {metric}, {options:?}",
         cubes.len()
@@ -1066,7 +1069,7 @@ fn list_fast(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
     let corners = Cocsep::generate_metric(metric)?;
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
-    let lanes = cli::lanes(args.lanes, path, table.meta().k, threads, TuneMode::OneCube);
+    let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
     let solver = solver_of(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     // (The scramble, after the warm-up cube if any.)

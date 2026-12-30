@@ -169,6 +169,8 @@ const MERGE_CODES: u8 = 4;
 /// 48 threads. ~1.4 MB per lane. (24 vs 20 lanes: +3.3% at 48T, +9.7% at 1T
 /// when set, af1b296.)
 pub const DEFAULT_LANES: usize = 24;
+/// `DEFAULT_LANES` in CW (`tables::file::untuned_lanes`).
+pub const DEFAULT_LANES_CW: usize = 8;
 
 /// A search node on a lane's explicit stack (128 bytes: two cache lines).
 /// Its cubes and bounds are stored by role, moved and other side, not as

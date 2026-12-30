@@ -11,8 +11,10 @@
 //!     them for h0 too, a check of one generator against the other).
 //!     `--metric qtm` makes a quarter-turn-metric table (for `solve
 //!     --metric qtm`; its trailer's layout is `h48-qtm`), `--metric atm` an
-//!     axial-turn-metric one (`h48-atm`). (`gen generate ...` is the same.)
-//! gen stamp <path> <k> <base> [--metric qtm|atm]
+//!     axial-turn-metric one (`h48-atm`) and `--metric cw` one for clockwise
+//!     turns only (`h48-cw`, by depth-first passes for every k). (`gen
+//!     generate ...` is the same.)
+//! gen stamp <path> <k> <base> [--metric qtm|atm|cw]
 //!     Add a trailer to a table file made before trailers (in place: the
 //!     trailer goes after the data, which is never written).
 //! gen check <path> [--json]
@@ -44,7 +46,7 @@ use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
 use egg_solver::cli::{self, preflight, BadInput, Verbosity};
 use egg_solver::gen::progress;
-use egg_solver::gen::{collapse, dfs};
+use egg_solver::gen::{collapse, dfs, has_bfs};
 use egg_solver::metric::Metric;
 use egg_solver::tables::file::{self, LoadMode, LoadOptions, Trailer};
 use egg_solver::tables::{default_base_metric, distribution, h48_bytes, h48_rows, Cocsep};
@@ -81,12 +83,12 @@ enum Command {
         /// Its K (0..11).
         #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
         k: u32,
-        /// Its base (0..12).
-        #[arg(value_parser = clap::value_parser!(u8).range(0..=12))]
+        /// Its base (0..12, of a CW table 0..16).
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=16))]
         base: u8,
         /// The metric of its distances (what `gen --metric` was when it was
         /// made).
-        #[arg(long, value_name = "htm|qtm|atm", default_value = "htm", value_parser = cli::parse_metric)]
+        #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm", value_parser = cli::parse_metric)]
         metric: Metric,
     },
     /// Recompute a table's distribution and checksum and compare them with
@@ -127,16 +129,18 @@ struct GenerateArgs {
     /// h8 7.2 GiB, h11 58 GiB).
     #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
     k: u32,
-    /// The base (0..12), or `auto` for the measured best for K (and the
-    /// metric).
+    /// The base (0..12, with `--metric cw` 0..16), or `auto` for the
+    /// measured best for K (and the metric).
     #[arg(value_name = "BASE|auto", value_parser = parse_base)]
     base: Base,
     /// The metric of the distances: `htm` (any face turn is one move),
     /// `qtm` (the quarter-turn metric: a half turn is two moves) for `solve
-    /// --metric qtm`, or `atm` (the axial-turn metric: turns of two opposite
-    /// faces together are one move) for `solve --metric atm`. (A field, not `cli::MetricArgs` flattened: clap's
-    /// optional flattened `GenerateArgs` would not see its arguments.)
-    #[arg(long, value_name = "htm|qtm|atm", default_value = "htm", value_parser = cli::parse_metric)]
+    /// --metric qtm`, `atm` (the axial-turn metric: turns of two opposite
+    /// faces together are one move) for `solve --metric atm`, or `cw`
+    /// (clockwise quarter turns are the only moves) for `solve --metric cw`.
+    // (A field, not `cli::MetricArgs` flattened: clap's optional flattened
+    // `GenerateArgs` would not see its arguments.)
+    #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm", value_parser = cli::parse_metric)]
     metric: Metric,
     /// The table file to write (data, then a trailer with K, base,
     /// distribution and checksum).
@@ -155,10 +159,11 @@ struct GenerateArgs {
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     parts: u64,
     /// Generate h0 by depth-first passes (as h1..h10), not by BFS: a check
-    /// of one generator against the other.
+    /// of one generator against the other. (With `--metric cw` always.)
     #[arg(long)]
     dfs: bool,
-    /// Smaller tables to derive in the same run (BFS only: K 0 or 11).
+    /// Smaller tables to derive in the same run (BFS only: K 0 or 11, and
+    /// not with `--metric cw`).
     #[arg(value_name = "K:BASE:PATH", value_parser = parse_derived)]
     derived: Vec<(u32, u8, String)>,
     /// Skip the checks before the run: room for the files (free space, or
@@ -179,8 +184,8 @@ fn parse_base(text: &str) -> Result<Base, String> {
     match text {
         "auto" => Ok(Base::Auto),
         _ => match text.parse::<u8>() {
-            Ok(base @ 0..=12) => Ok(Base::Fixed(base)),
-            _ => Err("expected 0..12 or auto".to_string()),
+            Ok(base @ 0..=16) => Ok(Base::Fixed(base)),
+            _ => Err("expected 0..12 (0..16 with --metric cw) or auto".to_string()),
         },
     }
 }
@@ -333,12 +338,22 @@ fn main() -> ExitCode {
     cli::exit_status("gen", result)
 }
 
+/// Whether tables of `metric` can have `base`.
+fn check_base(base: u8, metric: Metric) -> anyhow::Result<()> {
+    let max = metric.max_base();
+    if base > max {
+        return Err(BadInput(format!("base {base}: at most {max} with --metric {metric}")).into());
+    }
+    Ok(())
+}
+
 fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let (k, metric) = (args.k, args.metric);
     let base = match args.base {
         Base::Auto => default_base_metric(k, metric),
         Base::Fixed(base) => base,
     };
+    check_base(base, metric)?;
     let (out, threads, parts) = (&args.out, args.threads, args.parts);
     let force_dfs = args.dfs;
     if force_dfs && k != 0 {
@@ -352,13 +367,14 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         .iter()
         .map(|(k, base, path)| (*k, *base, Some(path.clone())))
         .collect();
-    if !derived.is_empty() && k != 0 && k != 11 {
+    if !derived.is_empty() && !has_bfs(k, metric) {
         return Err(BadInput(
-            "derived tables only with the BFS generators (k 0 or 11)".to_string(),
+            "derived tables only with the BFS generators (k 0 or 11, not with --metric cw)"
+                .to_string(),
         )
         .into());
     }
-    let bfs = (k == 0 && !force_dfs) || k == 11;
+    let bfs = has_bfs(k, metric) && !force_dfs;
     if args.force {
         log::info!("preflight: skipped (--force)");
     } else {
@@ -629,6 +645,7 @@ fn drop_cache(path: &str) {
 }
 
 fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCode> {
+    check_base(base, metric)?;
     let data_bytes = h48_bytes(k);
     let flen = std::fs::metadata(path)
         .with_context(|| format!("cannot read {path}"))?

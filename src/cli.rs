@@ -55,13 +55,15 @@ impl Verbosity {
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct MetricArgs {
     /// The metric of the search: `htm` (any face turn is one move), `qtm`
-    /// (quarter-turn metric: a half turn is two moves) or `atm` (axial-turn
-    /// metric: turns of two opposite faces together are one move). A QTM
-    /// search can use any table (a QTM one bounds it best), an HTM search
-    /// an HTM or ATM one, an ATM search only an ATM one (`gen --metric atm`).
+    /// (quarter-turn metric: a half turn is two moves), `atm` (axial-turn
+    /// metric: turns of two opposite faces together are one move) or `cw`
+    /// (clockwise quarter turns are the only moves). A CW search can use any
+    /// table (a CW one bounds it best), a QTM search any but a CW one, an
+    /// HTM search an HTM or ATM one, an ATM search only an ATM one (`gen
+    /// --metric ...`).
     #[arg(
         long,
-        value_name = "htm|qtm|atm",
+        value_name = "htm|qtm|atm|cw",
         default_value = "htm",
         value_parser = parse_metric,
         display_order = 80
@@ -84,13 +86,13 @@ pub fn input_cube(text: &str) -> Result<crate::cubie::CubieCube, String> {
 /// `--metric`.
 ///
 /// # Errors
-/// If `text` is not `htm`, `qtm` or `atm`.
+/// If `text` is not `htm`, `qtm`, `atm` or `cw`.
 pub fn parse_metric(text: &str) -> Result<crate::metric::Metric, String> {
     text.parse()
 }
 
 /// A solution's length in `metric`, as printed: `18` in HTM, `22q` in QTM,
-/// `14a` in ATM.
+/// `14a` in ATM, `27c` in CW.
 #[must_use]
 pub fn length_label(metric: crate::metric::Metric, moves: &[u8]) -> String {
     length_text(metric, metric.length(moves))
@@ -522,12 +524,19 @@ fn page_report(_: usize, _: usize) -> String {
 }
 
 /// Lanes per thread for `threads` threads in `mode` on the table at `path`
-/// (of `k`): `asked`, else from its tune file (`bench tune`, see
-/// `tables::file::tune_path`), else the untuned default for `k`
+/// in `metric`: `asked`, else from its tune file (`bench tune`, see
+/// `tables::file::tune_path`), else the untuned default
 /// (`tables::file::default_lanes`). Logs where it came from.
 #[must_use]
-pub fn lanes(asked: Option<usize>, path: &str, k: u32, threads: usize, mode: TuneMode) -> usize {
-    let lanes = asked.unwrap_or_else(|| crate::tables::file::default_lanes(path, k)(threads, mode));
+pub fn lanes(
+    asked: Option<usize>,
+    path: &str,
+    metric: crate::metric::Metric,
+    threads: usize,
+    mode: TuneMode,
+) -> usize {
+    let default = crate::tables::file::default_lanes(path, metric);
+    let lanes = asked.unwrap_or_else(|| default(threads, mode));
     let source = if asked.is_some() {
         "as asked"
     } else if crate::tables::file::is_tuned(path) {

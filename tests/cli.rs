@@ -1147,6 +1147,88 @@ fn atm_metric() {
     }
 }
 
+/// `--metric cw`: `gen` makes a CW table (layout `h48-cw`; check, stamp, a
+/// base above 12), `solve` solves with clockwise quarter turns on it and on
+/// an HTM table, with the lengths marked (`(Nc)`, `metric cw`), lists
+/// solutions, and refuses the CW table for the other metrics.
+#[test]
+fn cw_metric() {
+    let gen = env!("CARGO_BIN_EXE_gen");
+    let solve = env!("CARGO_BIN_EXE_solve");
+    let table = scratch_file("h0-cw");
+    let args = ["0", "auto", &table, "-t", "4", "--metric", "cw"];
+    let out = run(gen, &args, "");
+    ok(&out);
+    let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Cw);
+    let head = format!("[gen] h0 base {base} cw: 0.03 GiB, 4 threads\n");
+    assert!(text(&out.stderr).starts_with(&head));
+    let bytes = std::fs::read(&table).unwrap();
+    let data_len = bytes.len() - 4096;
+    assert!(text(&bytes[data_len..]).contains("\nlayout h48-cw\n"));
+    let checked = ok(&run(gen, &["check", &table], ""));
+    let head = format!("{table}: h0 base {base} cw\n");
+    assert!(checked.starts_with(&head), "{checked}");
+    let stripped = scratch_file("h0-cw-stripped");
+    std::fs::write(&stripped, [&bytes[..data_len], &[0; 4096]].concat()).unwrap();
+    let base = base.to_string();
+    let args = ["stamp", &stripped, "0", &base, "--metric", "cw"];
+    ok(&run(gen, &args, ""));
+    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
+    // (Bases above 12 only for CW, and no derived tables.)
+    let refused = scratch_file("h0-cw-refused");
+    for args in [
+        &["0", "13", &refused][..],
+        &["0", "13", &refused, "--metric", "qtm"],
+        &["0", "17", &refused, "--metric", "cw"],
+        &["0", "6", &refused, "--metric", "cw", "0:6:/dev/null"],
+    ] {
+        assert_eq!(run(gen, args, "").status.code(), Some(2), "{args:?}");
+    }
+    assert!(!std::path::Path::new(&refused).exists());
+    let on = |table: &str, metric: &str, more: &[&str], cubes: &str| {
+        let args = ["--table", table, "--metric", metric, "-t", "2"];
+        run(solve, &[&args[..], more].concat(), cubes)
+    };
+    let cubes = "U D' R2\nR' F' U2\nU\n";
+    for (table, concurrency) in [(table.as_str(), "0"), (&table, "1"), (h0(), "1")] {
+        let output = ok(&on(table, "cw", &["-c", concurrency], cubes));
+        let mut rows: Vec<&str> = output.lines().collect();
+        let end = format!(" concurrency {concurrency} metric cw");
+        assert!(rows.pop().is_some_and(|total| total.ends_with(&end)));
+        rows.sort_unstable();
+        for (row, (length, solution)) in rows.iter().zip([
+            ("6", "R R U U U D (6c)"),
+            ("4", "U U F R (4c)"),
+            ("3", "U U U (3c)"),
+        ]) {
+            assert_eq!(row.split(' ').nth(2), Some(length), "{row}");
+            assert!(row.ends_with(&format!(" {solution}")), "{row}");
+        }
+        assert_eq!(rows.len(), 3);
+    }
+    let output = ok(&on(&table, "cw", &["--fast", "U D'"], ""));
+    let length = "\nlength   4c (clockwise quarter turns only; optimal, verified)\n";
+    assert!(output.contains(length), "{output}");
+    let output = ok(&on(&table, "cw", &["--fast", "--json", "U D'"], ""));
+    let report: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+    assert_eq!(
+        (&report["metric"], &report["length"]),
+        (&"cw".into(), &4.into())
+    );
+    // Lists.
+    let args = ["--max-length", "4"];
+    let (list, total) = parse_lists(&ok(&on(&table, "cw", &args, "U2 D2\n")), 1);
+    assert_eq!(list[0].0[2..5], ["1", "4", "4"]);
+    assert!(total.ends_with(" metric cw"), "{total}");
+    let out = on(&table, "cw", &["--max-length", "61"], "U\n");
+    assert_eq!(out.status.code(), Some(2));
+    for metric in ["htm", "qtm", "atm"] {
+        let out = on(&table, metric, &[], cubes);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(text(&out.stderr).contains("use --metric cw"));
+    }
+}
+
 /// The lists of `solve`'s text output with `--all-optimal`, `--plus` or
 /// `--max-length`: per cube (in input order) its `solutions` line's words,
 /// its `truncated` or `stopped` line's (if any) and its solutions as

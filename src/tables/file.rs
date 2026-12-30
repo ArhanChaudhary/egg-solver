@@ -723,9 +723,17 @@ pub fn save_tuned_lanes(table: &str, best: &[(TuneMode, usize, usize)]) -> std::
 /// (Until then: 40 lanes up to h8 and 32 for h9 and h10, from `bench
 /// stream`'s search, where 40 lanes were up to 10% faster than 24 on h7:
 /// its lanes are smaller than the work-sharing mode's.)
+///
+/// In CW `lanes::DEFAULT_LANES_CW`, 8: a lane has up to six loads under way
+/// there. On h7, `-c 1`, seconds per cube with 4, 8, 16, 24 lanes: 0.341,
+/// 0.334, 0.359, 0.367 on Zen 5 (16 threads, 20 random cubes), 2.04, 2.25,
+/// 2.40, 2.30 on a Xeon X5650 (24 threads, 6 cubes).
 #[must_use]
-pub fn untuned_lanes(_k: u32) -> usize {
-    crate::lanes::DEFAULT_LANES
+pub fn untuned_lanes(metric: Metric) -> usize {
+    match metric {
+        Metric::Cw => crate::lanes::DEFAULT_LANES_CW,
+        _ => crate::lanes::DEFAULT_LANES,
+    }
 }
 
 /// Lanes per thread of `bench stream` (independent cubes, one per lane)
@@ -737,12 +745,13 @@ pub fn untuned_lanes(_k: u32) -> usize {
 /// 29.10); h6 equal (+4.5% at 1T, -1 to -5% at 8 threads). h11 keeps
 /// `lanes::DEFAULT_LANES`, 24 (tuned at 1 and 48 threads; 40 is 3.4%
 /// slower at 8 threads, 197.9 -> 191.2). h9 and h10 (no RAM for them
-/// then) get 32, in between.
+/// then) get 32, in between. (In CW as `untuned_lanes`.)
 #[must_use]
-pub fn untuned_stream_lanes(k: u32) -> usize {
-    match k {
-        0..=8 => 40,
-        9 | 10 => 32,
+pub fn untuned_stream_lanes(k: u32, metric: Metric) -> usize {
+    match (metric, k) {
+        (Metric::Cw, _) => crate::lanes::DEFAULT_LANES_CW,
+        (_, 0..=8) => 40,
+        (_, 9 | 10) => 32,
         _ => crate::lanes::DEFAULT_LANES,
     }
 }
@@ -793,8 +802,8 @@ pub fn is_tuned(path: &str) -> bool {
 /// The default lanes per thread for `threads` threads in `mode` on the
 /// table at `path`: from `<path>.tune` (`bench tune`: the entry of the
 /// mode, or else of the batch mode, at the nearest thread count), else
-/// `untuned_lanes(k)`.
-pub fn default_lanes(path: &str, k: u32) -> impl Fn(usize, TuneMode) -> usize {
+/// `untuned_lanes(metric)`.
+pub fn default_lanes(path: &str, metric: Metric) -> impl Fn(usize, TuneMode) -> usize {
     let text = std::fs::read_to_string(tune_path(path)).unwrap_or_default();
     let batch = tuned_entries(&text, TuneMode::Batch);
     let one = tuned_entries(&text, TuneMode::OneCube);
@@ -805,13 +814,14 @@ pub fn default_lanes(path: &str, k: u32) -> impl Fn(usize, TuneMode) -> usize {
         };
         of_mode
             .or_else(|| nearest_lanes(&batch, threads))
-            .unwrap_or_else(|| untuned_lanes(k))
+            .unwrap_or_else(|| untuned_lanes(metric))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{nearest_lanes, tuned_entries, TuneMode, TUNE_HEADER};
+    use crate::metric::Metric;
 
     /// A tune file: the entries of each mode; lines of other kinds and the
     /// files of the previous `bench tune` (no header) are not used.
@@ -860,9 +870,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("egg-solver-tune-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let table = dir.join("h0").to_str().unwrap().to_string();
-        let untuned = super::untuned_lanes(0);
+        let untuned = super::untuned_lanes(Metric::Htm);
         assert!(!super::is_tuned(&table));
-        assert_eq!(super::default_lanes(&table, 0)(8, TuneMode::Batch), untuned);
+        assert_eq!(
+            super::default_lanes(&table, Metric::Htm)(8, TuneMode::Batch),
+            untuned
+        );
         let best = [
             (TuneMode::Batch, 1, 12),
             (TuneMode::Batch, 8, 16),
@@ -871,17 +884,23 @@ mod tests {
         let saved = super::save_tuned_lanes(&table, &best).unwrap();
         assert_eq!(saved, format!("{table}.tune"));
         assert!(super::is_tuned(&table));
-        let lanes = super::default_lanes(&table, 0);
+        let lanes = super::default_lanes(&table, Metric::Htm);
         assert_eq!(lanes(1, TuneMode::Batch), 12);
         assert_eq!(lanes(6, TuneMode::Batch), 16);
         assert_eq!(lanes(1, TuneMode::OneCube), 20);
         // Only batch entries: for both modes.
         super::save_tuned_lanes(&table, &best[..2]).unwrap();
-        assert_eq!(super::default_lanes(&table, 0)(8, TuneMode::OneCube), 16);
+        assert_eq!(
+            super::default_lanes(&table, Metric::Htm)(8, TuneMode::OneCube),
+            16
+        );
         // A file of the previous `bench tune`.
         std::fs::write(&saved, "1 48\n8 48\n").unwrap();
         assert!(!super::is_tuned(&table));
-        assert_eq!(super::default_lanes(&table, 0)(8, TuneMode::Batch), untuned);
+        assert_eq!(
+            super::default_lanes(&table, Metric::Htm)(8, TuneMode::Batch),
+            untuned
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
