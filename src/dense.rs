@@ -449,7 +449,8 @@ mod tests {
         }
     }
 
-    /// The index of a cube is that of its h11 entry, and of the table.
+    /// The indices of a cube, one for each self-symmetry of its corners, are
+    /// those of its h11 entries, and of the table.
     #[test]
     fn indices_of_cubes_and_entries() {
         let corners = Cocsep::generate().unwrap();
@@ -457,20 +458,29 @@ mod tests {
         for k in 0..=MAX_K {
             let shape = Shape::new(k);
             let end = (h48_bytes(k) / 64) << LINE_SHIFT;
-            for _ in 0..500 {
-                let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
-                let mut first = None;
+            let mut variants = 0;
+            for i in 0..1000 {
+                let mut cube = Cube::from_cubie(&CubieCube::random(&mut rng));
+                if i % 2 == 1 {
+                    // (Near solved, more corners have symmetries.)
+                    cube = (0..i % 8).fold(Cube::solved(), |cube, _| {
+                        moves::apply(cube, rng.below_usize(moves::N_MOVES))
+                    });
+                }
                 for_each_entry(&corners, cube, |entry, sym, self_sym| {
                     let index = shape.index_of_key(entry);
                     assert!(index < end);
+                    let class = split_index(entry, 11).0;
+                    let edges = cube.transform_edges(sym);
+                    assert_eq!(index, shape.index(edges, self_sym, class));
                     if self_sym == 0 {
-                        let class = split_index(entry, 11).0;
-                        first = Some((index, shape.index(cube, sym, class)));
+                        assert_eq!(index, shape.index(cube, sym, class));
+                    } else {
+                        variants += 1;
                     }
                 });
-                let (index, of_cube) = first.unwrap();
-                assert_eq!(index, of_cube);
             }
+            assert!(variants > 100, "{variants}");
         }
     }
 

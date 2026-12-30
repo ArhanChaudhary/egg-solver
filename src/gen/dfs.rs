@@ -624,13 +624,22 @@ impl Run<'_, '_> {
             return;
         }
         // SAFETY: classes are below N_CLASSES.
-        if unsafe { *self.corners.self_symmetries.get_unchecked(class) } == 1 {
-            let sym = packed_sym_to_rep(d);
+        let mut syms = unsafe { *self.corners.self_symmetries.get_unchecked(class) };
+        let sym = packed_sym_to_rep(d);
+        if syms == 1 {
             marker.push(if DENSE {
                 self.dense_shape.index(c, sym, class)
             } else {
                 index_sym(c, sym, class, self.index_shape)
             });
+        } else if DENSE {
+            // (As `for_each_entry`, without the entries of h11.)
+            let edges = c.transform_edges(sym);
+            while syms != 0 {
+                let sym = syms.trailing_zeros() as usize;
+                syms ^= syms.isolate_lowest_one();
+                marker.push(self.dense_shape.index(edges, sym, class));
+            }
         } else {
             for_each_entry(self.corners, c, |e, _, _| {
                 marker.push(self.index_of_entry::<DENSE>(e));
