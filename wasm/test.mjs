@@ -16,7 +16,8 @@
 // permutation's parity (known: R U R' U' 4q, the checkerboard 12q); an HTM
 // solve on the QTM table is refused, and the QTM table exports and loads back
 // as one. The axial-turn metric the same way, on an ATM h0: no longer than
-// HTM, and refused on an HTM table. And all solutions up to a length (`solveAll`): the known lists of
+// HTM, and refused on an HTM table. Clockwise turns only the same way, on a
+// CW h0 and on other tables. And all solutions up to a length (`solveAll`): the known lists of
 // the 6-half-turn checkerboard (6 optimal solutions, 12 more of 8 moves),
 // each solution replayed, in order and once; the limits and the cap
 // (`truncated`); QTM lengths; what no search reaches is refused. A list is
@@ -281,6 +282,25 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     atmOnHtm = true;
   }
   if (!atmOnHtm) fail(`${name}: an ATM solve on an HTM table was accepted`);
+  // Clockwise turns only (scrambles whose solutions are not too long).
+  const clockwise = (moves) => moves === '' || moves.split(' ').every((m) => m.length === 1);
+  const cwScrambles = [["U'", 1], ['U', 3], ["R' F' L' U' R' B' D2 L'", undefined], ['U2 D2 R2 L2', 8], ["U' R' F2 L'", undefined]];
+  const cwOnHtm = cwScrambles.map(([s]) => solver.solve(s, { metric: 'cw' }));
+  const cwTable = await solver.generateTable(0, 0, { metric: 'cw' });
+  if (cwTable.metric !== 'cw') fail(`${name}: generated a ${cwTable.metric} table`);
+  const cwMany = solver.solveMany(cwScrambles.map(([s]) => s), { lanes: 4 });
+  cwScrambles.forEach(([scramble, want], i) => {
+    const { moves, length, metric } = solver.solve(scramble);
+    if (metric !== 'cw' || !clockwise(moves) || length !== moves.split(' ').length) fail(`${name}: ${scramble}: ${moves} is not ${length}c (${metric})`);
+    if (length !== cwMany[i].length || length !== cwOnHtm[i].length) fail(`${name}: ${scramble}: ${length}c / ${cwMany[i].length}c / ${cwOnHtm[i].length}c`);
+    if (want !== undefined && length !== want) fail(`${name}: ${scramble}: ${length}c, not ${want}c`);
+    if (solver.solve(`${scramble} ${moves}`).length !== 0) fail(`${name}: ${moves} does not solve ${scramble}`);
+  });
+  const turns = solver.solveAll("U2 D2");
+  replays('U2 D2', turns, { metric: 'cw' });
+  if (turns.count !== 1 || turns.optimal !== 4 || turns.metric !== 'cw' || turns.solutions[0].moves !== 'U U D D') {
+    fail(`${name}: solveAll in CW: ${JSON.stringify(turns)}`);
+  }
   solver.close();
   console.log(`wasm test: ${name} (${solver.threads} thread(s)) ok in ${((performance.now() - start) / 1000).toFixed(1)} s`);
 }

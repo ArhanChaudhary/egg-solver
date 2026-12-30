@@ -87,10 +87,11 @@
   <button id="solve" class="primary" disabled>Solve</button>
 </form>
 <div class="options">
-  <select id="metric" aria-label="How moves are counted" title="How moves are counted: a half turn such as U2 is one move, or two quarter turns; in the axial-turn metric opposite faces turned together, such as U D', are one move">
+  <select id="metric" aria-label="How moves are counted" title="How moves are counted: a half turn such as U2 is one move, or two quarter turns; in the axial-turn metric opposite faces turned together, such as U D', are one move; with clockwise turns only, U' takes three turns, U U U">
     <option value="htm">Half-turn metric</option>
     <option value="qtm">Quarter-turn metric</option>
     <option value="atm">Axial-turn metric</option>
+    <option value="cw">Clockwise turns only</option>
   </select>
   <select id="find" aria-label="Which solutions to find" title="Which solutions to find: the shortest is not always the easiest to turn">
     <option value="one">One shortest solution</option>
@@ -145,6 +146,7 @@ const TEXT = {
     htm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
     qtm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 quarter turns longer']],
     atm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 axial turn longer'], ['2', 'All up to 2 axial turns longer']],
+    cw: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 turns longer']],
   },
   net: 'The cube unfolded: pick a colour below, then click or drag over stickers to paint them', // 25
   palette: 'Colours to paint with', // 26
@@ -174,7 +176,7 @@ const TEXT = {
   countOf: '{colour} is on {count}', // 42
   failed: 'Something went wrong: {message}', // 43
   // 44: [one, several]
-  lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'], atm: ['{count} axial turn', '{count} axial turns'] },
+  lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'], atm: ['{count} axial turn', '{count} axial turns'], cw: ['{count} clockwise turn', '{count} clockwise turns'] },
   one: '{length} · shortest possible · {time}', // 45
   onlyOne: '{length} · shortest possible', // 46
   shortestOf: 'Solution {number} of {total} · {length} · shortest possible', // 47
@@ -216,13 +218,13 @@ const remember = (name, value) => {
   } catch { /* (for this visit only) */ }
 };
 // 'htm': every turn is one move; 'qtm': a half turn is two; 'atm': turns of two opposite faces
-// together are one (each has tables of its own).
-const METRICS = ['htm', 'qtm', 'atm'];
+// together are one; 'cw': clockwise quarter turns are the only moves (each has tables of its own).
+const METRICS = ['htm', 'qtm', 'atm', 'cw'];
 let metric = saved('egg-solver-metric', METRICS);
 $('metric').value = metric;
 // 'one' shortest solution, or every solution of up to that many moves more than the shortest.
-// In quarter turns all solutions of a cube are odd or all are even, so the next longer ones
-// are 2 longer: 1 more would list nothing new, and is not offered there.
+// In quarter turns ('qtm', 'cw') all solutions of a cube are odd or all are even, so the next
+// longer ones are 2 longer: 1 more would list nothing new, and is not offered there.
 const FIND = TEXT.find;
 /** Offer the metric's choices, with `wanted` chosen (or what stands for it in this metric). */
 const offerFinds = (wanted) => {
@@ -247,8 +249,8 @@ const bar = (share) => {
  * most promising jobs go first). So the bar is the time so far against the time so far plus
  * what is likely left: the rest of the current length (lists run every length to its end;
  * one solution, up to where solutions are usually found), and the lengths after it up to the
- * usual length of a random cube (18 moves, 21 quarter turns, 14 axial turns), when the cube is
- * not past it.
+ * usual length of a random cube (18 moves, 21 quarter turns, 14 axial turns, 27 clockwise
+ * turns), when the cube is not past it.
  * Each length's time is measured as it goes (time so far over the share of jobs taken), and
  * the next one is estimated from the last two. The bar never goes back, and it is full when
  * the search ends.
@@ -258,7 +260,7 @@ class SearchBar {
   constructor(list, metric, stale) {
     this.list = list;
     // (In quarter turns, lengths go up by two: a cube's solutions are all odd or all even.)
-    this.step = metric === 'qtm' ? 2 : 1;
+    this.step = metric === 'qtm' || metric === 'cw' ? 2 : 1;
     this.usual = SEARCH.usual[metric] ?? SEARCH.usual.htm;
     this.start = performance.now();
     this.lengths = []; // { target, began, ended }
@@ -343,9 +345,10 @@ class SearchBar {
  * each length took about 14 times as long as the one before in moves (11 pairs), and about
  * 300 times in quarter turns (two lengths: four cubes); `found`: the share of jobs after which
  * the length with the solution had it, for 18 cubes (12 in moves, 6 in quarter turns). In axial
- * turns a length has about 28 times the positions of the one before (counted natively). */
+ * turns a length has about 28 times the positions of the one before, and two more clockwise
+ * turns give about 29 times as many (counted natively). */
 const SEARCH = {
-  usual: { htm: { length: 18, growth: 14 }, qtm: { length: 21, growth: 300 }, atm: { length: 14, growth: 28 } },
+  usual: { htm: { length: 18, growth: 14 }, qtm: { length: 21, growth: 300 }, atm: { length: 14, growth: 28 }, cw: { length: 27, growth: 29 } },
   found: [0.01, 0.01, 0.02, 0.03, 0.03, 0.04, 0.05, 0.05, 0.06, 0.06, 0.07, 0.08, 0.1, 0.11, 0.13, 0.3, 0.66, 0.68],
 };
 
@@ -353,12 +356,14 @@ const SEARCH = {
 // Laptops and desktops get h4 of base 8 (464 MiB, about ten seconds to make); phones, tablets
 // and devices with little memory h3 (232 MiB). One that cannot be made falls back to a smaller
 // one. The quarter-turn tables have base 10 and take about a minute and a half to make, whatever
-// their size; the axial-turn ones have base 6 and take about as long as the h4 of base 8. A made table is kept in IndexedDB, so later visits load it in about a second.
+// their size; the axial-turn ones (base 6) and the clockwise ones (base 12) take about as long as
+// the h4 of base 8. (Clockwise base 13 takes 41 s instead of 8, and solves in about 0.6 of the
+// time.) A made table is kept in IndexedDB, so later visits load it in about a second.
 const KINDS = {
-  '4:8': { htm: { k: 4, base: 8 }, qtm: { k: 4, base: 10 }, atm: { k: 4, base: 6 } },
-  3: { htm: { k: 3, base: 0 }, qtm: { k: 3, base: 10 }, atm: { k: 3, base: 6 } },
-  2: { htm: { k: 2, base: 0 }, qtm: { k: 2, base: 10 }, atm: { k: 2, base: 6 } },
-  0: { htm: { k: 0, base: 0 }, qtm: { k: 0, base: 0 }, atm: { k: 0, base: 0 } },
+  '4:8': { htm: { k: 4, base: 8 }, qtm: { k: 4, base: 10 }, atm: { k: 4, base: 6 }, cw: { k: 4, base: 12 } },
+  3: { htm: { k: 3, base: 0 }, qtm: { k: 3, base: 10 }, atm: { k: 3, base: 6 }, cw: { k: 3, base: 12 } },
+  2: { htm: { k: 2, base: 0 }, qtm: { k: 2, base: 10 }, atm: { k: 2, base: 6 }, cw: { k: 2, base: 12 } },
+  0: { htm: { k: 0, base: 0 }, qtm: { k: 0, base: 0 }, atm: { k: 0, base: 0 }, cw: { k: 0, base: 0 } },
 };
 const SMALLER = { '4:8': '3', 3: '2', 2: '0' };
 // (iPadOS Safari says it is a Mac.)
