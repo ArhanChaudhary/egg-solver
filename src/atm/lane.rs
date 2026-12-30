@@ -1,160 +1,374 @@
 //! One lane of the interleaved search: the depth-first search of a job, a
-//! visit at a time. A visit reads the table entries that the last one
-//! prefetched and prefetches the next ones, one for each axis with moves
-//! left to look up; between two visits the thread runs its other lanes.
+//! visit at a time. A visit takes in the values of the lookups that the last
+//! one asked for and asks for the next ones, one for each axis with moves
+//! left to look up.
 //!
 //! A node looks its children up before the search goes into any of them.
 //! In each axis it first looks up the three parity classes on the side that
 //! is not moved (four children per lookup), then the moves left one by one,
-//! until none is left or a bound prunes the axis.
+//! until none is left or a bound prunes the axis. All axes are at the same
+//! step of this: sets of moves and values are words with a 16-bit field per
+//! axis, one operation on a word does the step of every axis, and the two
+//! kinds of steps run the same code.
+//!
+//! The lanes of a group ask for lookups in a list (`Batch`). Once all of
+//! them have been visited, a loop over the list computes the indices and
+//! prefetches the entries, and another one reads them before the next
+//! visits. So the long chains of the index computation overlap, whatever the
+//! branches of the visits do.
+//!
+//! A job moves one side only: after a move on it, it has at most 30 moves,
+//! while the other side has at least 36 (`super::choose_side`).
 
 use super::moves::{
-    apply, axis_moves, premove_inverse, ALL_MOVES, AXES, AXIS_MOVES, AXIS_OF, CLASSES, CLASS_MOVES,
-    N_MOVES, PER_AXIS,
+    premove_inverse, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, N_MOVES, PER_AXIS,
 };
-use super::{choose_side, last_move, solution, ALLOWED_AFTER, CLASS_MOVE, NORMAL, NO_AXIS};
+use super::{choose_side, last_move, moves, solution, ALLOWED_AFTER, CLASS_MOVE, NORMAL, NO_AXIS};
 use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
-use crate::simd::Cube;
+use crate::simd::{Aligned32, Cube, AXIS_TURNS};
 use crate::solver::{Solver, MAX_TARGET};
 use crate::symstart::SymFilter;
+use std::hint::select_unpredictable;
 
 /// The deepest a lane's stack gets (a node with one move left is searched
 /// on the spot).
 const MAX_NODES: usize = MAX_TARGET as usize;
+const _: () = assert!(MAX_NODES <= 32, "a bit each in `Lane::open_nodes`");
 
 /// The fewest moves left at a node that is split for another lane.
 const SPLIT_REMAINING: u8 = 4;
 
-/// Bits of a node's `classes`, by axis.
-const CLASS_BITS: usize = 4;
+/// The 16-bit fields of a word, one per axis: 1 in each, and the top bit of
+/// each. Values are below the top bit, and moves are the 15 bits below it.
+const ONES: u64 = 0x0001_0001_0001;
+const TOPS: u64 = 0x8000 * ONES;
+const FIELD: usize = 16;
+
+/// All moves of the axes whose top bit is set in `tops`.
+#[inline(always)]
+const fn whole_axes(tops: u64) -> u64 {
+    tops - (tops >> 15)
+}
+
+/// A set of moves (a bit each, `PER_AXIS` per axis) as a word of fields.
+const fn to_fields(moves: u64) -> u64 {
+    let mut fields = 0;
+    let mut axis = 0;
+    while axis < AXES {
+        fields |= (moves >> (PER_AXIS * axis) & moves::AXIS_MOVES) << (FIELD * axis);
+        axis += 1;
+    }
+    fields
+}
+
+/// The move of a bit of a word of fields.
+#[inline(always)]
+#[expect(clippy::cast_possible_truncation, reason = "a move")]
+const fn move_of(bit: usize) -> u8 {
+    (bit - bit / FIELD) as u8
+}
+
+/// The last step of a node, which looks up moves. (The others look up the
+/// class of their number: class 0 needs no lookup.)
+const MOVES: usize = 0;
+const _: () = assert!(CLASSES == 4);
 
 /// A node of the path of a lane.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Node {
-    /// The cube and its inverse.
+    /// The side that is not moved and the one that is.
     cubes: [Cube; 2],
-    /// Moves of `side` that are not looked up yet.
+    /// Moves that are not looked up yet.
     todo: u64,
     /// Moves whose bounds allow a solution, not searched yet.
     open: u64,
-    /// The classes (`CLASS_BITS` per axis) not looked up yet.
-    classes: u16,
+    /// The values of each step last taken in: for a class, the other side's
+    /// bounds of its children (a field per axis).
+    values: [u64; CLASSES],
+    /// That of the children of class 0, which is the node's own.
+    other_bound: u8,
+    /// The step whose lookups are next (`MOVES`, or a class).
+    step: u8,
     /// Moves left to the target.
     remaining: u8,
-    /// The side moved here.
-    side: u8,
-    /// The axis last turned on each side.
-    last: [u8; 2],
-    /// The move that led here (on the parent's side).
+    /// The move that led here.
     mv: u8,
-    /// The largest bound of a child, by axis.
-    learned: [u8; AXES],
-    /// The other side's bounds of the children, by axis and class.
-    other_bounds: [[u8; CLASSES]; AXES],
-    /// The moved side's bounds of the `open` children, by move.
-    moved_bounds: [u8; N_MOVES],
 }
-const _: () = assert!(size_of::<Node>() == 192);
+const _: () = assert!(size_of::<Node>() == 128);
+
+/// The moves allowed after a move on each axis (3: none yet) if the other
+/// side's bound is as large as the moves left (0: then without half turns) or
+/// not (1).
+static ALLOWED: [[u64; 2]; AXES + 1] = {
+    let mut table = [[0; 2]; AXES + 1];
+    let mut last = 0;
+    while last <= AXES {
+        table[last][0] = to_fields(ALLOWED_AFTER[last] & !moves::HALF_TURNS);
+        table[last][1] = to_fields(ALLOWED_AFTER[last]);
+        last += 1;
+    }
+    table
+};
 
 impl Node {
-    fn new(cubes: [Cube; 2], bounds: [u8; 2], last: [u8; 2], remaining: u8, mv: u8) -> Node {
-        let (side, todo) = choose_side(last, bounds, remaining);
-        #[expect(clippy::cast_possible_truncation, reason = "0 or 1")]
-        let side_byte = side as u8;
+    fn new(cubes: [Cube; 2]) -> Node {
         Node {
             cubes,
-            // (The last move is tried on the spot: `last_move`.)
-            todo: if remaining > 1 { todo } else { 0 },
+            todo: 0,
             open: 0,
-            // (Classes 1 to 3; class 0 keeps the other side's bound.)
-            classes: 0xEEE,
-            remaining,
-            side: side_byte,
-            last,
-            mv,
-            learned: [0; AXES],
-            other_bounds: [[bounds[1 - side], 0, 0, 0]; AXES],
-            moved_bounds: [0; N_MOVES],
+            values: [0; CLASSES],
+            other_bound: 0,
+            step: 1,
+            remaining: 0,
+            mv: 0,
         }
     }
 
-    /// A child by a move of `axis` is at least `value` moves from solved:
-    /// prune the moves of the axis, and of the others, that this rules out.
+    /// Make this the node of `cubes`, which are set, after a move `mv` of
+    /// axis `last`. `other_bound`: that of the side that is not moved.
     #[inline(always)]
-    fn note(&mut self, axis: usize, value: u8) {
-        self.learned[axis] = self.learned[axis].max(value);
-        if value > self.remaining {
-            let pruned = if value > self.remaining + 1 {
-                ALL_MOVES
-            } else {
-                axis_moves(axis)
+    fn enter(&mut self, last: usize, other_bound: u8, remaining: u8, mv: u8) {
+        let loose = usize::from(other_bound < remaining);
+        self.todo = ALLOWED[last & 3][loose];
+        self.open = 0;
+        self.other_bound = other_bound;
+        self.step = 1;
+        self.remaining = remaining;
+        self.mv = mv;
+    }
+}
+
+/// Lanes of a `Batch`.
+const GROUP: u8 = 8;
+const LANES: usize = GROUP as usize;
+
+/// The lookups of a visit have a slot per axis (and one to spare).
+const SLOTS: usize = AXES + 1;
+
+/// See `pool::Lane::Batch`.
+pub(crate) struct Batch {
+    /// Those of the last round and those of this one.
+    made: Box<Lookups>,
+    asked: Box<Lookups>,
+    operands: Box<Operands>,
+}
+
+/// The lookups that the visits of a round ask for.
+struct Lookups {
+    /// Visits so far.
+    visits: u8,
+    /// The slots with a lookup (`SLOTS` per visit), and room for a whole
+    /// word after them.
+    slots: [u8; SLOTS * (LANES + 1)],
+    n_slots: usize,
+    /// By slot: the lookup is of the cube composed of these `Operands`.
+    left: [[u8; SLOTS]; LANES],
+    right: [[u8; SLOTS]; LANES],
+    /// By slot: the table entry (one of the table's in every slot) and the
+    /// corner bound.
+    indices: [[u64; SLOTS]; LANES],
+    corner_bounds: [[u8; SLOTS]; LANES],
+    /// The bits of the axes with a lookup, and the values (0 for the other
+    /// axes) once read.
+    axes: [u64; LANES],
+    values: [u64; LANES],
+}
+
+impl Lookups {
+    const EMPTY: Lookups = Lookups {
+        visits: 0,
+        slots: [0; SLOTS * (LANES + 1)],
+        n_slots: 0,
+        left: [[0; SLOTS]; LANES],
+        right: [[0; SLOTS]; LANES],
+        indices: [[0; SLOTS]; LANES],
+        corner_bounds: [[0; SLOTS]; LANES],
+        axes: [0; LANES],
+        values: [0; LANES],
+    };
+
+    /// Compute the indices and prefetch the entries.
+    #[inline(always)]
+    fn make(&mut self, solver: &Solver, operands: &Operands) {
+        for &slot in self.slots.iter().take(self.n_slots) {
+            let (visit, axis) = (usize::from(slot) / SLOTS % LANES, usize::from(slot) % SLOTS);
+            let [left, right] =
+                [&self.left, &self.right].map(|side| operands.0[usize::from(side[visit][axis])]);
+            let (index, corner_bound) = solver.index(left.compose(right));
+            solver.prefetch(index);
+            self.indices[visit][axis] = index;
+            self.corner_bounds[visit][axis] = corner_bound;
+        }
+    }
+
+    /// Read the entries.
+    #[inline(always)]
+    fn read(&mut self, solver: &Solver) {
+        for visit in 0..usize::from(self.visits.min(GROUP)) {
+            let value = |axis: usize| {
+                let (index, corner_bound) =
+                    (self.indices[visit][axis], self.corner_bounds[visit][axis]);
+                u64::from(solver.value(index, corner_bound)) << (FIELD * axis)
             };
-            self.todo &= !pruned;
-            self.open &= !pruned;
+            self.values[visit] = (value(0) | value(1) | value(2)) & self.axes[visit];
         }
     }
 }
 
-/// What a pending lookup is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Asked {
-    Nothing,
-    /// The moved side's cube of the child by this move.
-    Move(u8),
-    /// The other side's cube of the children of a class of moves.
-    Class(u8),
+/// The cubes that lookups are composed of: the moves by their bits,
+/// `NO_TURN`, the turns of classes (`CLASS_TURNS`), and the cubes of the
+/// round's visits (`CUBES`).
+struct Operands([Cube; 256]);
+
+const NO_TURN: u8 = 63;
+/// The inverse of a move of each class (1 to 3) and axis: number
+/// `4 * class + axis` from here.
+const CLASS_TURNS: u8 = 64;
+/// Two per visit: `GROUP` first ones, then the second ones.
+const CUBES: u8 = 128;
+const _: () = assert!(GROUP.is_power_of_two() && GROUP <= 64 && SLOTS == 4);
+
+static MOVE_TURNS: [Aligned32; FIELD * AXES] = {
+    let mut turns = [Aligned32([0; 32]); FIELD * AXES];
+    let mut mv = 0;
+    while mv < N_MOVES {
+        turns[mv + mv / PER_AXIS] = AXIS_TURNS[mv];
+        mv += 1;
+    }
+    turns
+};
+
+impl Default for Batch {
+    fn default() -> Batch {
+        let mut operands = Box::new(Operands([Cube::solved(); 256]));
+        for (to, turn) in operands.0.iter_mut().zip(&MOVE_TURNS) {
+            *to = Cube::from_aligned(turn);
+        }
+        for class in 1..CLASSES {
+            for axis in 0..AXES {
+                let mv = PER_AXIS * axis + CLASS_MOVE[class];
+                operands.0[usize::from(CLASS_TURNS) + 4 * class + axis] =
+                    moves::cube_of(usize::from(INVERSE[mv]));
+            }
+        }
+        Batch {
+            made: Box::new(Lookups::EMPTY),
+            asked: Box::new(Lookups::EMPTY),
+            operands,
+        }
+    }
 }
 
-/// A table entry prefetched for the next visit.
-#[derive(Clone, Copy)]
-struct Lookup {
-    index: u64,
-    corner_bound: u8,
-    asked: Asked,
-}
+/// The moves of each class, in every axis.
+static CLASS_FIELDS: [u64; CLASSES] = {
+    let mut fields = [0; CLASSES];
+    let mut class = 0;
+    while class < CLASSES {
+        fields[class] = CLASS_MOVES[class] * ONES;
+        class += 1;
+    }
+    fields
+};
 
-const NO_LOOKUP: Lookup = Lookup {
-    index: 0,
-    corner_bound: 0,
-    asked: Asked::Nothing,
+/// The class of each move, by its bit.
+static CLASS_OF_BIT: [u8; FIELD * AXES] = {
+    let mut classes = [0; FIELD * AXES];
+    let mut mv = 0;
+    while mv < N_MOVES {
+        #[expect(clippy::cast_possible_truncation, reason = "a class")]
+        let class = moves::class_of(mv % PER_AXIS) as u8;
+        classes[mv + mv / PER_AXIS] = class;
+        mv += 1;
+    }
+    classes
+};
+
+/// The axes of each set of axes (a bit each), in order, as the bytes of a
+/// word, and their number in its last byte.
+static AXIS_LISTS: [u32; 8] = {
+    let mut lists = [0; 8];
+    let mut set = 0;
+    while set < 8 {
+        let (mut len, mut axis) = (0, 0);
+        while axis < 3 {
+            if set >> axis & 1 == 1 {
+                lists[set] |= axis << (8 * len);
+                len += 1;
+            }
+            axis += 1;
+        }
+        lists[set] |= len << 24;
+        set += 1;
+    }
+    lists
+};
+
+/// What an evaluated child adds to its job's statistic, by its bound: 16
+/// times as much for each move closer to solved (as far as sums fit). (0: an
+/// axis without a lookup.)
+static WEIGHTS: [u64; 16] = {
+    let mut weights = [0; 16];
+    let mut value = 1;
+    while value < 16 {
+        let clamped = if value < 3 {
+            3
+        } else if value > 14 {
+            14
+        } else {
+            value
+        };
+        weights[value] = 1 << (4 * (14 - clamped));
+        value += 1;
+    }
+    weights
 };
 
 /// A part of a lane's search for another lane: the path to a node, whose
 /// `open` moves are the part.
 pub(crate) struct Piece {
     nodes: Vec<Node>,
+    side: u8,
     prefix: [u8; MAX_JOB_LEN],
     prefix_len: u8,
+}
+
+/// Where a lane's search is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The bounds of the job's root are to be looked up.
+    Root,
+    RootAsked,
+    Search,
 }
 
 /// See the module docs.
+#[repr(C, align(64))]
 pub(crate) struct Lane {
-    /// One per axis (at the root of a job: one per side).
-    lookups: [Lookup; AXES],
+    /// The moves whose bounds were asked for (0: none).
+    asked: u64,
+    /// The number of that visit in its round.
+    visit: u8,
     depth: usize,
-    /// The root of the job is being looked up.
-    at_root: bool,
+    /// The nodes of the path with `open` moves, a bit each. (The last one's
+    /// is set when all of its children are looked up.)
+    open_nodes: u32,
+    phase: Phase,
+    /// The side moved.
+    side: u8,
+    prefix_len: u8,
     /// The job's moves (on the cube).
     prefix: [u8; MAX_JOB_LEN],
-    prefix_len: u8,
-    /// (The statistic: `weight`.)
+    /// (The statistic: `WEIGHTS`.)
     outcome: Outcome,
     nodes: [Node; MAX_NODES],
-}
-
-/// What an evaluated child of bound `value` adds to its job's statistic: 16
-/// times as much for each move closer to solved (as far as sums fit).
-#[inline(always)]
-fn weight(value: u8) -> u64 {
-    1 << (4 * (14 - u32::from(value.clamp(3, 14))))
 }
 
 impl pool::Lane for Lane {
     const JOB_LEN: usize = 3;
     type Piece = Piece;
-    const GROUP: usize = 64;
-    type Batch = ();
+    const GROUP: usize = LANES;
+    type Batch = Batch;
 
     fn sides(cube: Cube) -> [Cube; 2] {
         [cube, cube.inverse()]
@@ -174,15 +388,17 @@ impl pool::Lane for Lane {
     }
 
     fn new() -> Lane {
-        let solved = [Cube::solved(); 2];
         Lane {
-            lookups: [NO_LOOKUP; AXES],
+            asked: 0,
+            visit: 0,
             depth: 0,
-            at_root: false,
+            open_nodes: 0,
+            phase: Phase::Search,
+            side: 0,
             prefix: [0; MAX_JOB_LEN],
             prefix_len: 0,
             outcome: Outcome::default(),
-            nodes: [Node::new(solved, [0; 2], [NO_AXIS; 2], 1, 0); MAX_NODES],
+            nodes: [Node::new([Cube::solved(); 2]); MAX_NODES],
         }
     }
 
@@ -191,7 +407,7 @@ impl pool::Lane for Lane {
     /// root, if known. (The job is searched from the next visit on.)
     fn start(
         &mut self,
-        solver: &Solver,
+        _: &Solver,
         root: [Cube; 2],
         prefix: &[u8],
         target: u8,
@@ -200,54 +416,52 @@ impl pool::Lane for Lane {
         let mut cubes = root;
         for (to, &mv) in self.prefix.iter_mut().zip(prefix) {
             *to = mv;
-            cubes[0] = apply(cubes[0], mv.into());
+            cubes[0] = moves::apply(cubes[0], mv.into());
             cubes[1] = premove_inverse(cubes[1], mv.into());
         }
         self.prefix_len = u8::try_from(prefix.len()).unwrap_or(0);
-        let last = prefix
-            .last()
-            .map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
-        self.outcome.stat = 0;
+        self.asked = 0;
         self.depth = 0;
-        self.lookups = [NO_LOOKUP; AXES];
-        let remaining = target.saturating_sub(self.prefix_len);
-        let known = bounds.unwrap_or([0; 2]);
-        self.nodes[0] = Node::new(cubes, known, [last, NO_AXIS], remaining, 0);
+        self.open_nodes = 0;
+        self.nodes[0] = Node::new(cubes);
+        self.nodes[0].remaining = target.saturating_sub(self.prefix_len);
+        self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
-        self.at_root = bounds.is_none();
-        if self.at_root {
-            for (lookup, cube) in self.lookups.iter_mut().zip(cubes) {
-                *lookup = prefetched(solver, cube, Asked::Nothing);
-            }
-            self.outcome.stats.lookups += 2;
+        self.phase = Phase::Root;
+        if let Some(bounds) = bounds {
+            self.enter_root(bounds);
         }
     }
 
     #[inline(always)]
-    fn read_lookups((): &mut (), _: &Solver) {}
+    fn read_lookups(batch: &mut Batch, solver: &Solver) {
+        std::mem::swap(&mut batch.made, &mut batch.asked);
+        (batch.asked.visits, batch.asked.n_slots) = (0, 0);
+        batch.made.read(solver);
+    }
 
     #[inline(always)]
-    fn make_lookups((): &mut (), _: &Solver) {}
+    fn make_lookups(batch: &mut Batch, solver: &Solver) {
+        batch.asked.make(solver, &batch.operands);
+    }
 
     /// Search on to the next lookups.
     #[inline(always)]
-    fn visit(&mut self, solver: &Solver, (): &mut ()) -> Visit {
-        if self.at_root {
-            if let Some(result) = self.enter_root(solver) {
+    fn visit(&mut self, _: &Solver, batch: &mut Batch) -> Visit {
+        if self.asked != 0 {
+            self.resolve(&batch.made);
+        } else if self.phase != Phase::Search {
+            if let Some(result) = self.visit_root(batch) {
                 return result;
             }
-        } else {
-            self.resolve(solver);
         }
-        loop {
-            if self.look_up(solver) {
-                return Visit::Pending;
-            }
-            match self.step() {
-                None => {}
-                Some(result) => return result,
+        if self.nodes[self.depth].todo == 0 {
+            if let Some(result) = self.step() {
+                return result;
             }
         }
+        self.ask(batch);
+        Visit::Pending
     }
 
     #[inline(always)]
@@ -259,7 +473,7 @@ impl pool::Lane for Lane {
     /// of the first node of the path that has any, or all of them if the
     /// path goes on below it.
     fn split(&mut self) -> Option<Piece> {
-        if self.at_root {
+        if self.phase != Phase::Search {
             return None;
         }
         let depth = self.depth;
@@ -276,6 +490,9 @@ impl pool::Lane for Lane {
             given &= given - 1;
         }
         node.open &= !given;
+        if node.open == 0 {
+            self.open_nodes &= !(1 << i);
+        }
         let mut nodes = self.nodes[..=i].to_vec();
         for node in &mut nodes {
             (node.open, node.todo) = (0, 0);
@@ -285,6 +502,7 @@ impl pool::Lane for Lane {
         }
         Some(Piece {
             nodes,
+            side: self.side,
             prefix: self.prefix,
             prefix_len: self.prefix_len,
         })
@@ -295,162 +513,239 @@ impl pool::Lane for Lane {
         for (to, node) in self.nodes.iter_mut().zip(&piece.nodes) {
             *to = *node;
         }
+        self.asked = 0;
         self.depth = piece.nodes.len().saturating_sub(1);
+        self.open_nodes = 0;
+        self.phase = Phase::Search;
+        self.side = piece.side;
         self.prefix = piece.prefix;
         self.prefix_len = piece.prefix_len;
-        self.lookups = [NO_LOOKUP; AXES];
-        self.at_root = false;
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
     }
 }
 
 impl Lane {
-    /// The job's root is looked up. `Some` if the job ends there.
-    fn enter_root(&mut self, solver: &Solver) -> Option<Visit> {
-        self.at_root = false;
-        let [normal, inverse, _] = self.lookups;
-        let bounds = [normal, inverse].map(|x| solver.value(x.index, x.corner_bound));
-        self.lookups = [NO_LOOKUP; AXES];
-        self.outcome.root_bounds = Some(bounds);
-        let root = &mut self.nodes[0];
-        if bounds[0].max(bounds[1]) > root.remaining || root.cubes[NORMAL].is_solved() {
+    /// Look up the job's root, or go on from there. `Some` if the visit, or
+    /// the job, ends there.
+    #[cold]
+    fn visit_root(&mut self, batch: &mut Batch) -> Option<Visit> {
+        let root = &self.nodes[0];
+        if self.phase == Phase::Root {
+            let asked = &mut batch.asked;
+            let visit = asked.visits % GROUP;
+            self.visit = visit;
+            let numbers = [CUBES + visit, CUBES + GROUP + visit];
+            let slot = 4 * visit;
+            let visit = usize::from(visit);
+            for (number, cube) in numbers.into_iter().zip(root.cubes) {
+                batch.operands.0[usize::from(number)] = cube;
+            }
+            asked.left[visit] = [numbers[0], numbers[1], 0, 0];
+            asked.right[visit] = [NO_TURN; SLOTS];
+            asked.axes[visit] = whole_axes(TOPS);
+            asked.slots[asked.n_slots..asked.n_slots + 2].copy_from_slice(&[slot, slot + 1]);
+            asked.n_slots += 2;
+            asked.visits += 1;
+            self.outcome.stats.lookups += 2;
+            self.phase = Phase::RootAsked;
+            return Some(Visit::Pending);
+        }
+        let [normal, _, inverse, ..] =
+            batch.made.values[usize::from(self.visit % GROUP)].to_le_bytes();
+        self.outcome.root_bounds = Some([normal, inverse]);
+        if normal.max(inverse) > root.remaining || root.cubes[NORMAL].is_solved() {
+            self.phase = Phase::Search;
             return Some(Visit::Done);
         }
-        *root = Node::new(root.cubes, bounds, root.last, root.remaining, 0);
+        self.enter_root([normal, inverse]);
         None
     }
 
-    /// Read the pending lookups.
+    /// Search the job's root, whose bounds are known, from now on. (Its cubes
+    /// are the cube and its inverse until then.)
+    fn enter_root(&mut self, bounds: [u8; 2]) {
+        let root = &mut self.nodes[0];
+        let last = self.prefix[..usize::from(self.prefix_len)].last();
+        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
+        let (side, _) = choose_side([last, NO_AXIS], bounds, root.remaining);
+        if side == NORMAL {
+            root.cubes.swap(0, 1);
+        }
+        root.enter(last.into(), bounds[side ^ 1], root.remaining, 0);
+        if root.remaining <= 1 {
+            // (`finish_root`.)
+            root.todo = 0;
+        }
+        self.side = u8::from(side != NORMAL);
+        self.phase = Phase::Search;
+    }
+
+    /// Take the values of the node's lookups in.
     #[inline(always)]
-    fn resolve(&mut self, solver: &Solver) {
+    fn resolve(&mut self, made: &Lookups) {
         let node = &mut self.nodes[self.depth];
-        for (axis, lookup) in self.lookups.iter().enumerate() {
-            let asked = match lookup.asked {
-                Asked::Nothing => continue,
-                Asked::Move(mv) => 1 << mv,
-                Asked::Class(class) => CLASS_MOVES[usize::from(class & 3)] << (PER_AXIS * axis),
-            };
-            // (None left if another axis just pruned the node.)
-            let moves = node.todo & asked;
-            if moves == 0 {
-                continue;
-            }
-            let value = solver.value(lookup.index, lookup.corner_bound);
-            self.outcome.stat += weight(value);
-            if let Asked::Class(class) = lookup.asked {
-                node.classes &= !(1 << (CLASS_BITS * axis + usize::from(class & 3)));
-            }
-            match lookup.asked {
-                // (The class's moves are still to look up on the moved side.)
-                Asked::Class(class) if value < node.remaining => {
-                    node.other_bounds[axis][usize::from(class & 3)] = value;
-                }
-                Asked::Move(mv) if value < node.remaining => {
-                    node.todo &= !moves;
-                    node.open |= moves;
-                    node.moved_bounds[usize::from(mv)] = value;
-                    self.outcome.stats.nodes += 1;
-                }
-                _ => {
-                    node.todo &= !moves;
-                    self.outcome.stats.nodes += u64::from(moves.count_ones());
-                }
-            }
-            node.note(axis, value);
+        let step = usize::from(node.step) % CLASSES;
+        let values = made.values[usize::from(self.visit % GROUP)];
+        // The axes whose value is at least the moves left, those above them,
+        // which are pruned, and those one further, which prune the node.
+        let excess = (values | TOPS) - u64::from(node.remaining) * ONES;
+        let fail = whole_axes(excess & TOPS);
+        let prune = whole_axes((excess - ONES) & TOPS);
+        let far = (excess - 2 * ONES) & TOPS;
+        // (Axes after the first of the last kind do not count.)
+        let counted = far ^ far.wrapping_sub(1);
+        let kept = if far == 0 { !prune } else { 0 };
+        let values = values & counted;
+        let weight = |axis: usize| WEIGHTS[(values >> (FIELD * axis) & 0xF) as usize];
+        self.outcome.stat += weight(0) + weight(1) + weight(2);
+        // Moves are looked up now, whatever their value. Those of a class are
+        // still to look up on the moved side if it passes.
+        let moves = if step == MOVES { u64::MAX } else { 0 };
+        let asked = self.asked & counted;
+        let known = asked & (fail | moves);
+        self.outcome.stats.nodes += u64::from(known.count_ones());
+        node.todo &= !known & kept;
+        node.open = (node.open | asked & !fail & moves) & kept;
+        node.values[step] = values;
+        node.step = (node.step + u8::from(step != MOVES)) % 4;
+        let first_far = far & counted;
+        if (excess - 3 * ONES) & first_far != 0 {
+            let value = values >> (first_far.trailing_zeros() as usize & 0x30) & 0xF;
+            self.prune_path(value);
         }
     }
 
-    /// Prefetch what the current node looks up next. False if all is known.
-    #[inline(always)]
-    fn look_up(&mut self, solver: &Solver) -> bool {
-        let node = &mut self.nodes[self.depth];
-        if node.todo == 0 {
-            self.lookups = [NO_LOOKUP; AXES];
-            return false;
-        }
-        let side = usize::from(node.side);
-        let [moved, other] = [node.cubes[side & 1], node.cubes[(side ^ 1) & 1]];
-        for (axis, lookup) in self.lookups.iter_mut().enumerate() {
-            let todo = node.todo >> (PER_AXIS * axis) & AXIS_MOVES;
-            if todo == 0 {
-                lookup.asked = Asked::Nothing;
-                continue;
+    /// Prune the path above the current node, which is at least `value` moves
+    /// from solved: its parent is at least one less, and so on. (As with the
+    /// bounds of children: `super`.)
+    #[cold]
+    fn prune_path(&mut self, value: u64) {
+        let (mut bound, mut mv) = (value, self.nodes[self.depth].mv);
+        for depth in (0..self.depth).rev() {
+            let node = &mut self.nodes[depth];
+            let remaining = u64::from(node.remaining);
+            bound = bound.saturating_sub(1);
+            if bound <= remaining {
+                break;
             }
-            let classes = node.classes >> (CLASS_BITS * axis) & 0xF;
-            *lookup = if classes == 0 {
-                #[expect(clippy::cast_possible_truncation, reason = "a move")]
-                let mv = (PER_AXIS * axis) as u8 + todo.trailing_zeros() as u8;
-                prefetched(solver, apply(moved, mv.into()), Asked::Move(mv))
+            node.open &= if bound > remaining + 1 {
+                0
             } else {
-                #[expect(clippy::cast_possible_truncation, reason = "a class")]
-                let class = classes.trailing_zeros() as u8;
-                let mv = PER_AXIS * axis + CLASS_MOVE[usize::from(class & 3)];
-                prefetched(solver, premove_inverse(other, mv), Asked::Class(class))
+                !(moves::AXIS_MOVES << (FIELD * usize::from(AXIS_OF[usize::from(mv)])))
             };
-            self.outcome.stats.lookups += 1;
+            if node.open == 0 {
+                self.open_nodes &= !(1 << depth);
+            }
+            mv = node.mv;
         }
-        true
     }
 
-    /// Go into the next open child of the path (`None`: it has lookups to
-    /// make, or none), or end the job.
+    /// Ask for what the current node needs next: a lookup for each axis with
+    /// moves left.
+    #[inline(always)]
+    fn ask(&mut self, batch: &mut Batch) {
+        let node = &mut self.nodes[self.depth];
+        let asked = &mut batch.asked;
+        let visit = asked.visits % GROUP;
+        let step = usize::from(node.step) % CLASSES;
+        let axes = (node.todo + (TOPS - ONES)) & TOPS;
+        // (Bits 0, 16 and 32 to 0, 1 and 2.)
+        let set = (axes >> 15).wrapping_mul(1 << 32 | 1 << 17 | 1 << 2) >> 32 & 7;
+        let list = AXIS_LISTS[set as usize];
+        // The lowest move of each axis, or its class.
+        let lowest = |axis: usize| (node.todo >> (FIELD * axis)).trailing_zeros();
+        let lowest = (lowest(0) | lowest(1) << 8 | lowest(2) << 16) + 0x0020_1000;
+        let class = (u32::from(CLASS_TURNS) + 4 * u32::from(node.step)) * 0x0101_0101 + 0x0002_0100;
+        let cube = u32::from(CUBES + visit) * 0x0101_0101;
+        // (On the moved side a turn comes last, on the other one first.)
+        let moves = step == MOVES;
+        let lowest_moves = node.todo & !(node.todo - (axes >> 15));
+        let (left, right) = select_unpredictable(moves, (cube, lowest), (class, cube));
+        self.asked = select_unpredictable(moves, lowest_moves, CLASS_FIELDS[step]);
+        self.visit = visit;
+        let slots = list + u32::from(visit) * 0x0004_0404;
+        let visit = usize::from(visit);
+        batch.operands.0[usize::from(CUBES) + visit] = node.cubes[usize::from(moves)];
+        asked.left[visit] = left.to_le_bytes();
+        asked.right[visit] = right.to_le_bytes();
+        asked.axes[visit] = whole_axes(axes);
+        asked.visits += 1;
+        let first = asked.n_slots.min(SLOTS * LANES);
+        asked.slots[first..first + 4].copy_from_slice(&slots.to_le_bytes());
+        let len = list >> 24;
+        asked.n_slots = first + len as usize;
+        self.outcome.stats.lookups += u64::from(len);
+    }
+
+    /// Go into the next open child of the path, or end the job: all children
+    /// of the current node are looked up.
     #[inline(always)]
     fn step(&mut self) -> Option<Visit> {
+        self.asked = 0;
+        self.open_nodes |= u32::from(self.nodes[self.depth].open != 0) << self.depth;
         loop {
-            let node = &mut self.nodes[self.depth];
-            if node.remaining == 1 {
-                // (Only at the root of a job, and once.)
-                node.remaining = 0;
-                let (cube, last) = (node.cubes[NORMAL], node.last);
-                return Some(self.finish_path(cube, last));
+            if self.open_nodes == 0 {
+                return Some(self.finish_root());
             }
-            if node.open == 0 {
-                let learned = node.learned[0].max(node.learned[1]).max(node.learned[2]);
-                let axis = AXIS_OF[usize::from(node.mv)];
-                let Some(depth) = self.depth.checked_sub(1) else {
-                    return Some(Visit::Done);
-                };
-                self.depth = depth;
-                self.nodes[depth].note(axis.into(), learned.saturating_sub(1));
+            let depth = self.open_nodes.ilog2() as usize % (MAX_NODES - 1);
+            let [node, child, ..] = &mut self.nodes[depth..] else {
+                return Some(Visit::Done);
+            };
+            let bit = node.open.trailing_zeros() as usize % (FIELD * AXES);
+            node.open &= node.open.wrapping_sub(1);
+            self.open_nodes &= !(u32::from(node.open == 0) << depth);
+            let (mv, axis) = (move_of(bit), bit / FIELD);
+            child.cubes = [
+                premove_inverse(node.cubes[0], mv.into()),
+                node.cubes[1].compose(Cube::from_aligned(&MOVE_TURNS[bit])),
+            ];
+            let class = usize::from(CLASS_OF_BIT[bit]) % CLASSES;
+            #[expect(clippy::cast_possible_truncation, reason = "a value")]
+            let other_bound = match class {
+                0 => node.other_bound,
+                _ => (node.values[class] >> (FIELD * axis)) as u8,
+            };
+            if other_bound == 0 && child.cubes[0].is_solved() {
                 continue;
             }
-            #[expect(clippy::cast_possible_truncation, reason = "a move")]
-            let mv = node.open.trailing_zeros() as u8;
-            node.open &= node.open - 1;
-            let index = usize::from(mv);
-            let side = usize::from(node.side & 1);
-            let axis = AXIS_OF[index];
-            let (mut cubes, mut last) = (node.cubes, node.last);
-            cubes[side] = apply(cubes[side], index);
-            cubes[1 - side] = premove_inverse(cubes[1 - side], index);
-            last[side] = axis;
-            let turn = index - PER_AXIS * usize::from(axis);
-            let mut bounds = [0; 2];
-            bounds[side] = node.moved_bounds[index];
-            bounds[1 - side] =
-                node.other_bounds[usize::from(axis)][super::moves::class_of(turn) & 3];
-            let remaining = node.remaining - 1;
-            if bounds == [0; 2] && cubes[NORMAL].is_solved() {
-                continue;
-            }
-            if remaining == 1 {
-                if let Some(end) = last_move(cubes[NORMAL], last) {
-                    self.outcome.solution = self.path(self.depth + 1, &[(side, mv), (NORMAL, end)]);
+            if node.remaining == 2 {
+                if let Some(solution) = self.solution_by_last(depth, mv) {
+                    self.depth = depth;
+                    self.outcome.solution = solution;
                     return Some(Visit::Found);
                 }
                 continue;
             }
-            self.depth += 1;
-            self.nodes[self.depth] = Node::new(cubes, bounds, last, remaining, mv);
+            child.enter(axis, other_bound, node.remaining - 1, mv);
+            self.depth = depth + 1;
             return None;
         }
     }
 
-    /// The solution by `last_move` at the root of a job, if any.
+    /// The solution by a single move after the move `mv` of node `depth`, if
+    /// there is one. (The node of that move has its cubes.)
     #[cold]
-    fn finish_path(&mut self, cube: Cube, last: [u8; 2]) -> Visit {
-        match last_move(cube, last) {
+    fn solution_by_last(&self, depth: usize, mv: u8) -> Option<Vec<u8>> {
+        let side = usize::from(self.side);
+        let mut last = [NO_AXIS; 2];
+        last[side] = AXIS_OF[usize::from(mv)];
+        let end = last_move(self.nodes[depth + 1].cubes[side ^ 1], last)?;
+        Some(self.path(depth + 1, &[(side, mv), (NORMAL, end)]))
+    }
+
+    /// The root of the job has no moves left to search, but for the last one
+    /// if it is the only one: the solution by it, if any.
+    #[cold]
+    fn finish_root(&mut self) -> Visit {
+        let root = &mut self.nodes[0];
+        if root.remaining != 1 {
+            return Visit::Done;
+        }
+        root.remaining = 0;
+        let last = self.prefix[..usize::from(self.prefix_len)].last();
+        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
+        match last_move(root.cubes[usize::from(self.side ^ 1)], [last, NO_AXIS]) {
             Some(end) => {
                 self.outcome.solution = self.path(1, &[(NORMAL, end)]);
                 Visit::Found
@@ -467,26 +762,12 @@ impl Lane {
             self.prefix[..usize::from(self.prefix_len)].to_vec(),
             Vec::new(),
         ];
-        let nodes = &self.nodes[..n_nodes];
-        let moves = nodes
-            .windows(2)
-            .map(|pair| (pair[0].side.into(), pair[1].mv));
+        let nodes = self.nodes[..n_nodes].iter().skip(1);
+        let moves = nodes.map(|node| (usize::from(self.side), node.mv));
         for (side, mv) in moves.chain(more.iter().copied()) {
             sides[side].push(mv);
         }
         let [normal, inverse] = sides;
         solution(&normal, &inverse)
-    }
-}
-
-/// A lookup of `cube`, prefetched.
-#[inline(always)]
-fn prefetched(solver: &Solver, cube: Cube, asked: Asked) -> Lookup {
-    let (index, corner_bound) = solver.index(cube);
-    solver.prefetch(index);
-    Lookup {
-        index,
-        corner_bound,
-        asked,
     }
 }
