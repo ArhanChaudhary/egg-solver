@@ -345,13 +345,31 @@ pub fn edge_parts_sym(cube: Cube, sym: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// `edge_parts_sym` with the eo part unshifted: the eo of edges 0..11 in
-/// bits 16..28 (the other bits are unspecified). The edges go through both
+/// bits 16..28 (the other bits are unspecified).
+#[cfg(backend = "x86")]
+#[inline(always)]
+fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
+    let (s_slice, eo_bits, non_e) = edge_masks_sym(cube, sym);
+    let tabs = &crate::simd::HOT_TABLES;
+    // SAFETY: an 8-bit and a 12-bit mask, in tables of all of them.
+    let (msplit, eslot) = unsafe {
+        (
+            u64::from(*tabs.rank8.get_unchecked(s_slice)),
+            u64::from(*tabs.eslot_complement.get_unchecked(non_e)),
+        )
+    };
+    (msplit, eo_bits, eslot)
+}
+
+/// Of `cube` conjugated by symmetry `sym`: the S-slice positions among those
+/// not of the E-slice (a mask of 8 bits), the eo as in `edge_parts_sym_raw`
+/// and the positions not of the E-slice (12 bits). The edges go through both
 /// lanes, the lower one with the S-slice flag of each piece in bit 7, the
 /// upper one with that of not being of the E-slice: one movemask gives both
 /// masks.
 #[cfg(backend = "x86")]
 #[inline(always)]
-fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
+pub(crate) fn edge_masks_sym(cube: Cube, sym: usize) -> (usize, u32, usize) {
     unsafe {
         let tabs = &crate::simd::HOT_TABLES;
         let entry = tabs.sym_edges.get_unchecked(sym);
@@ -373,9 +391,7 @@ fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
         let masks = _mm256_movemask_epi8(conj).cast_unsigned();
         let non_e = masks >> 16;
         let eo_bits = _mm256_movemask_epi8(_mm256_slli_epi16(conj, 3)).cast_unsigned();
-        let msplit = u64::from(*tabs.rank8.get_unchecked(_pext_u32(masks, non_e) as usize));
-        let eslot = u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize));
-        (msplit, eo_bits, eslot)
+        (_pext_u32(masks, non_e) as usize, eo_bits, non_e as usize)
     }
 }
 
@@ -402,6 +418,18 @@ impl IndexShape {
     }
 }
 
+/// The eo bits under `mask` (contiguous) of `edge_parts_sym_raw`'s eo part.
+#[must_use]
+#[inline(always)]
+pub(crate) fn eo_under(eo_bits: u32, mask: u32) -> u64 {
+    // SAFETY: BMI2 is enabled (the x86 backend requires it).
+    #[cfg(backend = "x86")]
+    let eo = unsafe { _pext_u32(eo_bits, mask) };
+    #[cfg(not(backend = "x86"))]
+    let eo = pext_contiguous(eo_bits, mask);
+    u64::from(eo)
+}
+
 /// `index_from_parts(class, edge_parts_sym(cube, sym), k)` for `shape` =
 /// `IndexShape::new(k)`. (The index straight from the parts: part of
 /// packed-cocsep's +2.8% at 48T.) The msplit is known last: one multiply and
@@ -410,11 +438,7 @@ impl IndexShape {
 #[inline(always)]
 pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, shape: IndexShape) -> u64 {
     let (msplit, eo_bits, eslot) = edge_parts_sym_raw(cube, sym);
-    // SAFETY: BMI2 is enabled (the x86 backend requires it).
-    #[cfg(backend = "x86")]
-    let eo = u64::from(unsafe { _pext_u32(eo_bits, shape.eo_mask) });
-    #[cfg(not(backend = "x86"))]
-    let eo = u64::from(pext_contiguous(eo_bits, shape.eo_mask));
+    let eo = eo_under(eo_bits, shape.eo_mask);
     // (`|`, not `+`: LLVM reorders a sum of three, and the msplit's product
     // would not be added last.)
     let rest = (class as u64 * shape.class_mul) | (eo << 9) | eslot;

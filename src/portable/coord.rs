@@ -76,13 +76,28 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
 }
 
 /// x86 `coord::edge_parts_sym_raw`: (msplit, eo of edges 0..12 in bits
-/// 16..28, eslot) of `cube` conjugated by symmetry `sym`. One lookup
-/// classifies each piece (E/S flags, eo of T), xor adds the cube's eo and
-/// Tinv's (by source position), a second lookup applies the position
-/// permutation Tinv.
+/// 16..28, eslot) of `cube` conjugated by symmetry `sym`.
 #[inline(always)]
 #[must_use]
 pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
+    let (s_slice, eo_bits, non_e) = edge_masks_sym(cube, sym);
+    let tabs = &HOT_TABLES;
+    // SAFETY: an 8-bit and a 12-bit mask, in tables of all of them.
+    let (msplit, eslot) = unsafe {
+        (
+            u64::from(*tabs.rank8.get_unchecked(s_slice)),
+            u64::from(*tabs.eslot_complement.get_unchecked(non_e)),
+        )
+    };
+    (msplit, eo_bits, eslot)
+}
+
+/// x86 `coord::edge_masks_sym`. One lookup classifies each piece (E/S flags,
+/// eo of T), xor adds the cube's eo and Tinv's (by source position), a second
+/// lookup applies the position permutation Tinv.
+#[inline(always)]
+#[must_use]
+pub fn edge_masks_sym(cube: Cube, sym: usize) -> (usize, u32, usize) {
     let tabs = &HOT_TABLES;
     // SAFETY: symmetries are below 48.
     let line = unsafe { tabs.sym_edges.get_unchecked(sym) };
@@ -93,15 +108,11 @@ pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     // (Bytes 12..16 of `conj` are 0: their position index is out of range.)
     let (e_slice, s_slice, flipped) = conj.bit_masks_764(conj);
     let non_e = !e_slice & 0xFFF;
-    // SAFETY: a 12-bit pext with 8 mask bits is below 256, and `non_e` is
-    // below 4096.
-    let (msplit, eslot) = unsafe {
-        (
-            u64::from(*tabs.rank8.get_unchecked(pext12(s_slice, non_e) as usize)),
-            u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize)),
-        )
-    };
-    (msplit, flipped << 16, eslot)
+    (
+        pext12(s_slice, non_e) as usize,
+        flipped << 16,
+        non_e as usize,
+    )
 }
 
 #[cfg(test)]
