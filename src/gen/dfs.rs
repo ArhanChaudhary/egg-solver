@@ -81,15 +81,15 @@ use std::time::Instant;
 
 /// Largest depth of the BFS prefix (see the module docs). Deeper costs memory
 /// (depth 9 has 86M entries), shallower costs more redundant DFS paths.
-pub const PREFIX_DEPTH: u8 = 8;
+const PREFIX_DEPTH: u8 = 8;
 /// `PREFIX_DEPTH` of QTM tables (QTM depth 10 has about as many entries as
 /// HTM depth 8).
-pub const PREFIX_DEPTH_QTM: u8 = 10;
+const PREFIX_DEPTH_QTM: u8 = 10;
 /// `PREFIX_DEPTH` of ATM tables (ATM depth 6 has about as many entries as
 /// HTM depth 8).
-pub const PREFIX_DEPTH_ATM: u8 = 6;
+const PREFIX_DEPTH_ATM: u8 = 6;
 /// `PREFIX_DEPTH` of CW tables.
-pub const PREFIX_DEPTH_CW: u8 = 11;
+const PREFIX_DEPTH_CW: u8 = 11;
 /// Fewest moves that the last pass walks from each root. A root costs its
 /// place in the prefix and 18 lookups per pass, as much as 50-300 leaves:
 /// little next to the ~2400 leaves of three moves, but not the ~180 of two.
@@ -184,18 +184,6 @@ impl<const HANDED: bool> Coset<HANDED> {
     }
 }
 
-/// How the BFS prefix is built.
-struct PrefixShape<'s, S, M> {
-    depth: u8,
-    /// The steps of the BFS.
-    steps: &'s [S],
-    /// The passes walk sequences of these.
-    moves: &'s [M],
-    /// A step from depth `d` leads to depth `d + 1 - reach` or more, and a
-    /// first move of a path to one of the last `reach` levels or beyond.
-    reach: u8,
-}
-
 /// The cosets near the solved one (`Coset` keys), as a sorted vector per
 /// depth.
 struct Prefix {
@@ -210,9 +198,8 @@ struct Prefix {
 /// `Prefix::root_moves` of `roots` among `moves`, `near` being the keys of
 /// the last levels (the depths a root's child can have in the prefix).
 /// Reports a progress unit per root.
-// A hashbrown set instead of our own open-addressing one: a lookup that
-// misses is mostly answered by its control bytes, 1/8 of the slots' size
-// (gen 2 8 at 8 threads: 5.4 -> 4.0 s, -26%; d1).
+// (A hashbrown set: a lookup that misses is mostly answered by its control
+// bytes, 1/8 of the slots' size.)
 fn root_moves<const HANDED: bool, S: Step>(
     corners: &Cocsep,
     moves: &[S],
@@ -324,19 +311,23 @@ fn merge_new(
 }
 
 impl Prefix {
-    /// BFS on cosets up to `shape.depth` (that many levels and one).
+    /// BFS by `steps` on cosets up to the prefix depth (that many levels and
+    /// one), before passes that walk sequences of `moves`. `reach`: a step
+    /// from depth `d` leads to depth `d + 1 - reach` or more, and a first move
+    /// of a path to one of the last `reach` levels or beyond.
     fn build<const HANDED: bool, S: Step, M: Step>(
         corners: &Cocsep,
-        shape: &PrefixShape<S, M>,
-        threads: usize,
-        verbose: bool,
+        settings: &Settings,
+        steps: &[S],
+        moves: &[M],
+        reach: u8,
     ) -> Result<Prefix, WorkerPanicked> {
-        let &PrefixShape {
-            depth,
-            steps,
-            moves,
-            reach,
-        } = shape;
+        let &Settings {
+            prefix_depth: depth,
+            threads,
+            verbose,
+            ..
+        } = settings;
         let mut start = Vec::new();
         Coset::<HANDED>::for_each_key(corners, Cube::solved(), |key| start.push(key));
         start.sort_unstable();
@@ -831,10 +822,10 @@ impl<'c> Generator<'c> {
             k,
             base,
             prefix_depth,
-            threads,
             verbose,
             metric,
             codes,
+            ..
         } = settings;
         let max_base = metric.max_base();
         if codes == Codes::Dense && Codes::best(k, metric) != codes {
@@ -850,30 +841,16 @@ impl<'c> Generator<'c> {
             )));
         }
         let t0 = Instant::now();
+        let (faces, axes) = (&Move::ALL, &AXIS_MOVES);
         // (Undoing a step takes a step; a counterclockwise one, three.)
-        let by = |steps, reach| PrefixShape {
-            depth: prefix_depth,
-            steps,
-            moves: &Move::ALL,
-            reach,
-        };
-        let axes = PrefixShape {
-            depth: prefix_depth,
-            steps: &AXIS_MOVES,
-            moves: &AXIS_MOVES,
-            reach: 2,
-        };
         let prefix = match metric {
-            Metric::Htm => {
-                Prefix::build::<false, _, _>(corners, &by(&Move::ALL[..], 2), threads, verbose)
-            }
+            Metric::Htm => Prefix::build::<false, _, _>(corners, &settings, faces, faces, 2),
             Metric::Qtm => {
-                Prefix::build::<false, _, _>(corners, &by(&QUARTER_MOVES, 2), threads, verbose)
+                Prefix::build::<false, _, _>(corners, &settings, &QUARTER_MOVES, faces, 2)
             }
-            Metric::Atm => Prefix::build::<false, _, _>(corners, &axes, threads, verbose),
+            Metric::Atm => Prefix::build::<false, _, _>(corners, &settings, axes, axes, 2),
             Metric::Cw => {
-                let shape = by(&COUNTERCLOCKWISE_MOVES, 4);
-                Prefix::build::<true, _, _>(corners, &shape, threads, verbose)
+                Prefix::build::<true, _, _>(corners, &settings, &COUNTERCLOCKWISE_MOVES, faces, 4)
             }
         }?;
         if verbose {
