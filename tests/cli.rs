@@ -4,6 +4,8 @@
 //! subcommands, `--help`, completions, environment variables) work. Exit
 //! statuses: 0, 1 for a failed check or an error, 2 for unusable input.
 
+use egg_solver::metric::Metric;
+use egg_solver::tables::default_base_metric;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -829,7 +831,7 @@ fn preflight_failures() {
         "{message}"
     );
     assert!(message.contains("--force"), "{message}");
-    assert!(!std::path::Path::new(&out).exists());
+    assert!(!Path::new(&out).exists());
     let failed = run_env(GEN, &["derive", table, "0", &out], "", &limit);
     assert_eq!(failed.status.code(), Some(2), "{}", text(&failed.stderr));
     let forced = run_env(GEN, &["0", "8", &out, "-t", "2", "--force"], "", &limit);
@@ -936,223 +938,183 @@ fn previous_environment_names_remain_fallbacks() {
     assert!(ok(&modern).contains("threads 1"));
 }
 
-/// `--metric qtm`: `gen` makes a QTM table (its trailer's layout is
-/// `h48-qtm`; check, stamp), `solve` solves in QTM on HTM and QTM tables
-/// with the same lengths (`(Nq)` after each solution, `metric qtm` in the
-/// summary and in JSON), and an HTM solve refuses a QTM table (status 2).
+/// An h0 of `metric` made by `gen 0 auto <more>`, whose log and trailer name
+/// the metric (`layout`); `check` takes it, and `stamp` gives it its trailer
+/// back.
+fn metric_table(metric: Metric, layout: &str, more: &[&str]) -> String {
+    let path = scratch_file(&format!("h0-{metric}"));
+    let of_metric = ["--metric", metric.name()];
+    let args = ["0", "auto", &path, "-t", "4"];
+    let out = run(GEN, &[&args, more, &of_metric].concat(), "");
+    ok(&out);
+    let base = default_base_metric(0, metric);
+    let log = text(&out.stderr);
+    let head = format!("[gen] h0 base {base} {metric}: 0.03 GiB, 4 threads\n");
+    assert!(log.starts_with(&head), "{log}");
+    let bytes = std::fs::read(&path).unwrap();
+    let (data, trailer) = bytes.split_at(bytes.len() - 4096);
+    let trailer = text(trailer);
+    assert!(
+        trailer.contains(&format!("\nlayout {layout}\n")),
+        "{trailer}"
+    );
+    let checked = ok(&run(GEN, &["check", &path], ""));
+    let head = format!("{path}: h0 base {base} {metric}\n");
+    assert!(checked.starts_with(&head), "{checked}");
+    let stripped = scratch_file(&format!("h0-{metric}-stripped"));
+    std::fs::write(&stripped, [data, &[0; 4096]].concat()).unwrap();
+    let args = ["stamp", &stripped, "0", &base.to_string()];
+    ok(&run(GEN, &[&args, &of_metric[..]].concat(), ""));
+    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
+    path
+}
+
+/// `solve --table <table> --metric <metric> -t 2 <more>` on `cubes`.
+fn solve_in(metric: Metric, table: &str, more: &[&str], cubes: &str) -> Output {
+    let args = ["--table", table, "--metric", metric.name(), "-t", "2"];
+    run(SOLVE, &[&args, more].concat(), cubes)
+}
+
+/// Check that `solve` in `metric` on `cubes` (each on all threads or in a
+/// batch: `concurrency`) gives `solutions`, each with its length marked at
+/// its end: `U2 (1a)`.
+fn check_solutions(
+    metric: Metric,
+    table: &str,
+    concurrency: &str,
+    cubes: &str,
+    solutions: &[&str],
+) {
+    let output = ok(&solve_in(metric, table, &["-c", concurrency], cubes));
+    let mut rows: Vec<&str> = output.lines().collect();
+    let end = format!(" concurrency {concurrency} metric {metric}");
+    assert!(
+        rows.pop().is_some_and(|total| total.ends_with(&end)),
+        "{output}"
+    );
+    rows.sort_unstable();
+    assert_eq!(rows.len(), solutions.len(), "{output}");
+    for (i, (row, solution)) in rows.iter().zip(solutions).enumerate() {
+        assert!(row.starts_with(&format!("solved {i} ")), "{row}");
+        assert!(row.ends_with(&format!(" {solution}")), "{row}");
+        let length = row.split(' ').nth(2).unwrap();
+        let mark = format!("({length}{})", metric.suffix());
+        assert!(row.ends_with(&mark), "{row}");
+    }
+}
+
+/// The lengths of the solutions of `SCRAMBLES` in `solve`'s output.
+fn lengths_of(output: &str) -> Vec<usize> {
+    let mut lengths = vec![0; 4];
+    for line in output.lines().filter(|line| line.starts_with("solved ")) {
+        let words: Vec<&str> = line.split(' ').collect();
+        let index: usize = words[1].parse().unwrap();
+        assert_eq!(lengths[index], 0, "cube {index} solved twice");
+        lengths[index] = words[2].parse().unwrap();
+    }
+    assert!(!lengths.contains(&0), "{output}");
+    lengths
+}
+
+/// `--metric qtm`: `gen` makes a QTM table, `solve` solves in QTM on HTM and
+/// QTM tables with the same lengths (`(Nq)` after each solution, `metric qtm`
+/// in the summary and in JSON), and an HTM solve refuses a QTM table.
 #[test]
 fn qtm_metric() {
-    let qtm_table = scratch_file("h0-qtm");
-    let out = run(
-        GEN,
-        &["0", "auto", &qtm_table, "-t", "4", "--metric", "qtm"],
-        "",
-    );
-    ok(&out);
-    let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Qtm);
-    let log = text(&out.stderr);
-    let head = format!("[gen] h0 base {base} qtm: 0.03 GiB, 4 threads\n");
-    assert!(log.starts_with(&head), "{log}");
-    let bytes = std::fs::read(&qtm_table).unwrap();
-    let trailer = text(&bytes[bytes.len() - 4096..]);
-    assert!(trailer.contains("\nlayout h48-qtm\n"), "{trailer}");
-    let checked = ok(&run(GEN, &["check", &qtm_table], ""));
-    assert!(
-        checked.starts_with(&format!("{qtm_table}: h0 base {base} qtm\n")),
-        "{checked}"
-    );
-    // stamp: the QTM table without its trailer gets it back.
-    let stripped = scratch_file("h0-qtm-stripped");
-    let data_len = bytes.len() - 4096;
-    std::fs::write(&stripped, [&bytes[..data_len], &[0; 4096]].concat()).unwrap();
-    let base_text = base.to_string();
-    ok(&run(
-        GEN,
-        &["stamp", &stripped, "0", &base_text, "--metric", "qtm"],
-        "",
-    ));
-    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
-    // QTM solves on both tables.
-    let qtm_length = |moves: &[&str]| -> usize {
-        moves
-            .iter()
-            .map(|m| if m.ends_with('2') { 2 } else { 1 })
-            .sum()
-    };
+    let qtm = Metric::Qtm;
+    let table = metric_table(qtm, "h48-qtm", &[]);
     let mut lengths = Vec::new();
-    for table in [h0(), qtm_table.as_str()] {
-        let args = ["--table", table, "--metric", "qtm", "-t", "2"];
-        let output = ok(&run(SOLVE, &args, SCRAMBLES));
+    for table in [h0(), &table] {
+        let output = ok(&solve_in(qtm, table, &[], SCRAMBLES));
         let rows: Vec<&str> = output.lines().collect();
         assert_eq!(rows.len(), 5, "{output}");
-        let mut by_index = vec![0; 4];
         for line in &rows[..4] {
             assert!(matches(line, "solved # # # # *"), "{line}");
             let words: Vec<&str> = line.split(' ').collect();
             let length: usize = words[2].parse().unwrap();
             let (moves, mark) = words[5..].split_at(words.len() - 6);
             assert_eq!(mark, [format!("({length}q)").as_str()], "{line}");
-            assert_eq!(qtm_length(moves), length, "{line}");
-            by_index[words[1].parse::<usize>().unwrap()] = length;
+            let costs = moves.iter().map(|m| if m.ends_with('2') { 2 } else { 1 });
+            assert_eq!(costs.sum::<usize>(), length, "{line}");
         }
-        assert!(
-            rows[4].ends_with(" concurrency 0 metric qtm"),
-            "{}",
-            rows[4]
-        );
-        lengths.push(by_index);
+        assert!(rows[4].ends_with(" concurrency 0 metric qtm"), "{output}");
+        lengths.push(lengths_of(&output));
     }
     assert_eq!(lengths[0], lengths[1]);
     assert_eq!(lengths[0][0], 4, "R U R' U' is 4q");
     // JSON, --fast.
-    let args = [
-        "--fast", "--table", &qtm_table, "--metric", "qtm", "--json", "-t", "2", "U2",
-    ];
-    let report: Value = serde_json::from_str(ok(&run(SOLVE, &args, "")).trim()).unwrap();
-    assert_eq!(
-        (report["metric"].as_str(), report["length"].as_u64()),
-        (Some("qtm"), Some(2))
-    );
-    let args = ["--fast", "--table", h0(), "-t", "2", "U2"];
-    assert!(ok(&run(SOLVE, &args, "")).contains("length   1 moves"));
+    let report = json(&solve_in(qtm, &table, &["--fast", "--json", "U2"], ""));
+    assert_eq!(report["metric"], "qtm");
+    assert_eq!(report["length"], 2);
+    assert!(ok(&solve_fast_on_h0(&["U2"])).contains("length   1 moves"));
     // An HTM solve on the QTM table: refused, with a hint.
-    let out = run(SOLVE, &["--table", &qtm_table, "-t", "2"], SCRAMBLES);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        text(&out.stderr).contains("use --metric qtm"),
-        "{}",
-        text(&out.stderr)
-    );
+    let out = run(SOLVE, &["--table", &table, "-t", "2"], SCRAMBLES);
+    check_refused(&out, "use --metric qtm");
 }
 
-/// `--metric atm`: `gen` makes an ATM table (layout `h48-atm`; check,
-/// stamp), `solve` solves in ATM on it with the lengths marked (`(Na)`,
-/// `metric atm` in the summary and in JSON), lists solutions, and refuses
-/// tables that cannot bound an ATM search; an HTM solve takes the ATM table,
-/// but not the dense one that `gen` makes by default.
+/// `--metric atm`: `gen` makes an ATM table, `solve` solves in ATM on it with
+/// the lengths marked (`(Na)`, `metric atm` in the summary and in JSON), lists
+/// solutions, and refuses tables that cannot bound an ATM search; an HTM solve
+/// takes the ATM table, but not the dense one that `gen` makes by default.
 #[test]
 fn atm_metric() {
-    let table = scratch_file("h0-atm");
-    let atm = ["-t", "4", "--metric", "atm"];
-    let args = [&["0", "auto", &table, "--codes", "min"], &atm[..]].concat();
-    let out = run(GEN, &args, "");
-    ok(&out);
-    let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Atm);
-    let head = format!("[gen] h0 base {base} atm: 0.03 GiB, 4 threads\n");
-    assert!(text(&out.stderr).starts_with(&head));
-    let bytes = std::fs::read(&table).unwrap();
-    let data_len = bytes.len() - 4096;
-    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm\n"));
-    let checked = ok(&run(GEN, &["check", &table], ""));
-    let head = format!("{table}: h0 base {base} atm\n");
-    assert!(checked.starts_with(&head), "{checked}");
-    let stripped = scratch_file("h0-atm-stripped");
-    std::fs::write(&stripped, [&bytes[..data_len], &[0; 4096]].concat()).unwrap();
-    let base = base.to_string();
-    let args = ["stamp", &stripped, "0", &base, "--metric", "atm"];
-    ok(&run(GEN, &args, ""));
-    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
+    let atm = Metric::Atm;
+    let table = metric_table(atm, "h48-atm", &["--codes", "min"]);
     // Solves: batch, on one cube at a time, --fast, JSON.
-    let on = |table: &str, metric: &str, more: &[&str], cubes: &str| {
-        let args = ["--table", table, "--metric", metric, "-t", "2"];
-        run(SOLVE, &[&args[..], more].concat(), cubes)
-    };
     let cubes = "U D' R2 L\nR L U2 D F\nU2\n";
+    let solutions = ["R2 L' U' D (2a)", "F' U2 D' R' L' (3a)", "U2 (1a)"];
     for concurrency in ["0", "1"] {
-        let output = ok(&on(&table, "atm", &["-c", concurrency], cubes));
-        let mut rows: Vec<&str> = output.lines().collect();
-        let end = format!(" concurrency {concurrency} metric atm");
-        assert!(rows.pop().is_some_and(|total| total.ends_with(&end)));
-        rows.sort_unstable();
-        for (row, (length, solution)) in rows.iter().zip([
-            ("2", "R2 L' U' D (2a)"),
-            ("3", "F' U2 D' R' L' (3a)"),
-            ("1", "U2 (1a)"),
-        ]) {
-            assert_eq!(row.split(' ').nth(2), Some(length), "{row}");
-            assert!(row.ends_with(&format!(" {solution}")), "{row}");
-        }
-        assert_eq!(rows.len(), 3);
+        check_solutions(atm, &table, concurrency, cubes, &solutions);
     }
-    let output = ok(&on(&table, "atm", &["--fast", "U D'"], ""));
+    let output = ok(&solve_in(atm, &table, &["--fast", "U D'"], ""));
     let length = "\nlength   1a (axial-turn metric; optimal, verified)\n";
     assert!(output.contains(length), "{output}");
-    let output = ok(&on(&table, "atm", &["--fast", "--json", "U D'"], ""));
-    let report: Value = serde_json::from_str(output.trim()).unwrap();
-    assert_eq!(
-        (&report["metric"], &report["length"]),
-        (&"atm".into(), &1.into())
-    );
+    let report = json(&solve_in(atm, &table, &["--fast", "--json", "U D'"], ""));
+    assert_eq!(report["metric"], "atm");
+    assert_eq!(report["length"], 1);
     // Lists.
-    let args = ["--max-length", "2"];
-    let (list, total) = parse_lists(&ok(&on(&table, "atm", &args, "U2 D2 R2 L2\n")), 1);
+    let out = solve_in(atm, &table, &["--max-length", "2"], "U2 D2 R2 L2\n");
+    let (list, total) = parse_lists(&ok(&out), 1);
     assert_eq!(list[0].0[2..5], ["2", "2", "2"]);
     assert!(total.ends_with(" metric atm"), "{total}");
-    let out = on(&table, "atm", &["--max-length", "21"], "U\n");
+    let out = solve_in(atm, &table, &["--max-length", "21"], "U\n");
     assert_eq!(out.status.code(), Some(2));
     // Tables of other metrics.
-    let out = on(h0(), "atm", &[], cubes);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("use --metric htm"));
-    for metric in ["htm", "qtm"] {
-        let lengths = |table: &str| {
-            let output = ok(&on(table, metric, &[], SCRAMBLES));
-            let mut lengths: Vec<(String, String)> = (output.lines())
-                .filter_map(|line| line.strip_prefix("solved "))
-                .map(|line| line.split(' ').map(String::from))
-                .map(|mut words| (words.next().unwrap(), words.next().unwrap()))
-                .collect();
-            lengths.sort_unstable();
-            lengths
-        };
+    check_refused(&solve_in(atm, h0(), &[], cubes), "use --metric htm");
+    for metric in [Metric::Htm, Metric::Qtm] {
+        let lengths = |table: &str| lengths_of(&ok(&solve_in(metric, table, &[], SCRAMBLES)));
         assert_eq!(lengths(&table), lengths(h0()));
     }
     // Without --codes: the dense layout, for ATM solves alone.
     let dense = scratch_file("h0-atm-dense");
-    ok(&run(GEN, &[&["0", "auto", &dense], &atm[..]].concat(), ""));
+    let args = ["0", "auto", &dense, "-t", "4", "--metric", "atm"];
+    ok(&run(GEN, &args, ""));
     let bytes = std::fs::read(&dense).unwrap();
-    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm-dense-halves\n"));
+    let trailer = text(&bytes[bytes.len() - 4096..]);
+    assert!(
+        trailer.contains("\nlayout h48-atm-dense-halves\n"),
+        "{trailer}"
+    );
     let checked = ok(&run(GEN, &["check", &dense], ""));
+    let base = default_base_metric(0, atm);
     let head = format!("{dense}: h0 base {base} atm dense\n");
     assert!(checked.starts_with(&head), "{checked}");
-    let output = ok(&on(&dense, "atm", &["-c", "1"], cubes));
-    for solution in ["R2 L' U' D (2a)", "F' U2 D' R' L' (3a)", "U2 (1a)"] {
-        assert!(output.contains(&format!(" {solution}\n")), "{output}");
-    }
-    for metric in ["htm", "qtm", "cw"] {
-        let out = on(&dense, metric, &[], cubes);
-        assert_eq!(out.status.code(), Some(2));
-        assert!(text(&out.stderr).contains("use --metric atm"));
+    check_solutions(atm, &dense, "1", cubes, &solutions);
+    for metric in [Metric::Htm, Metric::Qtm, Metric::Cw] {
+        check_refused(&solve_in(metric, &dense, &[], cubes), "use --metric atm");
     }
     let out = run(GEN, &["derive", &dense, "0", &scratch_file("refused")], "");
     assert_eq!(out.status.code(), Some(2));
 }
 
-/// `--metric cw`: `gen` makes a CW table (layout `h48-cw`; check, stamp, a
-/// base above 12), `solve` solves with clockwise quarter turns on it and on
-/// an HTM table, with the lengths marked (`(Nc)`, `metric cw`), lists
-/// solutions, and refuses the CW table for the other metrics.
+/// `--metric cw`: `gen` makes a CW table (also of a base above 12), `solve`
+/// solves with clockwise quarter turns on it and on an HTM table, with the
+/// lengths marked (`(Nc)`, `metric cw`), lists solutions, and refuses the CW
+/// table for the other metrics.
 #[test]
 fn cw_metric() {
-    let table = scratch_file("h0-cw");
-    let args = ["0", "auto", &table, "-t", "4", "--metric", "cw"];
-    let out = run(GEN, &args, "");
-    ok(&out);
-    let base = egg_solver::tables::default_base_metric(0, egg_solver::metric::Metric::Cw);
-    let head = format!("[gen] h0 base {base} cw: 0.03 GiB, 4 threads\n");
-    assert!(text(&out.stderr).starts_with(&head));
-    let bytes = std::fs::read(&table).unwrap();
-    let data_len = bytes.len() - 4096;
-    assert!(text(&bytes[data_len..]).contains("\nlayout h48-cw\n"));
-    let checked = ok(&run(GEN, &["check", &table], ""));
-    let head = format!("{table}: h0 base {base} cw\n");
-    assert!(checked.starts_with(&head), "{checked}");
-    let stripped = scratch_file("h0-cw-stripped");
-    std::fs::write(&stripped, [&bytes[..data_len], &[0; 4096]].concat()).unwrap();
-    let base = base.to_string();
-    let args = ["stamp", &stripped, "0", &base, "--metric", "cw"];
-    ok(&run(GEN, &args, ""));
-    assert_eq!(std::fs::read(&stripped).unwrap(), bytes);
+    let cw = Metric::Cw;
+    let table = metric_table(cw, "h48-cw", &[]);
     // (Bases above 12 only for CW, and no derived tables.)
     let refused = scratch_file("h0-cw-refused");
     for args in [
@@ -1163,48 +1125,27 @@ fn cw_metric() {
     ] {
         assert_eq!(run(GEN, args, "").status.code(), Some(2), "{args:?}");
     }
-    assert!(!std::path::Path::new(&refused).exists());
-    let on = |table: &str, metric: &str, more: &[&str], cubes: &str| {
-        let args = ["--table", table, "--metric", metric, "-t", "2"];
-        run(SOLVE, &[&args[..], more].concat(), cubes)
-    };
+    assert!(!Path::new(&refused).exists());
     let cubes = "U D' R2\nR' F' U2\nU\n";
+    let solutions = ["R R U U U D (6c)", "U U F R (4c)", "U U U (3c)"];
     for (table, concurrency) in [(table.as_str(), "0"), (&table, "1"), (h0(), "1")] {
-        let output = ok(&on(table, "cw", &["-c", concurrency], cubes));
-        let mut rows: Vec<&str> = output.lines().collect();
-        let end = format!(" concurrency {concurrency} metric cw");
-        assert!(rows.pop().is_some_and(|total| total.ends_with(&end)));
-        rows.sort_unstable();
-        for (row, (length, solution)) in rows.iter().zip([
-            ("6", "R R U U U D (6c)"),
-            ("4", "U U F R (4c)"),
-            ("3", "U U U (3c)"),
-        ]) {
-            assert_eq!(row.split(' ').nth(2), Some(length), "{row}");
-            assert!(row.ends_with(&format!(" {solution}")), "{row}");
-        }
-        assert_eq!(rows.len(), 3);
+        check_solutions(cw, table, concurrency, cubes, &solutions);
     }
-    let output = ok(&on(&table, "cw", &["--fast", "U D'"], ""));
+    let output = ok(&solve_in(cw, &table, &["--fast", "U D'"], ""));
     let length = "\nlength   4c (clockwise quarter turns only; optimal, verified)\n";
     assert!(output.contains(length), "{output}");
-    let output = ok(&on(&table, "cw", &["--fast", "--json", "U D'"], ""));
-    let report: Value = serde_json::from_str(output.trim()).unwrap();
-    assert_eq!(
-        (&report["metric"], &report["length"]),
-        (&"cw".into(), &4.into())
-    );
+    let report = json(&solve_in(cw, &table, &["--fast", "--json", "U D'"], ""));
+    assert_eq!(report["metric"], "cw");
+    assert_eq!(report["length"], 4);
     // Lists.
-    let args = ["--max-length", "4"];
-    let (list, total) = parse_lists(&ok(&on(&table, "cw", &args, "U2 D2\n")), 1);
+    let out = solve_in(cw, &table, &["--max-length", "4"], "U2 D2\n");
+    let (list, total) = parse_lists(&ok(&out), 1);
     assert_eq!(list[0].0[2..5], ["1", "4", "4"]);
     assert!(total.ends_with(" metric cw"), "{total}");
-    let out = on(&table, "cw", &["--max-length", "61"], "U\n");
+    let out = solve_in(cw, &table, &["--max-length", "61"], "U\n");
     assert_eq!(out.status.code(), Some(2));
-    for metric in ["htm", "qtm", "atm"] {
-        let out = on(&table, metric, &[], cubes);
-        assert_eq!(out.status.code(), Some(2));
-        assert!(text(&out.stderr).contains("use --metric cw"));
+    for metric in [Metric::Htm, Metric::Qtm, Metric::Atm] {
+        check_refused(&solve_in(metric, &table, &[], cubes), "use --metric cw");
     }
 }
 
@@ -1630,7 +1571,7 @@ fn solve_time_limit() {
         "0.05",
         "R U F2 D L' B",
     ];
-    let out = ok(&run(SOLVE, &[&fast[..], &list[..]].concat(), ""));
+    let out = ok(&solve_fast_on_h0(&list));
     assert!(out.contains("\noptimal  6 moves\n"), "{out}");
     let flag = "\nstopped: the time limit was reached; complete up to ";
     assert!(out.contains(flag), "{out}");
