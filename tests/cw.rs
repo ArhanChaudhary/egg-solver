@@ -349,6 +349,29 @@ fn cw_is_at_least_qtm() {
     }
 }
 
+/// Brute force's lengths also on tables of a base so low that no entry of
+/// some groups is within its codes: their minimum, 15, is no bound.
+#[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+fn cw_lengths_on_tables_of_low_bases() {
+    let cubes: Vec<_> = (4..=11)
+        .flat_map(|length| scrambles(60 + length as u64, length, 3))
+        .collect();
+    let want: Vec<usize> = cubes.iter().map(distance).collect();
+    for (metric, base) in [
+        (Metric::Htm, 4),
+        (Metric::Qtm, 5),
+        (Metric::Atm, 4),
+        (Metric::Cw, 6),
+    ] {
+        let table = h0(metric, base);
+        let mut entries = (0..).map_while(|index| table.get(index));
+        assert!(entries.any(|entry| entry == (3, 15)), "{metric:?}");
+        let solver = Solver::with_metric(corners_cw(), &table, Metric::Cw).unwrap();
+        check_engines(&solver, &cubes, &want);
+    }
+}
+
 /// A search in another metric takes no CW table, and a solver of a CW table
 /// or corner table is one of CW.
 #[test]
