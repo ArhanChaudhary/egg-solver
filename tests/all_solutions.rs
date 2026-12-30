@@ -9,45 +9,28 @@
 //! within that many moves of solved (a table of all such positions) is
 //! not searched further. The tables are h0 tables made in memory.
 
+mod common;
+
+use common::engines::{lists, lists_of, parallel_map, Engine, LIST_ENGINES as ENGINES};
+use common::{cube_of, scrambles, scrambles_of, solver_on_htm_tables, unfiltered};
 use egg_solver::cubie::{format_moves, parse_moves, CubieCube, Move, Rng};
 use egg_solver::lanes::share;
 use egg_solver::metric::Metric;
-use egg_solver::solutions::{Options, Solutions};
+use egg_solver::solutions::{Options, Solutions, Stopped};
 use egg_solver::solver::Solver;
-use egg_solver::tables::{Cocsep, H48Table};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-/// The cocsep table, HTM depths (built once).
-fn corners() -> &'static Cocsep {
-    static CORNERS: OnceLock<Cocsep> = OnceLock::new();
-    CORNERS.get_or_init(|| Cocsep::generate().unwrap())
-}
-
-/// An HTM h0 table of base `base` (generated once each): base 8 as the
+/// A solver of `metric` on HTM tables, h0 with base `base`: base 8 as the
 /// binaries make it (bounds up to 11: one job per iteration below 12
 /// moves), base 2 with bounds up to 5, so that the iterations of 6 to 9
 /// moves and more run on jobs of 1 to 4 moves, as those of 18 and more do
 /// on big tables. (HTM tables bound QTM searches too.)
-fn h0(base: u8) -> &'static H48Table {
-    static TABLES: OnceLock<Mutex<HashMap<u8, &'static H48Table>>> = OnceLock::new();
-    let mut tables = TABLES.get_or_init(Default::default).lock().unwrap();
-    tables.entry(base).or_insert_with(|| {
-        let threads = egg_solver::thread_count();
-        let (table, _) =
-            unsafe { egg_solver::generate(corners(), 0, base, None, &[], threads) }.unwrap();
-        Box::leak(Box::new(table))
-    })
-}
-
 fn solver(base: u8, metric: Metric) -> Solver<'static> {
-    Solver::with_metric(corners(), h0(base), metric).unwrap()
-}
-
-fn cube_of(moves: &str) -> CubieCube {
-    CubieCube::SOLVED
-        .apply_moves(&parse_moves(moves).unwrap())
-        .unwrap()
+    solver_on_htm_tables(metric, base)
 }
 
 // ---------------------------------------------------------------------
@@ -87,10 +70,8 @@ fn turn(cube: &CubieCube, mv: u8) -> CubieCube {
 /// distance: level by level, each level from the ones one and (QTM half
 /// turns) two below.
 fn ball(metric: Metric) -> &'static HashMap<CubieCube, u8> {
-    static BALLS: OnceLock<Mutex<HashMap<Metric, &'static HashMap<CubieCube, u8>>>> =
-        OnceLock::new();
-    let mut balls = BALLS.get_or_init(Default::default).lock().unwrap();
-    balls.entry(metric).or_insert_with(|| {
+    static BALLS: [OnceLock<HashMap<CubieCube, u8>>; 4] = [const { OnceLock::new() }; 4];
+    BALLS[metric as usize].get_or_init(|| {
         let mut distance = HashMap::new();
         distance.insert(CubieCube::SOLVED, 0u8);
         let mut levels = vec![vec![CubieCube::SOLVED]];
@@ -102,8 +83,7 @@ fn ball(metric: Metric) -> &'static HashMap<CubieCube, u8> {
                 };
                 for cube in &levels[from] {
                     let child = turn(cube, mv);
-                    if let std::collections::hash_map::Entry::Vacant(entry) = distance.entry(child)
-                    {
+                    if let Entry::Vacant(entry) = distance.entry(child) {
                         entry.insert(u8::try_from(d).unwrap());
                         level.push(child);
                     }
@@ -111,7 +91,7 @@ fn ball(metric: Metric) -> &'static HashMap<CubieCube, u8> {
             }
             levels.push(level);
         }
-        Box::leak(Box::new(distance))
+        distance
     })
 }
 
@@ -253,83 +233,54 @@ impl Truth {
 /// `Truth::of` for each cube, with the solutions up to `extra` moves above
 /// its optimum (found by longer and longer searches), on all threads.
 fn truths(cubes: &[CubieCube], metric: Metric, extra: usize) -> Vec<Truth> {
-    let out: Vec<Mutex<Option<Truth>>> = cubes.iter().map(|_| Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    // (Built before the threads need it.)
-    ball(metric);
-    std::thread::scope(|scope| {
-        for _ in 0..egg_solver::thread_count().min(16) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(cube) = cubes.get(i) else {
-                    break;
-                };
-                let optimal = (0..=usize::from(metric.max_target()))
-                    .find(|&n| !Truth::of(cube, metric, n).solutions.is_empty())
-                    .unwrap();
-                *out[i].lock().unwrap() = Some(Truth::of(cube, metric, optimal + extra));
-            });
-        }
+    let threads = egg_solver::thread_count().min(16);
+    let truths = parallel_map(cubes, threads, |cube| {
+        let optimal = (0..=usize::from(metric.max_target()))
+            .find(|&n| !Truth::of(cube, metric, n).solutions.is_empty())
+            .unwrap();
+        Truth::of(cube, metric, optimal + extra)
     });
-    out.into_iter()
-        .map(|truth| truth.into_inner().unwrap().unwrap())
-        .collect()
+    let (cubes, solutions) = (cubes.len(), count_solutions(&truths));
+    eprintln!("{metric}: {cubes} cubes, {solutions} solutions up to {extra} above optimal");
+    truths
+}
+
+fn count_solutions(truths: &[Truth]) -> usize {
+    truths.iter().map(|truth| truth.solutions.len()).sum()
 }
 
 // ---------------------------------------------------------------------
-// The engines
+// Checks of lists
 // ---------------------------------------------------------------------
 
-/// How to run a search: the recursive solver, or the share mode with
-/// (threads, lanes, cubes in progress).
-#[derive(Clone, Copy, Debug)]
-enum Engine {
-    Recursive,
-    Share(usize, usize, usize),
-}
-
-const ENGINES: [Engine; 7] = [
-    Engine::Recursive,
-    Engine::Share(1, 1, 1),
-    Engine::Share(1, 6, usize::MAX),
-    Engine::Share(2, 3, 1),
-    Engine::Share(3, 5, usize::MAX),
-    Engine::Share(8, 4, 1),
-    Engine::Share(16, 8, 2),
-];
-
-/// The lists of `cubes`, in their order.
-fn lists(
-    engine: Engine,
-    solver: &Solver,
-    cubes: &[CubieCube],
-    options: &Options,
-) -> Vec<Solutions> {
-    match engine {
-        Engine::Recursive => cubes
-            .iter()
-            .map(|cube| solver.all_solutions(cube, options).0)
-            .collect(),
-        Engine::Share(threads, lanes, max_active) => {
-            let get = |i: usize| cubes.get(i).copied();
-            let out = Mutex::new(vec![None; cubes.len()]);
-            let done = |i: usize, list: Solutions, _, _| {
-                let mut out = out.lock().unwrap();
-                assert!(out[i].is_none(), "cube {i} reported twice");
-                out[i] = Some(list);
-            };
-            share::all_solutions(solver, &get, threads, lanes, max_active, options, &done).unwrap();
-            let out = out.into_inner().unwrap();
-            out.into_iter()
-                .map(|list| list.expect("not reported"))
-                .collect()
-        }
+/// Check the solutions of a list: each is replayed, canonical and within the
+/// list's limit; they are in order, each once, and `counts` counts them.
+fn check_solutions(what: &str, metric: Metric, cube: &CubieCube, list: &Solutions) {
+    for solution in &list.solutions {
+        let text = format_moves(solution);
+        assert_eq!(
+            cube.apply_moves(solution),
+            Some(CubieCube::SOLVED),
+            "{what}: {text} does not solve the cube"
+        );
+        assert!(is_canonical(solution), "{what}: {text} is not canonical");
+        assert!(
+            length(metric, solution) <= usize::from(list.max_length),
+            "{what}: {text} too long"
+        );
     }
+    let key = |s: &Vec<u8>| (length(metric, s), s.clone());
+    assert!(
+        list.solutions.windows(2).all(|w| key(&w[0]) < key(&w[1])),
+        "{what}: not in order, or a solution twice"
+    );
+    let counts: usize = list.counts(metric).iter().map(|&(_, count)| count).sum();
+    assert_eq!(counts, list.solutions.len(), "{what}: counts");
 }
 
 /// Check a list against brute force's `truth` (which reaches at least the
-/// list's limit): the same set, each solution once, replayed, canonical,
-/// within the limit, in order; and the list's limits as `options` say.
+/// list's limit): `check_solutions`, the same set, and the list's limits as
+/// `options` say.
 fn check(
     what: &str,
     cube: &CubieCube,
@@ -351,21 +302,7 @@ fn check(
     assert_eq!(usize::from(list.max_length), limit, "{what}: max_length");
     assert!(!list.truncated, "{what}: truncated");
     assert_eq!(list.complete_length, list.max_length, "{what}");
-    for solution in &list.solutions {
-        let text = format_moves(solution);
-        assert_eq!(
-            cube.apply_moves(solution),
-            Some(CubieCube::SOLVED),
-            "{what}: {text} does not solve the cube"
-        );
-        assert!(is_canonical(solution), "{what}: {text} is not canonical");
-        assert!(length(metric, solution) <= limit, "{what}: {text} too long");
-    }
-    let key = |s: &Vec<u8>| (length(metric, s), s.clone());
-    assert!(
-        list.solutions.windows(2).all(|w| key(&w[0]) < key(&w[1])),
-        "{what}: not in order, or a solution twice"
-    );
+    check_solutions(what, metric, cube, list);
     let want = truth.up_to(metric, limit);
     let got: BTreeSet<Vec<u8>> = list.solutions.iter().cloned().collect();
     let show = |set: &BTreeSet<Vec<u8>>, other: &BTreeSet<Vec<u8>>| {
@@ -384,8 +321,6 @@ fn check(
         show(&want, &got),
         show(&got, &want)
     );
-    let counts: usize = list.counts(metric).iter().map(|&(_, count)| count).sum();
-    assert_eq!(counts, list.solutions.len(), "{what}: counts");
 }
 
 /// Check every engine's lists of `cubes` for each of `options` against
@@ -410,19 +345,6 @@ fn check_engines(
             }
         }
     }
-}
-
-/// Scrambles of 1 to `max_moves` random moves, `per_length` of each.
-fn scrambles(seed: u64, max_moves: usize, per_length: usize) -> Vec<CubieCube> {
-    let mut rng = Rng(seed);
-    let mut cubes = Vec::new();
-    for moves in 1..=max_moves {
-        for _ in 0..per_length {
-            let sequence: Vec<u8> = (0..moves).map(|_| rng.below_u8(18)).collect();
-            cubes.push(CubieCube::SOLVED.apply_moves(&sequence).unwrap());
-        }
-    }
-    cubes
 }
 
 /// The options whose limits are the optimum plus 0, 1 and 2 for every
@@ -482,15 +404,10 @@ fn brute_force_knows_small_cases() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn all_solutions_match_brute_force() {
-    let cubes = scrambles(2026, 8, 6);
+    let cubes = scrambles(2026, 1..=8, 6);
     let truths = truths(&cubes, Metric::Htm, 2);
     let solver = solver(8, Metric::Htm);
     check_engines("h0 base 8", &solver, &cubes, &truths, &PLUS, &ENGINES);
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!(
-        "{} cubes, {solutions} solutions up to 2 above optimal",
-        cubes.len()
-    );
 }
 
 /// The same on a table with low bounds, where iterations of 6 moves and
@@ -501,18 +418,19 @@ fn all_solutions_match_brute_force() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn all_solutions_match_brute_force_on_jobs() {
-    let mut cubes = scrambles(7, 8, 3);
-    for scramble in [
-        "U2 D2 R2 L2 F2 B2",
-        "R2 L2 U2 D2",
-        "U D' R L' F B' U D'",
-        "U R L' F' B U' D R L'",
-        "F2 B2 U D' R2 L2 U D'",
-        "R U R' U' R U R' U'",
-        "U D R L F B",
-    ] {
-        cubes.push(cube_of(scramble));
-    }
+    let mut cubes = scrambles(7, 1..=8, 3);
+    cubes.extend(
+        [
+            "U2 D2 R2 L2 F2 B2",
+            "R2 L2 U2 D2",
+            "U D' R L' F B' U D'",
+            "U R L' F' B U' D R L'",
+            "F2 B2 U D' R2 L2 U D'",
+            "R U R' U' R U R' U'",
+            "U D R L F B",
+        ]
+        .map(cube_of),
+    );
     let truths = truths(&cubes, Metric::Htm, 2);
     let solver = solver(2, Metric::Htm);
     check_engines("h0 base 2", &solver, &cubes, &truths, &PLUS, &ENGINES);
@@ -520,24 +438,13 @@ fn all_solutions_match_brute_force_on_jobs() {
     // of 6 half turns has one per order of its three axes' pairs.)
     let checkerboard = Truth::of(&cube_of("U2 D2 R2 L2 F2 B2"), Metric::Htm, 6);
     assert_eq!(checkerboard.solutions.len(), 6);
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!(
-        "{} cubes, {solutions} solutions up to 2 above optimal",
-        cubes.len()
-    );
 }
 
 /// Scrambles of `moves` random half turns: positions with many solutions
 /// of nearly the same length (half turns of opposite faces commute with
 /// those of the other axes' pairs).
 fn half_turn_scrambles(seed: u64, moves: usize, count: usize) -> Vec<CubieCube> {
-    let mut rng = Rng(seed);
-    (0..count)
-        .map(|_| {
-            let sequence: Vec<u8> = (0..moves).map(|_| 3 * rng.below_u8(6) + 1).collect();
-            CubieCube::SOLVED.apply_moves(&sequence).unwrap()
-        })
-        .collect()
+    scrambles_of(seed, moves..=moves, count, |rng| 3 * rng.below_u8(6) + 1)
 }
 
 /// Positions with many solutions (half-turn scrambles, and scrambles of
@@ -547,20 +454,17 @@ fn half_turn_scrambles(seed: u64, moves: usize, count: usize) -> Vec<CubieCube> 
 fn many_solutions_match_brute_force() {
     let mut cubes = half_turn_scrambles(5, 5, 6);
     cubes.extend(half_turn_scrambles(6, 7, 6));
-    for scramble in [
-        "U D' R L' F B'",
-        "U D R2 L2 U' D'",
-        "R L U2 D2 R' L' U2",
-        "F B' U2 D2 F' B R2",
-    ] {
-        cubes.push(cube_of(scramble));
-    }
-    let truths = truths(&cubes, Metric::Htm, 2);
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!(
-        "{} cubes, {solutions} solutions up to 2 above optimal",
-        cubes.len()
+    cubes.extend(
+        [
+            "U D' R L' F B'",
+            "U D R2 L2 U' D'",
+            "R L U2 D2 R' L' U2",
+            "F B' U2 D2 F' B R2",
+        ]
+        .map(cube_of),
     );
+    let truths = truths(&cubes, Metric::Htm, 2);
+    let solutions = count_solutions(&truths);
     assert!(solutions > 20 * cubes.len(), "{solutions}: not many");
     for base in [8, 2] {
         let solver = solver(base, Metric::Htm);
@@ -578,15 +482,7 @@ fn many_solutions_match_brute_force() {
 fn detours_are_left_out() {
     let htm = Metric::Htm;
     let cubes: Vec<CubieCube> = ["R", "U2", "R U", "U D", "R2 L2", ""].map(cube_of).to_vec();
-    ball(htm);
-    let truths: Vec<Truth> = std::thread::scope(|scope| {
-        let searches: Vec<_> = (cubes.iter())
-            .map(|cube| scope.spawn(|| Truth::of(cube, htm, 10)))
-            .collect();
-        (searches.into_iter())
-            .map(|search| search.join().unwrap())
-            .collect()
-    });
+    let truths = parallel_map(&cubes, cubes.len(), |cube| Truth::of(cube, htm, 10));
     for (cube, truth) in cubes.iter().zip(&truths) {
         assert!(truth.detours > 0, "no detour to leave out");
         if *cube != CubieCube::SOLVED {
@@ -616,7 +512,7 @@ fn detours_are_left_out() {
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn options_agree() {
     let htm = Metric::Htm;
-    let mut cubes = scrambles(31, 7, 2);
+    let mut cubes = scrambles(31, 1..=7, 2);
     cubes.extend(half_turn_scrambles(32, 6, 4));
     let truths = truths(&cubes, htm, 2);
     let solver = solver(8, htm);
@@ -734,25 +630,6 @@ fn truncated_lists_say_so() {
     }
 }
 
-/// Scrambles of 0 to `max_quarter_turns` quarter turns, `per_length` each.
-fn quarter_turn_scrambles(
-    seed: u64,
-    max_quarter_turns: usize,
-    per_length: usize,
-) -> Vec<CubieCube> {
-    let mut rng = Rng(seed);
-    let mut cubes = Vec::new();
-    for turns in 0..=max_quarter_turns {
-        for _ in 0..per_length {
-            let sequence: Vec<u8> = (0..turns)
-                .map(|_| 3 * rng.below_u8(6) + 2 * rng.below_u8(2))
-                .collect();
-            cubes.push(CubieCube::SOLVED.apply_moves(&sequence).unwrap());
-        }
-    }
-    cubes
-}
-
 /// The quarter-turn metric: all optimal solutions and those 2 and 4
 /// quarter turns above (lengths keep their parity), by every engine, on
 /// both tables; half turns in the solutions are written as such.
@@ -760,23 +637,21 @@ fn quarter_turn_scrambles(
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn qtm_solutions_match_brute_force() {
     let qtm = Metric::Qtm;
-    let mut cubes = quarter_turn_scrambles(77, 7, 4);
-    for scramble in [
-        "U2",
-        "U2 D2",
-        "R2 L2 U2 D2",
-        "F2 R2 F2",
-        "U D' R2",
-        "R U2 R'",
-    ] {
-        cubes.push(cube_of(scramble));
-    }
-    let truths = truths(&cubes, qtm, 4);
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!(
-        "QTM: {} cubes, {solutions} solutions up to 4 above optimal",
-        cubes.len()
+    let mut cubes = scrambles_of(77, 0..=7, 4, |rng| {
+        3 * rng.below_u8(6) + 2 * rng.below_u8(2)
+    });
+    cubes.extend(
+        [
+            "U2",
+            "U2 D2",
+            "R2 L2 U2 D2",
+            "F2 R2 F2",
+            "U D' R2",
+            "R U2 R'",
+        ]
+        .map(cube_of),
     );
+    let truths = truths(&cubes, qtm, 4);
     // (`plus 1` and `plus 3` list what `plus 0` and `plus 2` do.)
     let options = [
         Options::all_optimal(),
@@ -898,7 +773,7 @@ fn short_symmetric_positions(per_kind: usize) -> Vec<CubieCube> {
     fn walk(
         cube: &CubieCube,
         sequence: &mut Vec<u8>,
-        kinds: &mut std::collections::BTreeMap<(usize, bool), Vec<CubieCube>>,
+        kinds: &mut BTreeMap<(usize, bool), Vec<CubieCube>>,
         per_kind: usize,
     ) {
         if !sequence.is_empty() {
@@ -919,16 +794,14 @@ fn short_symmetric_positions(per_kind: usize) -> Vec<CubieCube> {
             }
         }
     }
-    let mut kinds = std::collections::BTreeMap::new();
+    let mut kinds = BTreeMap::new();
     walk(&CubieCube::SOLVED, &mut Vec::new(), &mut kinds, per_kind);
     kinds.into_values().flatten().collect()
 }
 
-/// The kinds of symmetry among `cubes`, for the test log.
-fn kinds_of(cubes: &[CubieCube]) -> String {
-    let kinds: BTreeSet<(usize, bool)> = cubes.iter().map(symmetry_kind).collect();
-    let name = |&(order, anti): &(usize, bool)| format!("{order}{}", if anti { "a" } else { "" });
-    kinds.iter().map(name).collect::<Vec<_>>().join(" ")
+/// The kinds of symmetry among `cubes`.
+fn symmetry_kinds(cubes: &[CubieCube]) -> BTreeSet<(usize, bool)> {
+    cubes.iter().map(symmetry_kind).collect()
 }
 
 /// Cubes with symmetries, where the searches run only the jobs that the
@@ -942,12 +815,7 @@ fn kinds_of(cubes: &[CubieCube]) -> String {
 fn symmetric_positions_match_brute_force() {
     let htm = Metric::Htm;
     let cubes = short_symmetric_positions(2);
-    let kinds: BTreeSet<(usize, bool)> = cubes.iter().map(symmetry_kind).collect();
-    eprintln!(
-        "{} symmetric positions of at most 5 moves, kinds (symmetries, a: antisymmetric): {}",
-        cubes.len(),
-        kinds_of(&cubes)
-    );
+    let kinds = symmetry_kinds(&cubes);
     // (Small and larger groups, with and without an antisymmetry.)
     let want = [
         (2, false),
@@ -968,8 +836,7 @@ fn symmetric_positions_match_brute_force() {
     }
     // Without the filter (`sym_start` off): the same lists, more nodes.
     let filtered = solver(1, htm);
-    let mut plain = solver(1, htm);
-    plain.sym_start = false;
+    let plain = unfiltered(solver(1, htm));
     let (mut nodes, mut plain_nodes) = (0, 0);
     for cube in &cubes {
         let (list, stats) = filtered.all_solutions(cube, &Options::plus(4));
@@ -987,9 +854,9 @@ fn symmetric_positions_match_brute_force() {
     // The share mode's jobs are filtered too.
     let share_nodes = |solver: &Solver| {
         let get = |i: usize| cubes.get(i).copied();
-        let nodes = std::sync::atomic::AtomicU64::new(0);
+        let nodes = AtomicU64::new(0);
         let done = |_, _, stats: egg_solver::solver::Stats, _| {
-            nodes.fetch_add(stats.nodes, std::sync::atomic::Ordering::Relaxed);
+            nodes.fetch_add(stats.nodes, Ordering::Relaxed);
         };
         share::all_solutions(solver, &get, 2, 4, 1, &Options::plus(4), &done).unwrap();
         nodes.into_inner()
@@ -1000,8 +867,6 @@ fn symmetric_positions_match_brute_force() {
         2 * nodes < plain_nodes,
         "the filter dropped little: {nodes} of {plain_nodes}"
     );
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!("{solutions} solutions up to 4 above optimal");
 }
 
 /// Longer symmetric positions (6 to 8 moves: the checkerboard with all 48
@@ -1025,8 +890,7 @@ fn longer_symmetric_positions_match_brute_force() {
     ]
     .map(cube_of)
     .to_vec();
-    eprintln!("longer symmetric positions, kinds: {}", kinds_of(&cubes));
-    let kinds: BTreeSet<(usize, bool)> = cubes.iter().map(symmetry_kind).collect();
+    let kinds = symmetry_kinds(&cubes);
     // (Among them a group of order 6, and all 48 symmetries.)
     assert!(
         kinds.contains(&(6, true)) && kinds.contains(&(48, true)),
@@ -1038,8 +902,6 @@ fn longer_symmetric_positions_match_brute_force() {
         let name = format!("longer symmetric, h0 base {base}");
         check_engines(&name, &solver, &cubes, &truths, &PLUS, &ENGINES);
     }
-    let solutions: usize = truths.iter().map(|t| t.solutions.len()).sum();
-    eprintln!("{solutions} solutions up to 2 above optimal");
 }
 
 /// Cubes with 3 and 24 symmetries, which no position of few moves has
@@ -1049,11 +911,8 @@ fn longer_symmetric_positions_match_brute_force() {
 /// `(scramble, symmetries, optimal length, optimal solutions, solutions up
 /// to one move more)`.
 ///
-/// Brute force does not reach these lengths. The numbers are those of a
-/// build from before the symmetric-start filter, which searched every job
-/// (commit 17be652, on an h8 table, 2026-11-23): the build with the filter
-/// listed the same solutions, one for one, for 39 such cubes, these among
-/// them.
+/// Brute force does not reach these lengths: the numbers are those of
+/// searches of every job, without the symmetric-start filter, on an h8 table.
 const SYMMETRIC_CUBES: [(&str, usize, usize, usize, usize); 6] = [
     ("L F' D2 B D B' D2 F D' L'", 3, 10, 6, 30),
     ("U B R' F2 R B' R' F2 R U'", 3, 10, 12, 36),
@@ -1082,8 +941,8 @@ const TWELVE_SYMMETRIES: (&str, usize, usize, usize) =
     ("U' F' R D F' L' B2 F2 D R' F U R' B' L2 R2 U2", 12, 17, 24);
 
 /// A list of a `SYMMETRIC_CUBES` entry on its own terms: `count` solutions
-/// of `length` moves at most, the first of `optimal` moves; each solves
-/// the cube, is canonical and comes once, in order.
+/// of `length` moves at most, the first of `optimal` moves
+/// (`check_solutions`).
 fn check_symmetric_list(
     what: &str,
     cube: &CubieCube,
@@ -1096,26 +955,8 @@ fn check_symmetric_list(
     assert_eq!(list.complete_length, list.max_length, "{what}");
     assert!(!list.truncated && list.stopped.is_none(), "{what}");
     assert_eq!(list.solutions.len(), count, "{what}: solutions");
-    for solution in &list.solutions {
-        let text = format_moves(solution);
-        assert_eq!(
-            cube.apply_moves(solution),
-            Some(CubieCube::SOLVED),
-            "{what}: {text} does not solve the cube"
-        );
-        assert!(is_canonical(solution), "{what}: {text} is not canonical");
-        assert!(
-            (optimal..=length).contains(&solution.len()),
-            "{what}: {text}"
-        );
-    }
-    let key = |s: &Vec<u8>| (s.len(), s.clone());
-    assert!(
-        list.solutions.windows(2).all(|w| key(&w[0]) < key(&w[1])),
-        "{what}: not in order, or a solution twice"
-    );
-    let counts: usize = list.counts(htm).iter().map(|&(_, count)| count).sum();
-    assert_eq!(counts, count, "{what}: counts");
+    assert_eq!(list.solutions[0].len(), optimal, "{what}: the shortest");
+    check_solutions(what, htm, cube, list);
 }
 
 /// The lists of cubes with 3 and 24 symmetries (`SYMMETRIC_CUBES`): the
@@ -1139,8 +980,7 @@ fn cubes_with_3_and_24_symmetries_have_the_known_lists() {
         let bases: &[u8] = if optimal <= 10 { &[8, 2] } else { &[8] };
         for &base in bases {
             let filtered = solver(base, htm);
-            let mut plain = solver(base, htm);
-            plain.sym_start = false;
+            let plain = unfiltered(solver(base, htm));
             let mut cases = vec![(Options::all_optimal(), (optimal, optimal, count))];
             if short {
                 cases.push((Options::plus(1), (optimal, optimal + 1, count_plus_1)));
@@ -1197,12 +1037,8 @@ fn qtm_symmetric_positions_match_brute_force() {
     cubes.push(cube_of("U D' R L'"));
     ball(qtm);
     cubes.retain(|cube| ball(qtm).get(cube).is_some_and(|&d| d <= 6));
-    let kinds: BTreeSet<(usize, bool)> = cubes.iter().map(symmetry_kind).collect();
-    eprintln!(
-        "QTM: {} symmetric positions, kinds: {}",
-        cubes.len(),
-        kinds_of(&cubes)
-    );
+    let kinds = symmetry_kinds(&cubes);
+    eprintln!("QTM: {} symmetric positions, {kinds:?}", cubes.len());
     assert!(kinds.len() >= 6, "{kinds:?}");
     let truths = truths(&cubes, qtm, 4);
     let options = [Options::all_optimal(), Options::plus(2), Options::plus(4)];
@@ -1223,46 +1059,24 @@ const LONG_SCRAMBLE: &str = "R U F2 D L' B";
 const LONG: u8 = 15;
 const SHORT: u8 = 12;
 
-/// Check a list that was (or may have been) stopped early: every solution
-/// replays, is canonical and has no detour (so it is one of the full
-/// list's), each once and in order; all those of at most `complete_length`
-/// moves are there (`full`: a list that reaches at least that far); and a
-/// list that was not stopped is the whole one.
+/// Check a list that was stopped early: `check_solutions`, no solution has a
+/// detour (so each is one of the full list's), and all those of at most
+/// `complete_length` moves are there, as far as `full` reaches (the whole
+/// list up to a lower limit).
 fn check_stopped(what: &str, cube: &CubieCube, list: &Solutions, full: &Solutions) {
     let htm = Metric::Htm;
+    check_solutions(what, htm, cube, list);
     for solution in &list.solutions {
         let text = format_moves(solution);
-        assert_eq!(
-            cube.apply_moves(solution),
-            Some(CubieCube::SOLVED),
-            "{what}: {text}"
-        );
-        assert!(is_canonical(solution), "{what}: {text} is not canonical");
         assert!(!has_detour(solution, htm), "{what}: {text} has a detour");
-        assert!(
-            solution.len() <= usize::from(list.max_length),
-            "{what}: {text}"
-        );
     }
-    let key = |s: &Vec<u8>| (s.len(), s.clone());
-    assert!(
-        list.solutions.windows(2).all(|w| key(&w[0]) < key(&w[1])),
-        "{what}: not in order, or a solution twice"
-    );
     assert!(!list.truncated, "{what}");
-    let complete = usize::from(list.complete_length);
-    assert!(
-        complete <= usize::from(full.max_length),
-        "{what}: complete {complete}"
-    );
+    let complete = usize::from(list.complete_length.min(full.max_length));
     let up_to = |list: &Solutions| -> Vec<Vec<u8>> {
         let short = |s: &&Vec<u8>| s.len() <= complete;
         list.solutions.iter().filter(short).cloned().collect()
     };
     assert_eq!(up_to(list), up_to(full), "{what}: complete {complete}");
-    if list.stopped.is_none() {
-        assert_eq!(list.complete_length, list.max_length, "{what}");
-    }
 }
 
 /// A tiny time limit on a long list: the search returns at once, the list
@@ -1272,8 +1086,6 @@ fn check_stopped(what: &str, cube: &CubieCube, list: &Solutions, full: &Solution
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn time_limit_stops_a_list() {
-    use egg_solver::solutions::Stopped;
-    use std::time::{Duration, Instant};
     let htm = Metric::Htm;
     let solver = solver(8, htm);
     let cube = cube_of(LONG_SCRAMBLE);
@@ -1289,9 +1101,6 @@ fn time_limit_stops_a_list() {
         assert!(seconds < 20.0, "{what}: stopped after {seconds} s");
         assert!(list.complete_length < LONG, "{what}");
         assert_eq!(list.max_length, LONG, "{what}");
-        // (Should it have got beyond `SHORT`: compared up to there.)
-        let mut list = list;
-        list.complete_length = list.complete_length.min(SHORT);
         check_stopped(&what, &cube, &list, &full);
     }
     // A batch: every cube is stopped by its own clock, the solved cube
@@ -1322,9 +1131,6 @@ fn time_limit_stops_a_list() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cancel_stops_a_list() {
-    use egg_solver::solutions::Stopped;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
     let htm = Metric::Htm;
     let solver = solver(8, htm);
     let cube = cube_of(LONG_SCRAMBLE);
@@ -1344,37 +1150,17 @@ fn cancel_stops_a_list() {
                 std::thread::sleep(Duration::from_millis(30));
                 cancel.store(true, Ordering::Relaxed);
             });
-            match engine {
-                Engine::Recursive => {
-                    taken.store(true, Ordering::Relaxed);
-                    solver.all_solutions(&cube, &options).0
-                }
-                Engine::Share(threads, lanes, max_active) => {
-                    let get = |i: usize| {
-                        taken.store(true, Ordering::Relaxed);
-                        (i == 0).then_some(cube)
-                    };
-                    let out = Mutex::new(None);
-                    let done = |_, list: Solutions, _, _| {
-                        let previous = out.lock().unwrap().replace(list);
-                        assert!(previous.is_none(), "reported twice");
-                    };
-                    share::all_solutions(
-                        &solver, &get, threads, lanes, max_active, &options, &done,
-                    )
-                    .unwrap();
-                    out.into_inner().unwrap().expect("not reported")
-                }
-            }
+            let get = |i: usize| {
+                taken.store(true, Ordering::Relaxed);
+                (i == 0).then_some(cube)
+            };
+            lists_of(engine, &solver, 1, &get, &options).remove(0)
         });
         let seconds = start.elapsed().as_secs_f64();
         let what = format!("{engine:?}");
         assert_eq!(list.stopped, Some(Stopped::Cancelled), "{what}");
         assert!(seconds < 20.0, "{what}: returned after {seconds} s");
         assert!(list.complete_length < LONG, "{what}");
-        // (Its complete lengths may go beyond `SHORT`: compared up to there.)
-        let mut list = list;
-        list.complete_length = list.complete_length.min(SHORT);
         check_stopped(&what, &cube, &list, &full);
     }
     // Set from the start.
@@ -1388,7 +1174,7 @@ fn cancel_stops_a_list() {
         "below the optimum: {}",
         list.complete_length
     );
-    let reported = std::sync::atomic::AtomicUsize::new(0);
+    let reported = AtomicUsize::new(0);
     let get = |i: usize| (i < 3).then_some(cube);
     let done = |_, _, _, _| {
         reported.fetch_add(1, Ordering::Relaxed);
