@@ -593,14 +593,14 @@ impl Memory {
         std::alloc::Layout::from_size_align(len.max(1), 4096).ok()
     }
 
-    /// Shared mapping of a file (e.g. on hugetlbfs, which gives 1GB pages;
-    /// not measured separately), faulted in at once.
-    /// If `create`, the file is created/truncated to `len` and mapped
-    /// writable, else mapped read-only.
+    /// Shared mapping of a file (e.g. on hugetlbfs, which gives 1 GiB pages),
+    /// faulted in at once. If `create`, the file is created/truncated to `len`
+    /// and mapped writable, else mapped read-only.
     ///
     /// # Errors
     /// If the file cannot be opened, sized or mapped, or is shorter than
     /// `len`.
+    ///
     /// # Safety
     /// The file must not be truncated while mapped. Other handles or mappings
     /// must not access bytes concurrently with a write, or write bytes covered
@@ -840,8 +840,7 @@ impl Drop for Memory {
 // ---------------------------------------------------------------------------
 // H48 table (cube48opt layout): 128-byte rows of 512 2-bit slots, one row
 // per (class, msplit, eoK); the row is indexed by eslot. Each 16-byte group
-// (64 slots) reserves slots 0-1 for a 4-bit minimum over the group. (Neutral
-// at h11 when added; -71% nodes with h0, eslice-groups.)
+// (64 slots) reserves slots 0-1 for a 4-bit minimum over the group.
 // ---------------------------------------------------------------------------
 
 pub const ROW_BYTES: u64 = 128;
@@ -863,41 +862,23 @@ pub fn h48_bytes(k: u32) -> u64 {
     h48_rows(k) * ROW_BYTES
 }
 
-/// Default base value per k (`gen <k> auto`; cube48opt's, confirmed for h4..h8
-/// by nodes/cube on random:200:2026 and by solve speed). Base 9 for h4..h6
-/// (23-67% fewer nodes than base 8, 7-44% fewer than base 10; h6 at 1T and 8
-/// threads 15-20% faster than with base 10); h7: base 10 has 3.5% fewer
-/// nodes, but with 40 lanes is 4-9% faster at 1T and 6.3% slower at 8
-/// threads: a tie, so base 9 (generated in 30 s instead of 5 min on 8
-/// cores); h8: base 10 (10% fewer nodes than base 9); h9, h10 as h8 and h11
-/// (base 11: +10% nodes, x-h48); h0..h3 not measured.
+/// Default base value per k in HTM (`gen <k> auto`): cube48opt's. For h4..h8
+/// it is the one with the fewest nodes per cube, or in h7 as fast as base 10
+/// and generated ten times faster.
 #[must_use]
 pub fn default_base(k: u32) -> u8 {
     [7, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10][k as usize]
 }
 
 /// `default_base` of a table of `metric` (`gen <k> auto --metric qtm`).
-/// QTM distances are longer: two more than HTM's base for every k. The QTM
-/// h0 cosets have depths 9 (4.6M entries), 10 (25.2M), 11 (61.7M), 12
-/// (25.0M), 13 (0.3M) and 14 (18): base 9 gives each depth from 10 to 12
-/// its own code, as base 7 does for HTM h0. QTM h7 of base 11 has 3.8% of
-/// its entries at most 11, 21.8% at 12, 58.5% at 13 and 16.3% at 14 or
-/// more (HTM h7 of base 9: 0.6%, 6.0%, 40.8%, 52.8%). Not tuned by solve
-/// speed as the HTM bases were.
 ///
-/// ATM distances are shorter and closer together (each has about 28 times
-/// the positions of the one before, 13 in HTM). By the lookups of whole
-/// searches of random cubes up to 12 moves: h0 and h1 are best with base 6
-/// (16% and 35% fewer than base 5), at h2 and h3 base 7 is as good, at h4
-/// it saves 1.5%, but takes 15 to 30 times as long to generate. By solve
-/// time (50 random cubes, Zen 5, 16 threads) base 7 beats base 6 by 12% at
-/// h5, 23% at h6 and 46% at h7. From h8 on extrapolated: a base more for
-/// every five k.
-///
-/// CW distances are the longest. By solve time on random cubes (Zen 5, 16
-/// threads), against a base less and a base more: h0 57% and 3% less, h1
-/// 23% and 46%, h2 (base 13) 17%, h3 8% and 62%, h4 33% and 31%, h5 (base
-/// 13) 8%, h6 13% and 47%, h7 34% and 8%. From h8 on extrapolated.
+/// * QTM: distances are longer, so two more than in HTM (each of the common
+///   depths of h0 then has a code of its own). Not tuned by solve speed.
+/// * ATM: distances are shorter and closer together. The fastest to search
+///   for h5..h7; below, base 7 saves little and takes 15 to 30 times as long
+///   to generate. From h8 on extrapolated.
+/// * CW: distances are the longest. The fastest to search for h0..h7, from h8
+///   on extrapolated.
 #[must_use]
 pub fn default_base_metric(k: u32, metric: Metric) -> u8 {
     match metric {
@@ -1091,7 +1072,6 @@ impl H48Table {
             return;
         }
         // NTA: each line is read once; less L2 pollution (cocsep data).
-        // (+2.6% at 48T when added, prefetch-nta.)
         // SAFETY: an entry of the table (indices are below its size).
         unsafe {
             crate::prefetch::read_once(self.memory.ptr().wrapping_add((index >> 2) as usize));
@@ -1153,10 +1133,8 @@ pub fn distribution(
 
 /// The source tree this binary was built from, whose `tables/` holds the
 /// `.hugemeta` files of tables on hugetlbfs (which only holds page-sized
-/// files). Stored in a fixed-size buffer so that the binary's layout does not
-/// depend on the length of the build path: otherwise builds from different
-/// worktrees place all code at different offsets, which alone moves benchmark
-/// results by 1-2%.
+/// files). In a buffer of fixed size, so that the length of the build path
+/// moves no code: that alone changes benchmark results by 1-2%.
 static BUILD_DIR: [u8; 256] = {
     let path = env!("CARGO_MANIFEST_DIR").as_bytes();
     assert!(path.len() < 256, "build path too long");

@@ -8,11 +8,11 @@
 //! trailer in the segment's last 4 KiB, with `segment-*` lines added. The
 //! trailer is written last, after the data is in and its checksum checked:
 //! a segment without one is still loading, or its load was interrupted. The
-//! key is legacy ASCII "co" (retained for compatibility), then k, then base (`key`: 0x636f0b0a for h11
-//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one, a CW table's both: `table_key`), so every run of a table finds the same segment; every attach
-//! compares the segment's trailer with the table file's (k, base, size,
-//! distribution, checksum), so a segment of another table under that key is
-//! never used.
+//! key is made of the table's k, base, metric and codes (`table_key`:
+//! 0x636f0b0a for h11 base 10), so every run of a table finds the same
+//! segment; every attach compares the segment's trailer with the table file's
+//! (k, base, size, distribution, checksum), so a segment of another table
+//! under that key is never used.
 //!
 //! A new segment gets 1 GiB pages, else 2 MiB, else 4 KiB pages (as
 //! `ShmPages` allows). Huge pages come from the kernel's hugetlb pool and
@@ -20,15 +20,9 @@
 //! that cannot be had is skipped with a note that says how to get it.
 //! Linux only: elsewhere `LoadMode::Shm` fails and `Auto` skips segments.
 //!
-//! Measured on h7 (3.62 GiB, the 48-core server): a later run attaches the
-//! segment in 0.00 s on 1 GiB pages (0.6 s on 4 KiB pages, mapping 0.95
-//! million pages; 0.00 s with `--prefault 0`), where copying the file from
-//! a ~140 MB/s disk takes 28 s; making it from a file in memory takes 0.10 s
-//! on 1 GiB pages and 1.9 s on 4 KiB pages, its checksum check included. The
-//! search on a segment is as fast as on the same pages otherwise (1T, 6
-//! pairs each: equal to a hugetlbfs map on 1 GiB pages and to a `/dev/shm`
-//! map on 4 KiB pages); 4 KiB pages are 27% slower at 1T and 32% at 48T
-//! than 1 GiB pages.
+//! The search on a segment is as fast as on the same pages otherwise; on
+//! 4 KiB pages it is about 30% slower than on 1 GiB pages, and a later run
+//! takes longer to attach (0.6 s for h7, which has a million of them).
 
 use super::file::{self, LoadOptions, TableError};
 use super::Memory;

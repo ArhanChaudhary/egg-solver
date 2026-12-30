@@ -5,19 +5,18 @@
 //! as is), followed by a 4 KiB text trailer in the last 4 KiB of the file:
 //! a magic line, then `key value` lines (`layout`, `k`, `base`, `bytes`, and
 //! the code `distribution` and `checksum` of the data when known), padded
-//! with NUL bytes. Unknown keys are ignored, except that a `layout` other
-//! than `h48` (the index layout of `coord`), `h48-qtm`, `h48-atm`, `h48-cw` or
-//! `h48-atm-dense-halves` is refused: a variant table (say with a parity bit in place
-//! of an eo bit) must not be read as an h48 one. The three with a metric are
-//! the same layout with distances in that metric (`metric`): distinct
-//! layouts, so that readers without the metric refuse those tables (QTM
-//! values are not lower bounds on HTM distances). The last is that of `dense`.
+//! with NUL bytes. Unknown keys are ignored, but not unknown layouts: a
+//! variant table must not be read as an h48 one. The layouts are `h48` (the
+//! index layout of `coord`, HTM distances), `h48-qtm`, `h48-atm` and `h48-cw`
+//! (the same with distances in that metric, which are no lower bounds for
+//! every search: `metric`) and `h48-atm-dense-halves` (`dense`).
+//!
 //! Files on hugetlbfs are whole 1 GiB pages; their trailer sits in the
-//! slack after the data, so tables made before trailers existed can be
-//! stamped in place (`gen stamp`). Tables without a trailer are described by
-//! a `<path>.meta` sidecar (`k base`, or `k base qtm`, `atm` or `cw`), or,
-//! for tables on hugetlbfs (and legacy `/mnt/huge` paths), by
-//! `tables/<name>.hugemeta` in the build folder. A table can also be loaded
+//! slack after the data, so that a table without one can be stamped in place
+//! (`gen stamp`). Tables without a trailer are described by a `<path>.meta`
+//! sidecar (`k base`, or `k base qtm`, `atm` or `cw`), or, for tables on
+//! hugetlbfs (and `/mnt/huge` paths), by `tables/<name>.hugemeta` in the build
+//! folder. A table can also be loaded
 //! into a shared memory segment that outlives the process (`LoadMode::Shm`,
 //! see `tables::shm`).
 
@@ -684,11 +683,8 @@ pub(crate) fn tune_path(table: &str) -> String {
     }
 }
 
-/// The first line of a tune file made by `bench tune` as it measures now:
-/// the search speed of `solve`'s two modes. (The files of the previous
-/// `bench tune`, which counted the cubes that a stream finished in a few
-/// seconds, have no such line and are not used: on a small table few cubes
-/// finish in that time, and the best lane count was close to chance.)
+/// The first line of a tune file whose numbers are of the search speed of
+/// `solve`'s two modes. A file without it is not used.
 const TUNE_HEADER: &str = "# egg-solver tune 2";
 
 /// How `solve` runs, as far as the best lane count goes.
@@ -738,24 +734,11 @@ pub fn save_tuned_lanes(table: &str, best: &[(TuneMode, usize, usize)]) -> std::
     Ok(path)
 }
 
-/// Lanes per thread when not tuned (`bench tune`): `lanes::DEFAULT_LANES`,
-/// 24, for every table. `solve`'s search (the work-sharing mode) was
-/// fastest with 24 on every table measured, `-c 1` and `-c 0` alike. At 1
-/// thread on Zen 5 (EPYC 9V45, 2026-11-24, 17- and 18-move sets, seconds
-/// with 24, 32, 40, 48 lanes, `-c 1`): h6 4.84, 4.84, 4.96, 5.11; h7 2.69,
-/// 2.73, 2.79, 2.88; h8 9.57, 9.73, 9.87, 10.43; h9 5.11, 5.20, 5.34, 5.59
-/// (16 lanes: 11 to 17% slower, 8: 65 to 76%). At 48 threads there, 24 won
-/// every batch screen of h6 to h10 (docs/performance/PARALLELISM.md). On an
-/// Apple M2 (h6, h7; 1, 4 and 8 threads) 16 to 48 lanes are within 1.5% of
-/// each other, 40 is 2 to 3% slower at 8 threads, and 8 lanes 20% slower.
-/// (Until then: 40 lanes up to h8 and 32 for h9 and h10, from `bench
-/// stream`'s search, where 40 lanes were up to 10% faster than 24 on h7:
-/// its lanes are smaller than the work-sharing mode's.)
-///
-/// In CW `lanes::DEFAULT_LANES_CW`, 16: the lookups of 8 lanes are made
-/// together (`cw::batch`), up to six a lane, and read right away if there are
-/// no others. On h7, `-c 1`, 20 random cubes on Zen 5 (16 threads), seconds
-/// per cube with 8, 16, 24 lanes: 0.391, 0.332, 0.340.
+/// Lanes per thread when not tuned (`bench tune`): `lanes::DEFAULT_LANES`, the
+/// fastest for `solve`'s search (the work-sharing mode) with every table from
+/// h6 to h10, on one thread and on many
+/// (docs/performance/PARALLELISM.md). In CW `lanes::DEFAULT_LANES_CW`, fewer:
+/// each lane makes up to six lookups at once (`cw::batch`).
 #[must_use]
 pub fn untuned_lanes(metric: Metric) -> usize {
     match metric {
@@ -766,14 +749,9 @@ pub fn untuned_lanes(metric: Metric) -> usize {
 
 /// Lanes per thread of `bench stream` (independent cubes, one per lane)
 /// for a table of `k`, unless asked otherwise: `bench tune` measures the
-/// work-sharing mode, not this one. Smaller tables gain from more lanes
-/// (measured, solves/s, 24 -> 40 lanes): h7 +10% at 1T (2.017 -> 2.217)
-/// and at 8 threads (15.43 -> 17.07), also on 1 GiB pages (2.017 -> 2.283
-/// at 1T: not a TLB effect); h8 equal at 1T, +8.9% at 8 threads (26.73 ->
-/// 29.10); h6 equal (+4.5% at 1T, -1 to -5% at 8 threads). h11 keeps
-/// `lanes::DEFAULT_LANES`, 24 (tuned at 1 and 48 threads; 40 is 3.4%
-/// slower at 8 threads, 197.9 -> 191.2). h9 and h10 (no RAM for them
-/// then) get 32, in between. (In CW as `untuned_lanes`.)
+/// work-sharing mode, whose lanes are larger, not this one. h7 and h8 gain up
+/// to 10% from 40 lanes, h11 loses; h9 and h10 get a number in between, not
+/// measured. (In CW as `untuned_lanes`.)
 #[must_use]
 pub fn untuned_stream_lanes(k: u32, metric: Metric) -> usize {
     match (metric, k) {
