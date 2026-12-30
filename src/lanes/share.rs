@@ -2039,7 +2039,7 @@ mod tests {
 
     /// While a first pass's candidate is being reported (taken when the
     /// phases below it ended), a solution found in a later phase, longer,
-    /// is of no use. (It was reported, and could be reported first.)
+    /// is of no use. (Else it could be reported first.)
     #[test]
     fn first_pass_reports_no_longer_solution_while_reporting_one() {
         let solver = tiny_solver();
