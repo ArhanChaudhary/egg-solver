@@ -149,6 +149,31 @@ struct Job {
     inverse_bound: u8,
 }
 
+impl Job {
+    /// The job of no moves: the whole search of `cube`.
+    fn root(cube: Cube, inverse: Cube, normal_bound: u8, inverse_bound: u8) -> Job {
+        Job {
+            moves: [0; 4],
+            len: 0,
+            cost: 0,
+            cube,
+            inverse,
+            stat: 0,
+            normal_bound,
+            inverse_bound,
+        }
+    }
+
+    /// The moves allowed after the job's last one, on the normal side.
+    fn moves_after(&self) -> u32 {
+        if self.len == 0 {
+            ALL_MOVES
+        } else {
+            ALLOWED_AFTER[usize::from(self.moves[usize::from(self.len) - 1] / 3)]
+        }
+    }
+}
+
 /// Face weight compensating for D/L/B prefixes having fewer continuations.
 #[inline(always)]
 fn job_weight(j: &Job) -> u64 {
@@ -160,6 +185,7 @@ fn job_weight(j: &Job) -> u64 {
 }
 
 /// The path of the current search and its counters.
+#[derive(Default)]
 struct SearchState {
     /// Moves applied to the normal cube, from the root.
     moves: [u8; 32],
@@ -170,6 +196,39 @@ struct SearchState {
     stats: Stats,
     /// The current job's statistic.
     stat: u64,
+}
+
+impl SearchState {
+    /// Add move `mv` to the path: of the normal cube, or a premove.
+    #[inline(always)]
+    fn push(&mut self, normal: bool, mv: u8) {
+        if normal {
+            self.moves[self.n_moves] = mv;
+            self.n_moves += 1;
+        } else {
+            self.premoves[self.n_premoves] = mv;
+            self.n_premoves += 1;
+        }
+    }
+
+    /// Take back the last `push` with the same `normal`.
+    #[inline(always)]
+    fn pop(&mut self, normal: bool) {
+        if normal {
+            self.n_moves -= 1;
+        } else {
+            self.n_premoves -= 1;
+        }
+    }
+
+    /// The solution that the path is: the moves, then the premoves inverted
+    /// and in reverse order.
+    fn solution(&self) -> Vec<u8> {
+        let mut solution = self.moves[..self.n_moves].to_vec();
+        let premoves = self.premoves[..self.n_premoves].iter().rev();
+        solution.extend(premoves.map(|&mv| inverse_move(mv)));
+        solution
+    }
 }
 
 /// A child of a search node, while its bounds are looked up.
@@ -204,8 +263,6 @@ const FOUND: u8 = 0xFE;
 /// the search for one solution has the code and the state it has without
 /// the other.)
 trait Found: Copy {
-    /// Whether solutions are recorded.
-    const ALL: bool;
     /// Record the solution of the path in `state`. Returns whether the
     /// search goes on (false: there are more solutions than asked for).
     fn record(self, state: &SearchState) -> bool;
@@ -216,7 +273,6 @@ trait Found: Copy {
 struct One;
 
 impl Found for One {
-    const ALL: bool = false;
     #[inline(always)]
     fn record(self, _: &SearchState) -> bool {
         false
@@ -224,25 +280,32 @@ impl Found for One {
 }
 
 impl Found for &RefCell<Collector> {
-    const ALL: bool = true;
     fn record(self, state: &SearchState) -> bool {
-        let mut solution = state.moves[..state.n_moves].to_vec();
-        let premoves = state.premoves[..state.n_premoves].iter().rev();
-        solution.extend(premoves.map(|&mv| inverse_move(mv)));
         // (Borrowed only here: never twice.)
         self.try_borrow_mut()
-            .is_ok_and(|mut collector| collector.offer(&solution))
+            .is_ok_and(|mut collector| collector.offer(&state.solution()))
     }
 }
 
-/// Half turns are left out on one side when the other side's bound is
-/// within this many moves of the moves left (`bound + slack >= remaining`):
-/// a half turn keeps the other side's coset, hence its bound, and costs
-/// one move (HTM: slack 0, the bound must be below `remaining`) or two
-/// (QTM: slack 1, at most `remaining - 2`).
+/// The moves of each side (normal, inverse) less the half turns that cannot
+/// lead to a solution in the `remaining` moves left. A half turn keeps the
+/// other side's coset, hence its bound: with that bound tight, too few moves
+/// are left after it. (It costs one move, or two in QTM, where a bound one
+/// below `remaining` is tight as well.)
 #[inline(always)]
-pub(crate) const fn half_turn_slack(qtm: bool) -> u8 {
-    qtm as u8
+fn useful_moves<const QTM: bool>(
+    (mut normal_moves, mut inverse_moves): (u32, u32),
+    (normal_bound, inverse_bound): (u8, u8),
+    remaining: u8,
+) -> (u32, u32) {
+    let slack = u8::from(QTM);
+    if inverse_bound + slack >= remaining {
+        normal_moves &= QUARTER_TURNS;
+    }
+    if normal_bound + slack >= remaining {
+        inverse_moves &= QUARTER_TURNS;
+    }
+    (normal_moves, inverse_moves)
 }
 
 /// Lower bounds learned for the children of a node, for sibling pruning
@@ -578,12 +641,7 @@ impl<'a> Solver<'a> {
     fn extend_jobs<const QTM: bool>(jobs: &[Job], filter: &SymFilter) -> Vec<Job> {
         let mut out = Vec::with_capacity(jobs.len() * 15);
         for j in jobs {
-            let allowed = if j.len == 0 {
-                ALL_MOVES
-            } else {
-                ALLOWED_AFTER[(j.moves[j.len as usize - 1] / 3) as usize]
-            };
-            let mut todo = allowed;
+            let mut todo = j.moves_after();
             while let Some(mv) = Move::lowest(todo) {
                 todo ^= todo.isolate_lowest_one();
                 let mut child = *j;
@@ -651,26 +709,9 @@ impl<'a> Solver<'a> {
         let normal_bound = self.lower_bound(cube);
         let inverse_bound = self.lower_bound(inverse);
         let filter = self.sym_filter(cube, inverse);
-        let mut state = SearchState {
-            moves: [0; 32],
-            n_moves: 0,
-            premoves: [0; 32],
-            n_premoves: 0,
-            stats: Stats::default(),
-            stat: 0,
-        };
-        let mut jobs = vec![Job {
-            moves: [0; 4],
-            len: 0,
-            cost: 0,
-            cube,
-            inverse,
-            stat: 0,
-            normal_bound,
-            inverse_bound,
-        }];
+        let mut state = SearchState::default();
+        let mut jobs = vec![Job::root(cube, inverse, normal_bound, inverse_bound)];
         let mut target = self.first_target(cube, normal_bound, inverse_bound);
-        let slack = half_turn_slack(QTM);
         loop {
             // (Also keeps the moves within `SearchState::moves`.)
             if target > self.max_target() {
@@ -686,63 +727,57 @@ impl<'a> Solver<'a> {
                 jobs.sort_by_key(|j| std::cmp::Reverse(j.stat * job_weight(j)));
             }
             for j in &mut jobs {
-                // (At least 1: `job_len`.)
-                let remaining_depth = target - j.cost;
-                let (normal_bound, inverse_bound) = (j.normal_bound, j.inverse_bound);
                 state.stat = 0;
-                if normal_bound > remaining_depth
-                    || inverse_bound > remaining_depth
-                    || (j.len > 0 && j.cube.is_solved())
-                {
-                    j.stat = 0;
-                    continue;
-                }
-                let mut normal_moves = if j.len == 0 {
-                    ALL_MOVES
-                } else {
-                    ALLOWED_AFTER[(j.moves[j.len as usize - 1] / 3) as usize]
-                };
-                let mut inverse_moves = ALL_MOVES;
-                // A tight bound on one side: a half turn on the other side
-                // keeps it (see `search`), so only quarter turns can help.
-                if inverse_bound + slack >= remaining_depth {
-                    normal_moves &= QUARTER_TURNS;
-                }
-                if normal_bound + slack >= remaining_depth {
-                    inverse_moves &= QUARTER_TURNS;
-                }
-                for (to, &mv) in state
-                    .moves
-                    .iter_mut()
-                    .zip(&j.moves)
-                    .take(usize::from(j.len))
-                {
-                    *to = mv;
-                }
-                state.n_moves = j.len as usize;
-                state.n_premoves = 0;
-                let found = self.search::<QTM, One>(
-                    &mut state,
-                    j.cube,
-                    j.inverse,
-                    normal_bound,
-                    inverse_bound,
-                    normal_moves,
-                    inverse_moves,
-                    remaining_depth,
-                    One,
-                ) == FOUND;
+                let found = self.search_job::<QTM, One>(&mut state, j, target, One);
                 j.stat = state.stat;
                 if found {
-                    let mut solution: Vec<u8> = state.moves[..state.n_moves].to_vec();
-                    for k in (0..state.n_premoves).rev() {
-                        solution.push(inverse_move(state.premoves[k]));
-                    }
-                    return (Some(solution), state.stats);
+                    return (Some(state.solution()), state.stats);
                 }
             }
             target += self.target_step();
         }
+    }
+
+    /// Search job `j` for the solutions of `target` moves. Returns whether
+    /// the search is to stop (`search`'s `FOUND`).
+    fn search_job<const QTM: bool, F: Found>(
+        &self,
+        state: &mut SearchState,
+        j: &Job,
+        target: u8,
+        found: F,
+    ) -> bool {
+        // (At least 1: `job_len`.)
+        let remaining_depth = target - j.cost;
+        // (Nothing is missed below a job that solves the cube: its iteration
+        // was an earlier one, or every sequence that starts with it has a
+        // detour, see `crate::solutions`.)
+        if j.normal_bound > remaining_depth
+            || j.inverse_bound > remaining_depth
+            || (j.len > 0 && j.cube.is_solved())
+        {
+            return false;
+        }
+        let (normal_moves, inverse_moves) = useful_moves::<QTM>(
+            (j.moves_after(), ALL_MOVES),
+            (j.normal_bound, j.inverse_bound),
+            remaining_depth,
+        );
+        let len = usize::from(j.len);
+        state.moves[..len].copy_from_slice(&j.moves[..len]);
+        state.n_moves = len;
+        state.n_premoves = 0;
+        self.search::<QTM, F>(
+            state,
+            j.cube,
+            j.inverse,
+            j.normal_bound,
+            j.inverse_bound,
+            normal_moves,
+            inverse_moves,
+            remaining_depth,
+            found,
+        ) == FOUND
     }
 
     /// Every distinct solution of `cube` within the limits of `options`
@@ -790,24 +825,8 @@ impl<'a> Solver<'a> {
                 .try_borrow()
                 .map_or(0, |collector| collector.limit())
         };
-        let mut state = SearchState {
-            moves: [0; 32],
-            n_moves: 0,
-            premoves: [0; 32],
-            n_premoves: 0,
-            stats: Stats::default(),
-            stat: 0,
-        };
-        let mut jobs = vec![Job {
-            moves: [0; 4],
-            len: 0,
-            cost: 0,
-            cube,
-            inverse,
-            stat: 0,
-            normal_bound,
-            inverse_bound,
-        }];
+        let mut state = SearchState::default();
+        let mut jobs = vec![Job::root(cube, inverse, normal_bound, inverse_bound)];
         let mut target = self.first_target(cube, normal_bound, inverse_bound);
         if let Ok(mut collector) = collector.try_borrow_mut() {
             collector.start(target);
@@ -834,15 +853,12 @@ impl<'a> Solver<'a> {
         while target <= limit() {
             let job_len = self.job_len(target);
             while jobs.first().is_some_and(|j| usize::from(j.len) < job_len) {
-                jobs = self.extend_all_jobs::<QTM>(&jobs, &filter);
+                jobs = Self::extend_jobs::<QTM>(&jobs, &filter);
+                self.job_bounds(&mut jobs);
             }
-            let mut stopped = false;
-            for j in &jobs {
-                if give_up() || self.search_job_all::<QTM>(&mut state, j, target, &collector) {
-                    stopped = true;
-                    break;
-                }
-            }
+            let stopped = jobs
+                .iter()
+                .any(|j| give_up() || self.search_job::<QTM, _>(&mut state, j, target, &collector));
             // (A stopped iteration is not complete.)
             let go_on = !stopped
                 && collector.try_borrow_mut().is_ok_and(|mut collector| {
@@ -854,94 +870,6 @@ impl<'a> Solver<'a> {
             target += self.target_step();
         }
         (collector.into_inner().finish(), state.stats)
-    }
-
-    /// (All solutions.) Search job `j` for the solutions of `target` moves,
-    /// recording them in `collector`: the job's root as `solve_metric` sets
-    /// it up. Returns whether the search is to stop (more solutions than
-    /// asked for).
-    fn search_job_all<const QTM: bool>(
-        &self,
-        state: &mut SearchState,
-        j: &Job,
-        target: u8,
-        collector: &RefCell<Collector>,
-    ) -> bool {
-        let slack = half_turn_slack(QTM);
-        let remaining_depth = target - j.cost;
-        let (normal_bound, inverse_bound) = (j.normal_bound, j.inverse_bound);
-        // (A job that solves the cube: every sequence that starts with it
-        // has a detour, see `crate::solutions`.)
-        if normal_bound > remaining_depth
-            || inverse_bound > remaining_depth
-            || (j.len > 0 && j.cube.is_solved())
-        {
-            return false;
-        }
-        let mut normal_moves = if j.len == 0 {
-            ALL_MOVES
-        } else {
-            ALLOWED_AFTER[(j.moves[j.len as usize - 1] / 3) as usize]
-        };
-        let mut inverse_moves = ALL_MOVES;
-        if inverse_bound + slack >= remaining_depth {
-            normal_moves &= QUARTER_TURNS;
-        }
-        if normal_bound + slack >= remaining_depth {
-            inverse_moves &= QUARTER_TURNS;
-        }
-        for (to, &mv) in state
-            .moves
-            .iter_mut()
-            .zip(&j.moves)
-            .take(usize::from(j.len))
-        {
-            *to = mv;
-        }
-        state.n_moves = j.len as usize;
-        state.n_premoves = 0;
-        self.search::<QTM, &RefCell<Collector>>(
-            state,
-            j.cube,
-            j.inverse,
-            normal_bound,
-            inverse_bound,
-            normal_moves,
-            inverse_moves,
-            remaining_depth,
-            collector,
-        ) == FOUND
-    }
-
-    /// (All solutions.) Extend jobs by one move, every child that `filter`
-    /// keeps (`SymFilter::keep`) with its bounds: `extend_jobs` and
-    /// `job_bounds` without `dedup`. (Apart from them: they stay the
-    /// one-solution search's own, compiled as before.)
-    fn extend_all_jobs<const QTM: bool>(&self, jobs: &[Job], filter: &SymFilter) -> Vec<Job> {
-        let mut out = Vec::with_capacity(jobs.len() * 15);
-        for j in jobs {
-            let mut todo = if j.len == 0 {
-                ALL_MOVES
-            } else {
-                ALLOWED_AFTER[(j.moves[j.len as usize - 1] / 3) as usize]
-            };
-            while let Some(mv) = Move::lowest(todo) {
-                todo ^= todo.isolate_lowest_one();
-                let mut child = *j;
-                child.moves[child.len as usize] = mv as u8;
-                child.len += 1;
-                child.cost += move_cost(QTM, mv as u8);
-                if !filter.keep(&child.moves[..usize::from(child.len)]) {
-                    continue;
-                }
-                child.cube = j.cube.apply_move(mv);
-                child.inverse = j.inverse.premove_inverse(mv);
-                child.normal_bound = self.lower_bound(child.cube);
-                child.inverse_bound = self.lower_bound(child.inverse);
-                out.push(child);
-            }
-        }
-        out
     }
 
     /// Search for a solution of exactly `remaining_depth` (> 0) more moves.
@@ -977,10 +905,9 @@ impl<'a> Solver<'a> {
     ) -> u8 {
         if remaining_depth == 1 {
             // (In QTM only quarter turns are left: half turns are masked
-            // with one move left, `half_turn_slack`.)
+            // with one move left, `useful_moves`.)
             return Self::last_move(state, cube, normal_moves & inverse_moves, found);
         }
-        let slack = half_turn_slack(QTM);
         // Move the side with fewer moves to try (ties: the normal cube; as
         // the other search techniques of the first version, not measured
         // separately).
@@ -1017,25 +944,11 @@ impl<'a> Solver<'a> {
             if child_remaining == 0 {
                 // (QTM: a half turn with two moves left.) Solved: found.
                 if child.moved.is_solved() {
-                    if normal {
-                        state.moves[state.n_moves] = child.mv;
-                        state.n_moves += 1;
-                    } else {
-                        state.premoves[state.n_premoves] = child.mv;
-                        state.n_premoves += 1;
+                    state.push(normal, child.mv);
+                    if !found.record(state) {
+                        return FOUND;
                     }
-                    if F::ALL {
-                        let go_on = found.record(state);
-                        if normal {
-                            state.n_moves -= 1;
-                        } else {
-                            state.n_premoves -= 1;
-                        }
-                        if go_on {
-                            continue;
-                        }
-                    }
-                    return FOUND;
+                    state.pop(normal);
                 }
                 continue;
             }
@@ -1044,41 +957,23 @@ impl<'a> Solver<'a> {
                 continue;
             }
             // The child's two sides, back in normal/inverse terms.
-            let (mut child_normal_moves, mut child_inverse_moves, child_cube, child_inverse);
-            let (child_normal_bound, child_inverse_bound);
-            if normal {
-                child_normal_moves = ALLOWED_AFTER[face];
-                child_inverse_moves = inverse_moves;
-                child_cube = child.moved;
-                child_inverse = child.other;
-                child_normal_bound = child.moved_bound;
-                child_inverse_bound = child.other_bound;
-                state.moves[state.n_moves] = child.mv;
-                state.n_moves += 1;
+            let after = ALLOWED_AFTER[face];
+            let (child_cube, child_inverse, bounds, moves) = if normal {
+                let bounds = (child.moved_bound, child.other_bound);
+                (child.moved, child.other, bounds, (after, inverse_moves))
             } else {
-                child_normal_moves = normal_moves;
-                child_inverse_moves = ALLOWED_AFTER[face];
-                child_cube = child.other;
-                child_inverse = child.moved;
-                child_normal_bound = child.other_bound;
-                child_inverse_bound = child.moved_bound;
-                state.premoves[state.n_premoves] = child.mv;
-                state.n_premoves += 1;
-            }
-            // A tight bound on one side: a half turn on the other side keeps
-            // that side's coset, hence its bound, so it cannot finish in time.
-            if child_inverse_bound + slack >= child_remaining {
-                child_normal_moves &= QUARTER_TURNS;
-            }
-            if child_normal_bound + slack >= child_remaining {
-                child_inverse_moves &= QUARTER_TURNS;
-            }
+                let bounds = (child.other_bound, child.moved_bound);
+                (child.other, child.moved, bounds, (normal_moves, after))
+            };
+            let (child_normal_moves, child_inverse_moves) =
+                useful_moves::<QTM>(moves, bounds, child_remaining);
+            state.push(normal, child.mv);
             let result = self.search::<QTM, F>(
                 state,
                 child_cube,
                 child_inverse,
-                child_normal_bound,
-                child_inverse_bound,
+                bounds.0,
+                bounds.1,
                 child_normal_moves,
                 child_inverse_moves,
                 child_remaining,
@@ -1087,11 +982,7 @@ impl<'a> Solver<'a> {
             if result == FOUND {
                 return FOUND;
             }
-            if normal {
-                state.n_moves -= 1;
-            } else {
-                state.n_premoves -= 1;
-            }
+            state.pop(normal);
             // Bound learned for the child: prunes its same-face siblings and
             // possibly this whole node.
             learned.note(child.mv, result);
@@ -1112,16 +1003,11 @@ impl<'a> Solver<'a> {
             todo ^= todo.isolate_lowest_one();
             state.stats.nodes += 1;
             if cube.apply_move(mv).is_solved() {
-                state.moves[state.n_moves] = mv as u8;
-                state.n_moves += 1;
-                if F::ALL {
-                    let go_on = found.record(state);
-                    state.n_moves -= 1;
-                    if go_on {
-                        continue;
-                    }
+                state.push(true, mv as u8);
+                if !found.record(state) {
+                    return FOUND;
                 }
-                return FOUND;
+                state.pop(true);
             }
         }
         0
