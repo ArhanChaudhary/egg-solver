@@ -263,6 +263,7 @@ struct Marks<'a> {
     head: usize,
 }
 
+/// Marks that wait for their table entry (also in `dfs`).
 const RING: usize = 32;
 
 /// An empty ring slot.

@@ -59,8 +59,8 @@
 //! deeper prefix (`PREFIX_DEPTH_CW`).
 
 use super::{
-    clear, decode_index, for_chunks, Chunks, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES,
-    QUARTER_MOVES,
+    clear, decode_index, for_chunks, Chunks, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES, EMPTY,
+    QUARTER_MOVES, RING,
 };
 use crate::atm::moves as axis;
 use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
@@ -76,8 +76,8 @@ use crate::tables::{
 };
 use hashbrown::HashSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 /// Largest depth of the BFS prefix (see the module docs). Deeper costs memory
 /// (depth 9 has 86M entries), shallower costs more redundant DFS paths.
@@ -430,8 +430,7 @@ fn row_slots(codes: Codes) -> u64 {
 
 /// Leaf marks of one thread, in a ring: each index is prefetched when it is
 /// pushed and applied `RING` pushes later, so that ~`RING` table misses are
-/// in flight (batched prefetched writes; not measured separately).
-/// (`DENSE`: of a table with dense codes.)
+/// in flight. (`DENSE`: of a table with dense codes.)
 struct Marker<'a, const DENSE: bool> {
     /// The part's words, its first slot and its number of slots.
     words: &'a [AtomicU64],
@@ -447,11 +446,6 @@ struct Marker<'a, const DENSE: bool> {
     depth: u8,
     base: u8,
 }
-
-const RING: usize = 32;
-
-/// An empty ring slot.
-const EMPTY: u64 = u64::MAX;
 
 impl<'a, const DENSE: bool> Marker<'a, DENSE> {
     /// For the pass of `depth` over `part`, with codes above `base`.
@@ -482,7 +476,7 @@ impl<'a, const DENSE: bool> Marker<'a, DENSE> {
         } else {
             entry_position(local).0
         };
-        prefetch_write(self.words, word);
+        crate::prefetch::write(self.words.as_ptr().wrapping_add(word));
         // SAFETY: `head` is below RING.
         let old = std::mem::replace(unsafe { self.ring.get_unchecked_mut(self.head) }, local);
         self.head = (self.head + 1) % RING;
@@ -529,11 +523,6 @@ fn set_group_min(words: &[AtomicU64], w: usize, depth: u64) {
     if g.load(Relaxed) & 15 == 15 {
         g.fetch_and(!(15 ^ depth), Relaxed);
     }
-}
-
-#[inline(always)]
-fn prefetch_write(words: &[AtomicU64], w: usize) {
-    crate::prefetch::write(words.as_ptr().wrapping_add(w));
 }
 
 /// The costs of the face turns that a pass walks.
@@ -588,16 +577,6 @@ struct Run<'p, 'a> {
 }
 
 impl Run<'_, '_> {
-    /// The index of h11 entry `entry` in the table.
-    #[inline(always)]
-    fn index_of_entry<const DENSE: bool>(&self, entry: u64) -> u64 {
-        if DENSE {
-            self.dense_shape.index_of_key(entry)
-        } else {
-            reduce_key(entry, self.settings.k)
-        }
-    }
-
     /// Mark the hk entries of the coset of leaf `c`.
     #[inline(always)]
     fn mark_leaf<const DENSE: bool>(&self, c: Cube, marker: &mut Marker<DENSE>) {
@@ -626,7 +605,7 @@ impl Run<'_, '_> {
             }
         } else {
             for_each_entry(self.corners, c, |e, _, _| {
-                marker.push(self.index_of_entry::<DENSE>(e));
+                marker.push(reduce_key(e, self.settings.k));
             });
         }
     }
@@ -705,12 +684,45 @@ impl Run<'_, '_> {
         }
     }
 
+    /// Mark the ends of the paths from root `key` that begin with one of
+    /// `moves` (`Prefix::root_moves`) and are `remaining` moves long.
+    fn walk_root<const DENSE: bool>(
+        &self,
+        key: u64,
+        moves: u64,
+        remaining: u8,
+        marker: &mut Marker<DENSE>,
+    ) {
+        let metric = self.settings.metric;
+        let c = match metric {
+            Metric::Cw => Coset::<true>::cube(self.corners, key),
+            _ => Coset::<false>::cube(self.corners, key),
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "18 face turns")]
+        let faces = moves as u32;
+        match metric {
+            Metric::Htm => self.walk::<Htm, DENSE>(c, faces, remaining, marker),
+            Metric::Qtm => self.walk::<Qtm, DENSE>(c, faces, remaining, marker),
+            Metric::Atm => self.walk_axes(c, moves, remaining, marker),
+            Metric::Cw => self.walk::<Counterclockwise, DENSE>(c, faces, remaining, marker),
+        }
+    }
+
     /// Mark the prefix levels: every entry of each.
-    fn mark_prefix<const DENSE: bool>(&self, entry_of: fn(u64) -> u64) {
+    fn mark_prefix<const DENSE: bool>(&self) {
+        let entry_of = match self.settings.metric {
+            Metric::Cw => Coset::<true>::entry,
+            _ => Coset::<false>::entry,
+        };
         for (depth, level) in (0u8..).zip(&self.prefix.levels) {
             let mut marker = Marker::<DENSE>::new(self.part, depth, self.settings.base);
             for &key in level {
-                marker.push(self.index_of_entry::<DENSE>(entry_of(key)));
+                let entry = entry_of(key);
+                marker.push(if DENSE {
+                    self.dense_shape.index_of_key(entry)
+                } else {
+                    reduce_key(entry, self.settings.k)
+                });
             }
             marker.flush();
         }
@@ -718,74 +730,31 @@ impl Run<'_, '_> {
 
     /// One pass: mark the cosets at the end of paths of length `depth`.
     fn pass<const DENSE: bool>(&self, depth: u8) -> Result<(), WorkerPanicked> {
-        let base = self.settings.base;
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
         let root_moves = &self.prefix.root_moves;
+        let remaining = depth - self.settings.prefix_depth;
         let chunks = Chunks::new(roots.len(), ROOT_CHUNK);
         let done = AtomicUsize::new(0);
-        let t0 = Instant::now();
-        let finished = std::sync::atomic::AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
         std::thread::scope(|s| {
-            // (The progress thread, if any, is spawned before the workers
-            // run: one of them is this thread. A reporter's progress bar
-            // replaces it.)
             super::progress::start(
                 format_args!("h{} depth {depth}", self.settings.k),
                 roots.len() as u64,
             );
-            // (Without a progress thread if it cannot be started.)
+            // (Spawned before the workers run: one of them is this thread. A
+            // reporter's progress bar replaces it, and the pass goes on without
+            // it if it cannot be started.)
             let progress = (self.settings.verbose && !super::progress::installed()).then(|| {
-                std::thread::Builder::new().spawn_scoped(s, || {
-                    let mut last = Instant::now();
-                    while !finished.load(Relaxed) {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        if last.elapsed().as_secs() >= 10 {
-                            last = Instant::now();
-                            #[expect(clippy::cast_precision_loss, reason = "a progress estimate")]
-                            let f = done.load(Relaxed).min(roots.len()) as f64 / roots.len() as f64;
-                            let el = t0.elapsed().as_secs_f64();
-                            eprintln!(
-                                "[gen h{}] depth {depth}: {:.1}% after {el:.0}s, ~{:.0}s to go",
-                                self.settings.k,
-                                100.0 * f,
-                                el / f.max(1e-9) - el
-                            );
-                        }
-                    }
-                })
+                let print = || self.print_progress(depth, roots.len(), &done, &finished);
+                std::thread::Builder::new().spawn_scoped(s, print)
             });
             let marked = on_threads(self.settings.threads, |_| {
-                let mut marker = Marker::<DENSE>::new(self.part, depth, base);
+                let mut marker = Marker::<DENSE>::new(self.part, depth, self.settings.base);
                 while let Some(range) = chunks.take() {
                     for (&root, &moves) in roots[range.clone()].iter().zip(&root_moves[range]) {
-                        if moves == 0 {
-                            continue;
-                        }
-                        let metric = self.settings.metric;
-                        let c = match metric {
-                            Metric::Cw => Coset::<true>::cube(self.corners, root),
-                            _ => Coset::<false>::cube(self.corners, root),
-                        };
-                        let remaining = depth - self.settings.prefix_depth;
-                        #[expect(clippy::cast_possible_truncation, reason = "18 face turns")]
-                        let faces = moves as u32;
-                        match metric {
-                            Metric::Htm => {
-                                self.walk::<Htm, DENSE>(c, faces, remaining, &mut marker);
-                            }
-                            Metric::Qtm => {
-                                self.walk::<Qtm, DENSE>(c, faces, remaining, &mut marker);
-                            }
-                            Metric::Atm => self.walk_axes(c, moves, remaining, &mut marker),
-                            Metric::Cw => {
-                                self.walk::<Counterclockwise, DENSE>(
-                                    c,
-                                    faces,
-                                    remaining,
-                                    &mut marker,
-                                );
-                            }
+                        if moves != 0 {
+                            self.walk_root(root, moves, remaining, &mut marker);
                         }
                     }
                     done.fetch_add(ROOT_CHUNK, Relaxed);
@@ -799,6 +768,54 @@ impl Run<'_, '_> {
             }
             marked.map(drop)
         })
+    }
+
+    /// Print every 10 seconds how far the pass of `depth` is (`done` of its
+    /// `roots`), until it is `finished`.
+    fn print_progress(&self, depth: u8, roots: usize, done: &AtomicUsize, finished: &AtomicBool) {
+        let start = Instant::now();
+        let mut last = start;
+        while !finished.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            if last.elapsed().as_secs() >= 10 {
+                last = Instant::now();
+                #[expect(clippy::cast_precision_loss, reason = "a progress estimate")]
+                let part = done.load(Relaxed).min(roots) as f64 / roots as f64;
+                let elapsed = start.elapsed().as_secs_f64();
+                eprintln!(
+                    "[gen h{}] depth {depth}: {:.1}% after {elapsed:.0}s, ~{:.0}s to go",
+                    self.settings.k,
+                    100.0 * part,
+                    elapsed / part.max(1e-9) - elapsed
+                );
+            }
+        }
+    }
+
+    /// Mark all cosets up to depth `base + 2`: the prefix, then the passes.
+    /// `rows` and `start` (of their generation) are for the progress lines.
+    fn mark_all<const DENSE: bool>(
+        &self,
+        rows: &Range<u64>,
+        start: Instant,
+    ) -> Result<(), WorkerPanicked> {
+        let settings = self.settings;
+        self.mark_prefix::<DENSE>();
+        for depth in settings.prefix_depth + 1..=settings.base + 2 {
+            let pass_start = Instant::now();
+            self.pass::<DENSE>(depth)?;
+            if settings.verbose {
+                super::progress::line(format_args!(
+                    "[gen h{}] rows {}..{}: depth {depth} in {:.1}s ({:.1}s for these rows)",
+                    settings.k,
+                    rows.start,
+                    rows.end,
+                    pass_start.elapsed().as_secs_f64(),
+                    start.elapsed().as_secs_f64()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -876,13 +893,11 @@ impl<'c> Generator<'c> {
         let Settings {
             k,
             base,
-            prefix_depth,
             threads,
-            verbose,
-            metric,
             codes,
+            ..
         } = self.settings;
-        let t0 = Instant::now();
+        let start = Instant::now();
         let row_slots = row_slots(codes);
         if !(rows.start < rows.end
             && rows.end <= h48_rows(k)
@@ -899,10 +914,6 @@ impl<'c> Generator<'c> {
         }
         let words = part.words;
         clear(words, threads)?;
-        let entry_of = match metric {
-            Metric::Cw => Coset::<true>::entry,
-            _ => Coset::<false>::entry,
-        };
         // (A row is `(class * 70 + msplit) << k | top k eo bits`.)
         let rows_per_class = (N_MSPLIT as u64) << k;
         let class =
@@ -918,33 +929,14 @@ impl<'c> Generator<'c> {
             first_class,
             more_classes: last_class - first_class,
         };
-        let is_dense = codes == Codes::Dense;
-        if is_dense {
-            run.mark_prefix::<true>(entry_of);
-        } else {
-            run.mark_prefix::<false>(entry_of);
-        }
-        for depth in prefix_depth + 1..=base + 2 {
-            let tp = Instant::now();
-            if is_dense {
-                run.pass::<true>(depth)?;
-            } else {
-                run.pass::<false>(depth)?;
+        match codes {
+            Codes::Min => {
+                run.mark_all::<false>(rows, start)?;
+                finish_group_minima(words, base, threads)?;
             }
-            if verbose {
-                super::progress::line(format_args!(
-                    "[gen h{k}] rows {}..{}: depth {depth} in {:.1}s ({:.1}s for these rows)",
-                    rows.start,
-                    rows.end,
-                    tp.elapsed().as_secs_f64(),
-                    t0.elapsed().as_secs_f64()
-                ));
-            }
+            Codes::Dense => run.mark_all::<true>(rows, start)?,
         }
-        if is_dense {
-            return Ok(());
-        }
-        Ok(finish_group_minima(words, base, threads)?)
+        Ok(())
     }
 }
 
