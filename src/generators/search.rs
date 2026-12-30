@@ -38,7 +38,8 @@ pub struct Search<'a> {
     /// The most children looked up at once: in HTM fewer, as the first ones
     /// often rule the others out.
     pub(super) chunk: usize,
-    pub(super) max_job_len: usize,
+    /// The moves of the longest jobs of a search for one solution and for all.
+    max_job_lens: [usize; 2],
     max_bound: u8,
     notation: Sequences,
 }
@@ -57,16 +58,16 @@ impl<'a> Search<'a> {
                 .map(|&generator| of(&generators, generator));
             ends.map(|i| MoveIndex::try_from(i).unwrap_or(0)).collect()
         };
+        let all_paths = [0, 1]
+            .map(|side| Order::of_all_paths(&sides[side].moved, any_repeat.then_some(&generators)));
         Search {
-            all_paths: [0, 1].map(|side| {
-                Order::of_all_paths(&sides[side].moved, any_repeat.then_some(&generators))
-            }),
             is_symmetric: set.is_symmetric(),
             any_repeat,
             first_repeat: ends(|all, one| all.partition_point(|&generator| generator < one)),
             last_repeat: ends(|all, one| all.partition_point(|&generator| generator <= one) - 1),
             chunk: if any_repeat { CHUNK / 2 } else { CHUNK },
-            max_job_len: max_job_len(&sides[0].order),
+            max_job_lens: [&sides[0].order, &all_paths[0]].map(max_job_len),
+            all_paths,
             max_bound: table.max_value(),
             notation: Sequences::new(set),
             table,
@@ -83,6 +84,11 @@ impl<'a> Search<'a> {
         } else {
             &self.all_paths[side]
         }
+    }
+
+    /// The moves of the longest jobs (`once`: of `order`).
+    pub(super) fn max_job_len(&self, once: bool) -> usize {
+        self.max_job_lens[usize::from(!once)]
     }
 
     /// A cube and its inverse, after move `mv` on `side`.
@@ -121,7 +127,8 @@ impl<'a> Search<'a> {
         max_active: usize,
         done: &(dyn Fn(usize, Option<Vec<MoveIndex>>, Stats, f64) + Sync),
     ) -> Result<(), WorkerPanicked> {
-        self.run(cubes, threads, lanes, max_active, |run| {
+        let never = AtomicBool::new(false);
+        self.run(cubes, threads, lanes, max_active, &never, |run| {
             run(Output::One(&mut |i, solution, stats, seconds| {
                 done(i, solution, stats, seconds);
             }));
@@ -130,7 +137,8 @@ impl<'a> Search<'a> {
 
     /// `solve` for every solution of each cube within the limits of `options`:
     /// all sequences of moves that come to no position twice (in HTM without
-    /// repeats of one generator in a row).
+    /// repeats of one generator in a row). Once `Options::cancel` is set, the
+    /// cubes in progress are reported so, and no others are started.
     ///
     /// # Errors
     /// If a thread panicked.
@@ -143,7 +151,9 @@ impl<'a> Search<'a> {
         options: &Options,
         done: &(dyn Fn(usize, Solutions<MoveIndex>, Stats, f64) + Sync),
     ) -> Result<(), WorkerPanicked> {
-        self.run(cubes, threads, lanes, max_active, |run| {
+        let never = AtomicBool::new(false);
+        let stop = options.cancel.unwrap_or(&never);
+        self.run(cubes, threads, lanes, max_active, stop, |run| {
             run(Output::All(options, done));
         })
     }
@@ -154,15 +164,15 @@ impl<'a> Search<'a> {
         threads: usize,
         lanes: usize,
         max_active: usize,
+        stop: &AtomicBool,
         with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
     ) -> Result<(), WorkerPanicked> {
         let shared = Shared::<Lane>::new(max_active, threads);
         let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
         let source = Source { cubes, next: &next };
         on_threads(threads, |_| {
             with_output(&|output| {
-                shared.run(self, source, lanes, &stop, output);
+                shared.run(self, source, lanes, stop, output);
             });
         })?;
         Ok(())
@@ -420,6 +430,63 @@ mod tests {
             search.solve_all(&get, 3, 4, 2, &options, &done).unwrap();
             assert_eq!(count.into_inner(), cubes.len());
         }
+    }
+
+    /// Lists end at the cancel flag, and hold no solution above the limit of a
+    /// cube whose bounds are above it.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn lists_stop_at_cancel_and_at_their_limit() {
+        let set = GeneratorSet::parse("U L, F R B", Metric::Qtm).unwrap();
+        let table = Table::generate(&set, 0, 4, 4, |_| {}).unwrap();
+        let search = Search::new(&table);
+        let list = |cube: CubieCube, options: &Options| {
+            let found = Mutex::new(Vec::new());
+            let get = |i: usize| (i == 0).then_some(cube);
+            let done = |_, list: Solutions<MoveIndex>, _: Stats, _| {
+                found.lock().unwrap().push(list);
+            };
+            search.solve_all(&get, 4, 8, 1, options, &done).unwrap();
+            let mut found = found.into_inner().unwrap();
+            assert_eq!(found.len(), 1);
+            found.remove(0)
+        };
+        let near = (0..5).fold(CubieCube::SOLVED, |cube, _| {
+            cube.compose(&set.moves()[0].cube)
+        });
+        let short = list(near, &Options::max_length(1));
+        assert!(short.solutions.is_empty() && short.optimal.is_none() && short.stopped.is_none());
+        assert_eq!(list(near, &Options::max_length(5)).optimal, Some(5));
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let far = CubieCube::random(&mut Rng(1));
+            let options = Options::all_optimal().with_cancel(&cancel);
+            let stopped = list(far, &options).stopped;
+            assert_eq!(stopped, Some(crate::solutions::Stopped::Cancelled));
+        });
+    }
+
+    /// The jobs of an iteration stay within the limit, also of lists.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn jobs_are_limited() {
+        let set = GeneratorSet::parse("U, D, R2, U2, D2", Metric::Qtm).unwrap();
+        let table = Table::generate(&set, 0, 1, 2, |_| {}).unwrap();
+        let search = Search::new(&table);
+        for once in [true, false] {
+            let order = search.order(0, once);
+            let mut states = vec![START];
+            for _ in 0..search.max_job_len(once) {
+                let follow = states.iter().flat_map(|&state| order.after(state));
+                states = follow.map(|&(_, state)| state).collect();
+            }
+            assert!(states.len() <= MAX_JOBS, "{once} {}", states.len());
+        }
+        assert!(search.max_job_len(false) < search.max_job_len(true));
     }
 
     /// Cubes that the generators do not solve are told apart before any

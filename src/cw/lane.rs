@@ -180,7 +180,7 @@ impl pool::Lane for Lane {
         filter.keep_clockwise_turns(job)
     }
 
-    fn max_job_len(_: &Solver) -> usize {
+    fn max_job_len(_: &Solver, _: bool) -> usize {
         MAX_JOB_LEN
     }
 

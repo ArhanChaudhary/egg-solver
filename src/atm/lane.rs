@@ -431,7 +431,7 @@ impl pool::Lane for Lane {
         filter.keep_axis_turns(job)
     }
 
-    fn max_job_len(_: &Solver) -> usize {
+    fn max_job_len(_: &Solver, _: bool) -> usize {
         3
     }
 

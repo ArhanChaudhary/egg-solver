@@ -147,8 +147,8 @@ impl pool::Lane for Lane {
         }
     }
 
-    fn max_job_len(search: &Search) -> usize {
-        search.max_job_len
+    fn max_job_len(search: &Search, once: bool) -> usize {
+        search.max_job_len(once)
     }
 
     fn sides(cube: Cube) -> [Cube; 2] {

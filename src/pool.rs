@@ -198,8 +198,9 @@ pub(crate) trait Lane: Sized {
 
     fn new() -> Self;
 
-    /// Moves of the longest jobs (at most those that a `Job` has room for).
-    fn max_job_len(rules: &Self::Rules<'_>) -> usize;
+    /// Moves of the longest jobs (at most those that a `Job` has room for), if
+    /// every path is needed or only one to each position (`once`).
+    fn max_job_len(rules: &Self::Rules<'_>, once: bool) -> usize;
 
     /// The two sides of the search of `cube`, which are equally far from
     /// solved.
@@ -1036,7 +1037,7 @@ fn iteration<L: Lane>(
 ) -> Iteration<L> {
     // (One move more for each that the target is above the largest bound.)
     let above = target.saturating_sub(rules.max_bound());
-    while job_len < L::max_job_len(rules).min(above.into()) {
+    while job_len < L::max_job_len(rules, cube.once()).min(above.into()) {
         jobs = extend(rules, &cube, &jobs, job_len);
         job_len += 1;
     }
