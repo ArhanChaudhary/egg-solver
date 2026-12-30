@@ -29,10 +29,11 @@ const FRAMES = [
   [[0, 0, -1], [-1, 0, 0], [0, -1, 0]], // B
 ];
 
-const add = (a, b) => a.map((x, i) => x + b[i]);
-const scale = (a, s) => a.map((x) => x * s);
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+// Vectors in space.
+export const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+export const scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+export const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+export const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
 /** Each sticker's cubie position (coordinates -1, 0, 1) and outward normal. */
 export const STICKERS = [];
@@ -155,6 +156,22 @@ const parity = (perm) => {
   return p;
 };
 
+/** The faces of each piece's stickers when it is at home. */
+const homes = (pieces) => pieces.map((stickers) => stickers.map((i) => Math.floor(i / 9)));
+const HOME_CORNERS = homes(CORNERS);
+const HOME_EDGES = homes(EDGES);
+
+/** Which piece (an index of `pieces`) has the colours of `faces`, and by how many stickers it is turned; else undefined. */
+const identify = (pieces, faces) => {
+  const n = faces.length;
+  for (const [piece, home] of pieces.entries()) {
+    for (let turned = 0; turned < n; turned++) {
+      if (home.every((f, k) => f === faces[(k + turned) % n])) return { piece, turned };
+    }
+  }
+  return undefined;
+};
+
 /**
  * Check painted stickers (a 54-entry array of colour letters, or null for a
  * blank). Returns null if they make a cube that can be solved, else
@@ -187,21 +204,14 @@ export function checkStickers(cells) {
     return { kind: 'centres', message: 'two centres have the same colour', stickers: FACES.map((_, f) => 9 * f + 4) };
   }
   const faceOf = (i) => centres.indexOf(cells[i]);
-  // Which corner piece (by its home position) is at each position, and its twist.
-  const homeCorner = CORNERS.map((stickers) => stickers.map((i) => Math.floor(i / 9)));
+  // Which piece (by its home position) is at each position, and how far all are turned.
   const cornerPerm = [];
   let twist = 0;
-  for (const [pos, stickers] of CORNERS.entries()) {
+  for (const stickers of CORNERS) {
     const faces = stickers.map(faceOf);
-    let found = -1;
-    let ori = 0;
-    for (const [piece, home] of homeCorner.entries()) {
-      for (let o = 0; o < 3; o++) {
-        if (home.every((f, k) => f === faces[(k + o) % 3])) { found = piece; ori = o; }
-      }
-    }
-    if (found < 0) {
-      const mirrored = homeCorner.some((home) => [...home].sort().join() === [...faces].sort().join());
+    const found = identify(HOME_CORNERS, faces);
+    if (!found) {
+      const mirrored = HOME_CORNERS.some((home) => [...home].sort().join() === [...faces].sort().join());
       return {
         kind: 'piece',
         reason: mirrored ? 0 : 1,
@@ -211,23 +221,16 @@ export function checkStickers(cells) {
         stickers,
       };
     }
-    cornerPerm[pos] = found;
-    twist += ori;
+    cornerPerm.push(found.piece);
+    twist += found.turned;
   }
-  const homeEdge = EDGES.map((stickers) => stickers.map((i) => Math.floor(i / 9)));
   const edgePerm = [];
   let flip = 0;
-  for (const [pos, stickers] of EDGES.entries()) {
-    const faces = stickers.map(faceOf);
-    let found = -1;
-    let ori = 0;
-    for (const [piece, home] of homeEdge.entries()) {
-      if (home[0] === faces[0] && home[1] === faces[1]) { found = piece; ori = 0; }
-      if (home[0] === faces[1] && home[1] === faces[0]) { found = piece; ori = 1; }
-    }
-    if (found < 0) return { kind: 'piece', reason: 2, message: 'an edge has colours that no edge has', stickers };
-    edgePerm[pos] = found;
-    flip += ori;
+  for (const stickers of EDGES) {
+    const found = identify(HOME_EDGES, stickers.map(faceOf));
+    if (!found) return { kind: 'piece', reason: 2, message: 'an edge has colours that no edge has', stickers };
+    edgePerm.push(found.piece);
+    flip += found.turned;
   }
   const twice = (perm, list) => {
     const at = new Map();

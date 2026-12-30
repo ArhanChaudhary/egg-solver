@@ -139,28 +139,28 @@ import { cancel, progress } from './egg-solver.mjs';
 // Every piece of text that this script puts on the page (the rest is in the HTML above), with
 // its number in the list of the page's texts. `{name}` stands for a value (`fill`).
 const TEXT = {
-  solve: 'Solve', // 9
-  stop: 'Stop', // 10
-  // 19 to 23: the solutions to find, by metric ([value, text]: 'one', or how many moves longer)
+  solve: 'Solve',
+  stop: 'Stop',
+  // the solutions to find, by metric ([value, text]: 'one', or how many moves longer)
   find: {
     htm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
     qtm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 quarter turns longer']],
     atm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 axial turn longer'], ['2', 'All up to 2 axial turns longer']],
     cw: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 turns longer']],
   },
-  net: 'The cube unfolded: pick a colour below, then click or drag over stickers to paint them', // 25
-  palette: 'Colours to paint with', // 26
-  colours: { U: 'white', R: 'red', F: 'green', D: 'yellow', L: 'orange', B: 'blue' }, // 27
-  loading: 'Loading…', // 28
-  preparing: 'Getting ready (first visit only)… {seconds} s', // 29
-  trying: 'Trying {length}… {seconds} s', // 30
-  tryingUpTo: 'Trying up to {length}… {seconds} s', // 31
-  listingLength: 'Listing solutions of {length}… {seconds} s', // 33
-  hard: '(a hard cube: these can take minutes)', // 35
-  stopping: 'Stopping…', // 36
-  notScramble: "That is not a scramble: use the letters U R F D L B, each alone or followed by ' or 2.", // 37
-  alreadySolved: 'This cube is already solved.', // 38
-  unsolvable: 'This cube cannot be solved: {reason}.', // 39
+  net: 'The cube unfolded: pick a colour below, then click or drag over stickers to paint them',
+  palette: 'Colours to paint with',
+  colours: { U: 'white', R: 'red', F: 'green', D: 'yellow', L: 'orange', B: 'blue' },
+  loading: 'Loading…',
+  preparing: 'Getting ready (first visit only)… {seconds} s',
+  trying: 'Trying {length}… {seconds} s',
+  tryingUpTo: 'Trying up to {length}… {seconds} s',
+  listingLength: 'Listing solutions of {length}… {seconds} s',
+  hard: '(a hard cube: these can take minutes)',
+  stopping: 'Stopping…',
+  notScramble: "That is not a scramble: use the letters U R F D L B, each alone or followed by ' or 2.",
+  alreadySolved: 'This cube is already solved.',
+  unsolvable: 'This cube cannot be solved: {reason}.',
   // 40, in the order of `checkStickers`'s `reason`
   reasons: [
     'a corner has its colours in the wrong order around it (a mirror image of a real corner)',
@@ -172,26 +172,26 @@ const TEXT = {
     'one edge is flipped',
     'two pieces are swapped (as if taken out and put back the wrong way)',
   ],
-  counts: 'Each colour belongs on 9 stickers, but {list}.', // 41
-  countOf: '{colour} is on {count}', // 42
-  failed: 'Something went wrong: {message}', // 43
-  // 44: [one, several]
+  counts: 'Each colour belongs on 9 stickers, but {list}.',
+  countOf: '{colour} is on {count}',
+  failed: 'Something went wrong: {message}',
+  // [one, several]
   lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'], atm: ['{count} axial turn', '{count} axial turns'], cw: ['{count} clockwise turn', '{count} clockwise turns'] },
-  one: '{length} · shortest possible · {time}', // 45
-  onlyOne: '{length} · shortest possible', // 46
-  shortestOf: 'Solution {number} of {total} · {length} · shortest possible', // 47
-  longerOf: 'Solution {number} of {total} · {length} · {extra} more than the shortest', // 48
-  solutions: ['{total} solution', '{total} solutions'], // 49: [one, several]
-  ofLength: '{count} of {length}', // 50
-  more: 'there are more than {limit}: it has every one of up to {length}', // 51
-  stoppedEarly: 'stopped early: it has every one of up to {length}', // 52
-  times: ['{count} ms', '{count} s'], // 53
-  nothingFound: 'Stopped before a solution was found: there is none of {length} or fewer.', // 54
-  // 55: [the one solution, some of a list]
+  one: '{length} · shortest possible · {time}',
+  onlyOne: '{length} · shortest possible',
+  shortestOf: 'Solution {number} of {total} · {length} · shortest possible',
+  longerOf: 'Solution {number} of {total} · {length} · {extra} more than the shortest',
+  solutions: ['{total} solution', '{total} solutions'], // [one, several]
+  ofLength: '{count} of {length}',
+  more: 'there are more than {limit}: it has every one of up to {length}',
+  stoppedEarly: 'stopped early: it has every one of up to {length}',
+  times: ['{count} ms', '{count} s'],
+  nothingFound: 'Stopped before a solution was found: there is none of {length} or fewer.',
+  // [the one solution, some of a list]
   checkFailed: ['This solution failed the check: please report this cube.', '{count} of these solutions failed the check: please report this cube.'],
-  cube3d: 'The cube in 3D: drag to turn it around', // 57
-  moveTitle: 'The cube after move {number}', // 59
-  play: ['Play the solution', 'Pause'], // 60: [stopped, playing]
+  cube3d: 'The cube in 3D: drag to turn it around',
+  moveTitle: 'The cube after move {number}',
+  play: ['Play the solution', 'Pause'], // [stopped, playing]
 };
 const fill = (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, name) => values[name] ?? '');
 
@@ -225,11 +225,10 @@ $('metric').value = metric;
 // 'one' shortest solution, or every solution of up to that many moves more than the shortest.
 // In quarter turns ('qtm', 'cw') all solutions of a cube are odd or all are even, so the next
 // longer ones are 2 longer: 1 more would list nothing new, and is not offered there.
-const FIND = TEXT.find;
 /** Offer the metric's choices, with `wanted` chosen (or what stands for it in this metric). */
 const offerFinds = (wanted) => {
-  const values = FIND[metric].map(([value]) => value);
-  $('find').replaceChildren(...FIND[metric].map(([value, text]) => new Option(text, value)));
+  const values = TEXT.find[metric].map(([value]) => value);
+  $('find').replaceChildren(...TEXT.find[metric].map(([value, text]) => new Option(text, value)));
   $('find').value = values.includes(wanted) ? wanted : wanted === '1' ? '2' : 'one';
 };
 offerFinds(saved('egg-solver-find', ['one', '0', '1', '2']));
@@ -281,7 +280,6 @@ class SearchBar {
   /** The share to show, after the solver says `at` (or nothing yet). */
   update(at) {
     const now = performance.now();
-    if (!at?.target) return this.shown;
     if (!this.live(at)) return this.shown;
     const taken = at.jobs ? Math.min(1, at.claimed / at.jobs) : 0;
     let cur = this.lengths.at(-1);
@@ -341,12 +339,9 @@ class SearchBar {
     return this.shown;
   }
 }
-/** Measured with the threads build on h4 tables (Bun, 8 threads, random states, 2026-11-25):
- * each length took about 14 times as long as the one before in moves (11 pairs), and about
- * 300 times in quarter turns (two lengths: four cubes); `found`: the share of jobs after which
- * the length with the solution had it, for 18 cubes (12 in moves, 6 in quarter turns). In axial
- * turns a length has about 28 times the positions of the one before, and two more clockwise
- * turns give about 29 times as many (counted natively). */
+/** `usual`, for random states: the length of the shortest solution, and how many times as long
+ * each length takes as the one before. `found`: the share of jobs after which the length with
+ * the solution had it, for 18 cubes. */
 const SEARCH = {
   usual: { htm: { length: 18, growth: 14 }, qtm: { length: 21, growth: 300 }, atm: { length: 14, growth: 28 }, cw: { length: 27, growth: 29 } },
   found: [0.01, 0.01, 0.02, 0.03, 0.03, 0.04, 0.05, 0.05, 0.06, 0.06, 0.07, 0.08, 0.1, 0.11, 0.13, 0.3, 0.66, 0.68],

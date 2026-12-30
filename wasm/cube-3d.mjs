@@ -9,17 +9,12 @@
 // cut is drawn last. Both boxes are convex and do not reach into each other,
 // so that order is always right.
 
-import { FACES, STICKERS } from './cube-model.mjs';
+import { FACES, STICKERS, add, cross, dot, scale } from './cube-model.mjs';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const DISTANCE = 11; // of the eye from the cube's centre, in cubie widths
 const INSET = 0.44; // half the width of a sticker's colour (a cell is 1 wide)
 const RADIUS = 0.12; // of the colour's rounded corners
-
-const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-const scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
 
 /** `v` rotated by `angle` (radians, right-handed) about the unit vector `axis`. */
 export function rotate(v, axis, angle) {

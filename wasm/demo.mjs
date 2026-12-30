@@ -49,7 +49,6 @@ if (option('--table')) {
 }
 console.error(`table h${table.k} base ${table.base} (${(table.bytes / 2 ** 30).toFixed(2)} GiB) ready in ${((performance.now() - start) / 1000).toFixed(1)} s`);
 
-
 if (option('--bench')) {
   const [warmup, window] = option('--bench').split(':').map(Number);
   const r = solver.bench({ warmup, window, lanes, seed: Number(option('--seed') ?? 2026) });
@@ -75,8 +74,7 @@ if (args.includes('--batch')) {
 } else {
   results = cubes.map((cube, index) => {
     const t = performance.now();
-    const result = { ...solver.solve(cube, { lanes }), index, wall: (performance.now() - t) / 1000 };
-    return result;
+    return { ...solver.solve(cube, { lanes }), index, wall: (performance.now() - t) / 1000 };
   });
 }
 const wall = (performance.now() - start) / 1000;
