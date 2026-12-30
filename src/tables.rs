@@ -977,17 +977,41 @@ pub fn entry_low_bits(w: u64) -> u64 {
     mask
 }
 
-/// Which table a file holds: `k` (of hk), the `base` of its codes and the
-/// metric of its distances.
+/// How the entries of a table are indexed and coded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codes {
+    /// The index of `coord`, two bits per entry and group minima
+    /// (`H48Table`).
+    #[default]
+    Min,
+    /// More entries in the same bytes, for the ATM search alone (`dense`).
+    Dense,
+}
+
+impl Codes {
+    /// What follows a table's name and metric in messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Codes::Min => "",
+            Codes::Dense => " dense",
+        }
+    }
+}
+
+/// Which table a file holds: `k` (of hk), the `base` of its codes, the
+/// metric of its distances and the kind of its codes.
 #[derive(Clone, Copy, Debug)]
 pub struct H48Meta {
     pub k: u32,
     pub base: u8,
     pub metric: Metric,
+    pub codes: Codes,
 }
 
 /// An H48 table: 2-bit codes, 0 = "at most `base`" (then the group minimum
 /// and the corner depth give a bound), 1..=3 = `base + code` (3: at least).
+/// (With `Codes::Dense`: see `dense`.)
 ///
 /// ```compile_fail,E0616
 /// fn corrupt(table: &mut egg_solver::tables::H48Table) {
@@ -1031,7 +1055,7 @@ impl H48Table {
     /// # Errors
     /// Invalid metadata or insufficient memory for the declared table.
     pub fn from_memory(memory: Memory, meta: H48Meta) -> Result<Self, TableError> {
-        if checked_meta(meta.k, meta.base.into(), meta.metric).is_none() {
+        if checked_meta(meta.k, meta.base.into(), meta.metric, meta.codes).is_none() {
             return Err(TableError::BadMeta(format!(
                 "{} {} {}",
                 meta.k, meta.base, meta.metric
@@ -1055,12 +1079,13 @@ impl H48Table {
         self.memory.ptr()
     }
 
-    /// Returns (2-bit code, group minimum), or `None` outside the table.
+    /// Returns (2-bit code, group minimum), or `None` outside the table (or
+    /// if it has no such codes: `Codes`).
     #[must_use]
     #[inline(always)]
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
     pub fn get(&self, index: u64) -> Option<(u8, u8)> {
-        if index >= h48_slots(self.meta.k) {
+        if index >= h48_slots(self.meta.k) || self.meta.codes != Codes::Min {
             return None;
         }
         let w = usize::try_from(index >> 5).ok()?;
@@ -1102,19 +1127,23 @@ impl H48Table {
         let len = usize::try_from(h48_bytes(self.meta.k) / 8)
             .map_err(|_| TableError::TooLarge(self.meta.k))?;
         let words = words.get(..len).ok_or(TableError::TooLarge(self.meta.k))?;
-        Ok(distribution(words, crate::thread_count())?)
+        Ok(distribution(words, self.meta.codes, crate::thread_count())?)
     }
 }
 
-/// Distribution of the 2-bit codes over the real entries of whole rows of a
-/// table (`words` from the start of a row).
+/// Distribution of the codes over the real entries of whole rows of a table
+/// (`words` from the start of a row).
 ///
 /// # Errors
 /// If a thread panicked.
 pub fn distribution(
     words: &[AtomicU64],
+    codes: Codes,
     threads: usize,
 ) -> Result<[u64; 4], crate::parallel::WorkerPanicked> {
+    if codes == Codes::Dense {
+        return crate::dense::distribution(words, threads);
+    }
     let per_thread = words.len().div_ceil(threads.max(1)).max(1);
     let mut total = [0u64; 4];
     let chunks: Vec<&[AtomicU64]> = words.chunks(per_thread).collect();
@@ -1180,11 +1209,18 @@ pub fn meta_path(path: &str) -> String {
 
 /// `k` and `base` if usable: the searches rely on the base
 /// (`Metric::max_base`) and on the index layout of `k`.
-fn checked_meta(k: u32, base: u32, metric: Metric) -> Option<H48Meta> {
-    match (k, u8::try_from(base)) {
-        (0..=11, Ok(base)) if base <= metric.max_base() => Some(H48Meta { k, base, metric }),
-        _ => None,
-    }
+fn checked_meta(k: u32, base: u32, metric: Metric, codes: Codes) -> Option<H48Meta> {
+    let base = u8::try_from(base).ok()?;
+    let usable = match codes {
+        Codes::Min => k <= 11,
+        Codes::Dense => k <= crate::dense::MAX_K && metric == Metric::Atm,
+    };
+    (usable && base <= metric.max_base()).then_some(H48Meta {
+        k,
+        base,
+        metric,
+        codes,
+    })
 }
 
 /// Read a table's `k`, `base` and metric: from the file's trailer (`file`),
@@ -1196,7 +1232,7 @@ fn checked_meta(k: u32, base: u32, metric: Metric) -> Option<H48Meta> {
 /// most `Metric::max_base`, or the trailer's data size is not that of `k`.
 pub fn read_meta(path: &str) -> Result<H48Meta, TableError> {
     if let Some(trailer) = file::read_trailer(path)? {
-        return match checked_meta(trailer.k, u32::from(trailer.base), trailer.metric) {
+        return match trailer.meta() {
             Some(meta) if trailer.data_bytes == h48_bytes(meta.k) => Ok(meta),
             _ => Err(TableError::BadTrailer {
                 path: path.to_string(),
@@ -1218,7 +1254,7 @@ pub fn read_meta(path: &str) -> Result<H48Meta, TableError> {
         _ => return Err(invalid()),
     };
     let [k, base] = numbers.map(|x| x.parse::<u32>().map_err(|_| invalid()));
-    checked_meta(k?, base?, metric).ok_or_else(invalid)
+    checked_meta(k?, base?, metric, Codes::Min).ok_or_else(invalid)
 }
 
 /// How `H48Table::open_reporting` loaded a table.
@@ -1365,7 +1401,8 @@ impl H48Table {
         };
         let trailer = file::Trailer::parse(piece(trailer_start, file::TRAILER_BYTES))?
             .ok_or(TableError::NoTrailer)?;
-        let meta = checked_meta(trailer.k, u32::from(trailer.base), trailer.metric)
+        let meta = trailer
+            .meta()
             .filter(|meta| trailer.data_bytes == h48_bytes(meta.k))
             .ok_or(TableError::UnusableTrailer(trailer))?;
         // (As in `open_with`; hugetlbfs files have up to a page of slack.)
@@ -1407,6 +1444,7 @@ impl H48Table {
                 k,
                 base,
                 metric: Metric::Htm,
+                codes: Codes::Min,
             },
         }
     }
@@ -1426,6 +1464,7 @@ impl H48Table {
             distribution: Some(self.distribution()?),
             checksum: Some(file::checksum(data, threads)?),
             metric: self.meta.metric,
+            codes: self.meta.codes,
         })
     }
 
@@ -1646,6 +1685,7 @@ mod tests {
             distribution: None,
             checksum: Some(file::checksum(&reference, 3).unwrap()),
             metric: Metric::Htm,
+            codes: Codes::Min,
         };
         let table = H48Table::from_file_memory(file_of(&pattern, &trailer, 0), true, 2).unwrap();
         assert_eq!((table.meta.k, table.meta.base), (0, 8));

@@ -187,9 +187,10 @@ impl Lookups {
 
     /// Compute the indices and prefetch the entries: in two loops, so that
     /// half as long a chain of dependent steps is under way for each lookup
-    /// (the corner table is larger than the first cache).
+    /// (the corner table is larger than the first cache). `DENSE`: the table
+    /// has dense codes.
     #[inline(always)]
-    fn make(&mut self, solver: &Solver, operands: &Operands, cubes: &mut Cubes) {
+    fn make<const DENSE: bool>(&mut self, solver: &Solver, operands: &Operands, cubes: &mut Cubes) {
         let (left, right) = (self.left.as_flattened(), self.right.as_flattened());
         let slots = self.slots.iter().take(self.n_slots);
         let to = cubes.cubes.iter_mut().zip(&mut cubes.corners);
@@ -203,22 +204,33 @@ impl Lookups {
         let corner_bounds = self.corner_bounds.as_flattened_mut();
         for (&slot, (&cube, &corners)) in slots.zip(cubes.cubes.iter().zip(&cubes.corners)) {
             let slot = usize::from(slot) % (SLOTS * LANES);
-            let (index, corner_bound) = solver.index_by_corners(cube, corners);
-            solver.prefetch(index);
-            indices[slot] = index;
-            corner_bounds[slot] = corner_bound;
+            (indices[slot], corner_bounds[slot]) = if DENSE {
+                solver.dense_index_by_corners(cube, corners)
+            } else {
+                solver.index_by_corners(cube, corners)
+            };
+            if DENSE {
+                solver.dense_prefetch(indices[slot]);
+            } else {
+                solver.prefetch(indices[slot]);
+            }
         }
     }
 
-    /// Read the entries.
+    /// Read the entries. `DENSE`: as in `make`.
     #[inline(always)]
-    fn read(&mut self, solver: &Solver) {
+    fn read<const DENSE: bool>(&mut self, solver: &Solver) {
         let indices = self.indices.as_flattened();
         let corner_bounds = self.corner_bounds.as_flattened();
         let values = self.values.as_flattened_mut();
         for &slot in self.slots.iter().take(self.n_slots) {
             let slot = usize::from(slot) % (SLOTS * LANES);
-            values[slot] = solver.value(indices[slot], corner_bounds[slot]).into();
+            let value = if DENSE {
+                solver.dense_value(indices[slot], corner_bounds[slot])
+            } else {
+                solver.value(indices[slot], corner_bounds[slot])
+            };
+            values[slot] = value.into();
         }
     }
 
@@ -462,12 +474,21 @@ impl pool::Lane for Lane {
     fn read_lookups(batch: &mut Batch, solver: &Solver) {
         std::mem::swap(&mut batch.made, &mut batch.asked);
         (batch.asked.visits, batch.asked.n_slots) = (0, 0);
-        batch.made.read(solver);
+        if solver.is_dense {
+            batch.made.read::<true>(solver);
+        } else {
+            batch.made.read::<false>(solver);
+        }
     }
 
     #[inline(always)]
     fn make_lookups(batch: &mut Batch, solver: &Solver) {
-        batch.asked.make(solver, &batch.operands, &mut batch.cubes);
+        let (operands, cubes) = (&batch.operands, &mut batch.cubes);
+        if solver.is_dense {
+            batch.asked.make::<true>(solver, operands, cubes);
+        } else {
+            batch.asked.make::<false>(solver, operands, cubes);
+        }
     }
 
     /// Search on to the next lookups.

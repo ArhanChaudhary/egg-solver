@@ -10,7 +10,7 @@ use egg_solver::metric::Metric;
 use egg_solver::simd::Cube;
 use egg_solver::solver::Solver;
 use egg_solver::tables::{
-    entry_depth, h48_bytes, h48_rows, Cocsep, H48Meta, H48Table, Memory, ROW_BYTES,
+    entry_depth, h48_bytes, h48_rows, Cocsep, Codes, H48Meta, H48Table, Memory, ROW_BYTES,
 };
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -516,6 +516,7 @@ fn dfs_table_in_parts(k: u32, prefix_depth: u8, parts: u64) -> H48Table {
         prefix_depth,
         verbose: false,
         metric: Metric::Htm,
+        codes: Codes::Min,
     };
     let generator = egg_solver::gen::dfs::Generator::new(corners(), settings).unwrap();
     let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
@@ -549,6 +550,7 @@ fn dfs_table_in_parts(k: u32, prefix_depth: u8, parts: u64) -> H48Table {
             k,
             base: 3,
             metric: Metric::Htm,
+            codes: Codes::Min,
         },
     )
     .unwrap()

@@ -56,6 +56,7 @@ pub mod cli;
 pub mod coord;
 pub mod cubie;
 pub mod cw;
+mod dense;
 pub mod env;
 pub mod gen;
 pub mod hot;
@@ -85,7 +86,7 @@ pub mod tables;
 mod portable_check;
 
 use metric::Metric;
-use tables::{h48_bytes, h48_rows, Cocsep, H48Meta, H48Table, Memory, TableError};
+use tables::{h48_bytes, h48_rows, Cocsep, Codes, H48Meta, H48Table, Memory, TableError};
 
 /// Generate an HTM table by BFS on h0 or h11, plus derived tables (each
 /// `(k, base, file)`): `generate_metric` in HTM.
@@ -177,6 +178,7 @@ pub unsafe fn generate_metric(
                         k: *dk,
                         base: *dbase,
                         metric,
+                        codes: Codes::Min,
                     },
                     words,
                 )
@@ -188,7 +190,12 @@ pub unsafe fn generate_metric(
     let _counts = unsafe { generator.run(&memory)? };
     let table = H48Table {
         memory,
-        meta: H48Meta { k, base, metric },
+        meta: H48Meta {
+            k,
+            base,
+            metric,
+            codes: Codes::Min,
+        },
     };
     if let Some(path) = out {
         // SAFETY: output storage is exclusively owned; no trailer view is live.
@@ -204,6 +211,7 @@ pub unsafe fn generate_metric(
                     k: *dk,
                     base: *dbase,
                     metric,
+                    codes: Codes::Min,
                 },
             };
             if let Some(path) = path {
@@ -249,6 +257,42 @@ pub fn generate_table_metric(
         // SAFETY: no output files; all memory is privately owned.
         return Ok(unsafe { generate_metric(corners, k, base, metric, None, &[], threads) }?.0);
     }
+    generate_by_dfs(corners, k, base, metric, Codes::Min, threads, verbose)
+}
+
+/// `generate_table_metric` in ATM with dense codes (`tables::Codes`), for the
+/// ATM search alone, which they serve better.
+///
+/// # Errors
+/// As `generate_table_metric`, or if `k` is above 10.
+pub fn generate_dense_table(
+    corners: &Cocsep,
+    k: u32,
+    base: u8,
+    threads: usize,
+    verbose: bool,
+) -> Result<H48Table, TableError> {
+    generate_by_dfs(
+        corners,
+        k,
+        base,
+        Metric::Atm,
+        Codes::Dense,
+        threads,
+        verbose,
+    )
+}
+
+/// A whole table by `gen::dfs`, in anonymous memory.
+fn generate_by_dfs(
+    corners: &Cocsep,
+    k: u32,
+    base: u8,
+    metric: Metric,
+    codes: Codes,
+    threads: usize,
+    verbose: bool,
+) -> Result<H48Table, TableError> {
     let settings = gen::dfs::Settings {
         k,
         base,
@@ -256,21 +300,23 @@ pub fn generate_table_metric(
         prefix_depth: gen::dfs::Settings::default_prefix_depth(metric, base),
         verbose,
         metric,
+        codes,
     };
     let generator = gen::dfs::Generator::new(corners, settings)?;
     let len = usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))?;
     let memory = Memory::anonymous(len)?;
     let rows = 0..h48_rows(k);
-    let part = gen::dfs::Part {
-        // SAFETY: our fresh writable mapping, read only after generation ends.
-        words: unsafe { memory.words()? },
-        first_slot: 0,
-        end_slot: rows.end * coord::N_SLOTS as u64,
-    };
-    generator.generate(&rows, &part)?;
+    // SAFETY: our fresh writable mapping, read only after generation ends.
+    let words = unsafe { memory.words()? };
+    generator.generate(&rows, &gen::dfs::Part::of_rows(words, &rows, codes))?;
     Ok(H48Table {
         memory,
-        meta: H48Meta { k, base, metric },
+        meta: H48Meta {
+            k,
+            base,
+            metric,
+            codes,
+        },
     })
 }
 
@@ -332,16 +378,19 @@ mod safe_api_tests {
                 k: 12,
                 base: 2,
                 metric: Metric::Htm,
+                codes: Codes::Min,
             },
             H48Meta {
                 k: 0,
                 base: 13,
                 metric: Metric::Htm,
+                codes: Codes::Min,
             },
             H48Meta {
                 k: 0,
                 base: 2,
                 metric: Metric::Htm,
+                codes: Codes::Min,
             },
         ] {
             assert!(H48Table::from_memory(Memory::anonymous(4096).unwrap(), meta).is_err());
@@ -354,6 +403,7 @@ mod safe_api_tests {
                 k: 0,
                 base: 2,
                 metric: Metric::Htm,
+                codes: Codes::Min,
             },
         };
         assert_eq!(table.get(0), Some((0, 0)));

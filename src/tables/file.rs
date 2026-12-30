@@ -6,12 +6,12 @@
 //! a magic line, then `key value` lines (`layout`, `k`, `base`, `bytes`, and
 //! the code `distribution` and `checksum` of the data when known), padded
 //! with NUL bytes. Unknown keys are ignored, except that a `layout` other
-//! than `h48` (the index layout of `coord`), `h48-qtm`, `h48-atm` or `h48-cw` is
-//! refused: a variant table (say with a parity bit in place of an eo bit)
-//! must not be read as an h48 one. The last three are the same
-//! layout with distances in that metric (`metric`): distinct layouts, so
-//! that readers without the metric refuse those tables (QTM values are not
-//! lower bounds on HTM distances).
+//! than `h48` (the index layout of `coord`), `h48-qtm`, `h48-atm`, `h48-cw` or
+//! `h48-atm-dense` is refused: a variant table (say with a parity bit in place
+//! of an eo bit) must not be read as an h48 one. The three with a metric are
+//! the same layout with distances in that metric (`metric`): distinct
+//! layouts, so that readers without the metric refuse those tables (QTM
+//! values are not lower bounds on HTM distances). The last is that of `dense`.
 //! Files on hugetlbfs are whole 1 GiB pages; their trailer sits in the
 //! slack after the data, so tables made before trailers existed can be
 //! stamped in place (`gen stamp`). Tables without a trailer are described by
@@ -22,6 +22,7 @@
 //! see `tables::shm`).
 
 pub use super::shm::ShmPages;
+use super::{Codes, H48Meta};
 use crate::metric::Metric;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -38,6 +39,8 @@ pub const LAYOUT: &str = "h48";
 pub const LAYOUT_QTM: &str = "h48-qtm";
 pub const LAYOUT_ATM: &str = "h48-atm";
 pub const LAYOUT_CW: &str = "h48-cw";
+/// The layout of `dense`, with ATM distances.
+pub const LAYOUT_ATM_DENSE: &str = "h48-atm-dense";
 
 /// Page size of hugetlbfs mounts used for tables (files there are whole pages).
 pub const HUGE_PAGE: u64 = 1 << 30;
@@ -189,6 +192,9 @@ pub enum TableError {
         search: crate::metric::Metric,
         table: crate::metric::Metric,
     },
+    /// A dense table, which only an ATM search reads, in another metric.
+    #[error("the table's layout is for the ATM search alone, not {0}")]
+    DenseTable(crate::metric::Metric),
 }
 
 /// `TableError::Io` of the file at `path`.
@@ -210,11 +216,18 @@ pub struct Trailer {
     pub distribution: Option<[u64; 4]>,
     /// `checksum` of the data, if recorded.
     pub checksum: Option<u64>,
-    /// The metric of the distances (`layout`).
+    /// The metric of the distances and the kind of the codes (`layout`).
     pub metric: Metric,
+    pub codes: Codes,
 }
 
 impl Trailer {
+    /// Which table it describes, if a search can use it.
+    #[must_use]
+    pub fn meta(&self) -> Option<H48Meta> {
+        super::checked_meta(self.k, self.base.into(), self.metric, self.codes)
+    }
+
     /// The trailer as stored: text lines padded with NUL bytes (the text is
     /// far shorter than the trailer).
     #[must_use]
@@ -222,11 +235,12 @@ impl Trailer {
         use std::fmt::Write as _;
         let mut text = String::with_capacity(TRAILER_LEN);
         text.push_str(MAGIC);
-        let layout = match self.metric {
-            Metric::Htm => LAYOUT,
-            Metric::Qtm => LAYOUT_QTM,
-            Metric::Atm => LAYOUT_ATM,
-            Metric::Cw => LAYOUT_CW,
+        let layout = match (self.metric, self.codes) {
+            (Metric::Htm, _) => LAYOUT,
+            (Metric::Qtm, _) => LAYOUT_QTM,
+            (Metric::Atm, Codes::Min) => LAYOUT_ATM,
+            (Metric::Atm, Codes::Dense) => LAYOUT_ATM_DENSE,
+            (Metric::Cw, _) => LAYOUT_CW,
         };
         let _ = writeln!(text, "layout {layout}");
         let _ = writeln!(text, "k {}", self.k);
@@ -261,7 +275,7 @@ impl Trailer {
         let text = std::str::from_utf8(&rest[..end]).map_err(|_| invalid("not text"))?;
         let (mut k, mut base, mut data_bytes) = (None, None, None);
         let (mut distribution, mut checksum) = (None, None);
-        let mut metric = Metric::Htm;
+        let (mut metric, mut codes) = (Metric::Htm, Codes::Min);
         for line in text.lines() {
             let mut words = line.split_whitespace();
             let key = words.next().unwrap_or("");
@@ -277,6 +291,9 @@ impl Trailer {
                 "layout" if values == [LAYOUT_QTM] => metric = Metric::Qtm,
                 "layout" if values == [LAYOUT_ATM] => metric = Metric::Atm,
                 "layout" if values == [LAYOUT_CW] => metric = Metric::Cw,
+                "layout" if values == [LAYOUT_ATM_DENSE] => {
+                    (metric, codes) = (Metric::Atm, Codes::Dense);
+                }
                 "layout" => {
                     return Err(invalid(&format!("unsupported layout {values:?}")));
                 }
@@ -306,6 +323,7 @@ impl Trailer {
             distribution,
             checksum,
             metric,
+            codes,
         }))
     }
 }
@@ -913,6 +931,7 @@ mod tests {
             distribution: None,
             checksum: Some(123),
             metric: Metric::Htm,
+            codes: Codes::Min,
         };
         let modern = trailer.to_bytes();
         let mut previous = super::LEGACY_MAGIC.as_bytes().to_vec();
@@ -933,6 +952,7 @@ mod tests {
             distribution: Some([88_529_771, 897_323_586, 6_126_261_227, 7_936_519_016]),
             checksum: Some(0x0123_4567_89ab_cdef),
             metric: Metric::Htm,
+            codes: Codes::Min,
         };
         let bytes = t.to_bytes();
         assert_eq!(bytes.len() as u64, TRAILER_BYTES);
@@ -959,6 +979,7 @@ mod tests {
         // the bytes they had.
         let qtm = Trailer {
             metric: Metric::Qtm,
+            codes: Codes::Min,
             ..t
         };
         let text = qtm.to_bytes();
@@ -988,6 +1009,7 @@ mod tests {
             distribution: None,
             checksum: Some(checksum(&data, 3).unwrap()),
             metric: Metric::Htm,
+            codes: Codes::Min,
         };
         // Too small for data plus trailer: refused, file untouched.
         std::fs::write(&path, &data).unwrap();

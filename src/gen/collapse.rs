@@ -10,7 +10,8 @@
 
 use crate::parallel::WorkerPanicked;
 use crate::tables::{
-    entry_low_bits, h48_bytes, h48_rows, H48Meta, H48Table, Memory, TableError, WORDS_PER_ROW,
+    entry_low_bits, h48_bytes, h48_rows, Codes, H48Meta, H48Table, Memory, TableError,
+    WORDS_PER_ROW,
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -67,12 +68,23 @@ fn collapse_shape(
     }
 }
 
+/// Only tables of two-bit codes collapse to those of a smaller k.
+fn check_codes(table: &H48Table) -> Result<(), TableError> {
+    match table.meta.codes {
+        Codes::Min => Ok(()),
+        Codes::Dense => Err(TableError::Generate(
+            "a table with dense codes cannot be derived from or compared".into(),
+        )),
+    }
+}
+
 /// hk of the same base from `src` (k <= src's k), in anonymous memory.
 ///
 /// # Errors
-/// If `k` is above `src`'s, the memory cannot be allocated, a table is larger
+/// If the source has dense codes, `k` is above `src`'s, the memory cannot be allocated, a table is larger
 /// than its memory or a slice can be, or a thread panicked.
 pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, TableError> {
+    check_codes(source)?;
     // SAFETY: source words are only loaded, never mutated.
     let source_words = unsafe { source.memory.words()? };
     let (rows, factor) = collapse_shape(k, source.meta.k, source_words.len())?;
@@ -92,6 +104,7 @@ pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, Tab
             k,
             base: source.meta.base,
             metric: source.meta.metric,
+            codes: source.meta.codes,
         },
     })
 }
@@ -114,9 +127,11 @@ pub struct Diff {
 /// table if the ks are equal).
 ///
 /// # Errors
-/// If the metrics or bases differ, `table`'s k is above `larger`'s, a table is larger
+/// If a table has dense codes, the metrics or bases differ, `table`'s k is above `larger`'s, a table is larger
 /// than its memory or a slice can be, or a thread panicked.
 pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Diff, TableError> {
+    check_codes(table)?;
+    check_codes(larger)?;
     if table.meta.metric != larger.meta.metric {
         return Err(TableError::Generate(format!(
             "tables of different metrics ({} and {})",

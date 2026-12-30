@@ -35,6 +35,8 @@ use std::arch::x86_64::{
 #[cfg(not(backend = "x86"))]
 pub use crate::simd::coord::edge_masks;
 #[cfg(not(backend = "x86"))]
+pub(crate) use crate::simd::coord::edge_masks_sym;
+#[cfg(not(backend = "x86"))]
 use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pext12, pext_contiguous};
 
 /// Corner orientations (the 8th follows from the others).

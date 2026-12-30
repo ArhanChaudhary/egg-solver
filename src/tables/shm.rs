@@ -9,7 +9,7 @@
 //! trailer is written last, after the data is in and its checksum checked:
 //! a segment without one is still loading, or its load was interrupted. The
 //! key is legacy ASCII "co" (retained for compatibility), then k, then base (`key`: 0x636f0b0a for h11
-//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one, a CW table's both: `metric_key`), so every run of a table finds the same segment; every attach
+//! base 10; a QTM table's k byte has its top bit set, an ATM table's the next one, a CW table's both: `table_key`), so every run of a table finds the same segment; every attach
 //! compares the segment's trailer with the table file's (k, base, size,
 //! distribution, checksum), so a segment of another table under that key is
 //! never used.
@@ -32,6 +32,7 @@
 
 use super::file::{self, LoadOptions, TableError};
 use super::Memory;
+use super::{Codes, H48Meta};
 use crate::metric::Metric;
 
 /// Copy a trailer only after its one-time publication. The caller provides
@@ -66,23 +67,33 @@ pub fn key(k: u32, base: u8) -> u32 {
 
 /// The segment key of table hk with `base` of `metric`: `key`, with the top
 /// bit of the k byte set for QTM (0x636f8709 for a QTM h7 of base 9) and
-/// the next one for ATM (0x636f4709), both for CW (0x636fc709), so that the
-/// tables of every metric can be loaded at once.
+/// the next one for ATM (0x636f4709), both for CW (0x636fc709), and the one
+/// after them for dense codes (0x636f6707), so that the tables of every
+/// layout can be loaded at once.
 #[must_use]
-pub fn metric_key(k: u32, base: u8, metric: Metric) -> u32 {
-    let mark = match metric {
+pub fn table_key(meta: &H48Meta) -> u32 {
+    let metric = match meta.metric {
         Metric::Htm => 0,
         Metric::Qtm => 0x8000,
         Metric::Atm => 0x4000,
         Metric::Cw => 0xC000,
     };
-    key(k, base) | mark
+    let codes = match meta.codes {
+        Codes::Min => 0,
+        Codes::Dense => 0x2000,
+    };
+    key(meta.k, meta.base) | metric | codes
 }
 
 /// The segment key of the table of `trailer`.
 #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
 fn trailer_key(trailer: &file::Trailer) -> u32 {
-    metric_key(trailer.k, trailer.base, trailer.metric)
+    table_key(&H48Meta {
+        k: trailer.k,
+        base: trailer.base,
+        metric: trailer.metric,
+        codes: trailer.codes,
+    })
 }
 
 /// A key as `ipcs` shows it (`0x636f0709`) or in decimal; not 0
@@ -335,13 +346,11 @@ mod linux {
 
     /// A table for messages: "h7 base 9, checksum a8f0d2657a36a775".
     fn describe(trailer: &Trailer) -> String {
-        let metric = trailer.metric.label();
+        let (k, base) = (trailer.k, trailer.base);
+        let (metric, codes) = (trailer.metric.label(), trailer.codes.label());
         match trailer.checksum {
-            Some(c) => format!(
-                "h{} base {}{metric}, checksum {c:016x}",
-                trailer.k, trailer.base
-            ),
-            None => format!("h{} base {}{metric}, no checksum", trailer.k, trailer.base),
+            Some(c) => format!("h{k} base {base}{metric}{codes}, checksum {c:016x}"),
+            None => format!("h{k} base {base}{metric}{codes}, no checksum"),
         }
     }
 
@@ -953,7 +962,8 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::{key, metric_key, parse_key, segment_bytes, ShmPages, NORMAL_PAGE};
+    use super::{key, parse_key, segment_bytes, table_key, ShmPages, NORMAL_PAGE};
+    use super::{Codes, H48Meta};
     use crate::metric::Metric;
 
     /// Keys are "co", k and base (the k byte's top bit for QTM); `ShmPages`
@@ -962,10 +972,19 @@ mod tests {
     fn keys_and_page_lists() {
         assert_eq!(key(11, 10), 0x636f_0b0a);
         assert_eq!(key(7, 9), 0x636f_0709);
-        assert_eq!(metric_key(7, 9, Metric::Htm), 0x636f_0709);
-        assert_eq!(metric_key(7, 9, Metric::Qtm), 0x636f_8709);
-        assert_eq!(metric_key(7, 9, Metric::Atm), 0x636f_4709);
-        assert_eq!(metric_key(7, 14, Metric::Cw), 0x636f_c70e);
+        let of = |base, metric, codes| {
+            table_key(&H48Meta {
+                k: 7,
+                base,
+                metric,
+                codes,
+            })
+        };
+        assert_eq!(of(9, Metric::Htm, Codes::Min), 0x636f_0709);
+        assert_eq!(of(9, Metric::Qtm, Codes::Min), 0x636f_8709);
+        assert_eq!(of(9, Metric::Atm, Codes::Min), 0x636f_4709);
+        assert_eq!(of(7, Metric::Atm, Codes::Dense), 0x636f_6707);
+        assert_eq!(of(14, Metric::Cw, Codes::Min), 0x636f_c70e);
         assert_eq!(parse_key("0x636f0709"), Some(0x636f_0709));
         assert_eq!(parse_key("1668220681"), Some(0x636f_0709));
         for bad in ["0", "0x0", "x", "0x100000000", "-1", ""] {
@@ -1061,6 +1080,7 @@ mod segment_tests {
                 distribution: None,
                 checksum: Some(file::checksum(&data, 4).unwrap()),
                 metric: crate::metric::Metric::Htm,
+                codes: crate::tables::Codes::Min,
             };
             let path = scratch_path(name).to_string_lossy().into_owned();
             std::fs::write(&path, [&data[..], &trailer.to_bytes()].concat()).unwrap();
@@ -1322,6 +1342,7 @@ mod segment_tests {
             distribution: Some([1, 2, 3, 4]),
             checksum: Some(0xa8f0_d265_7a36_a775),
             metric: crate::metric::Metric::Htm,
+            codes: crate::tables::Codes::Min,
         };
         let bytes = header_bytes(&trailer, 1 << 21, "/mnt/huge/h7\nx");
         assert_eq!(bytes.len(), 4096);

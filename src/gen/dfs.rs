@@ -62,15 +62,17 @@ use super::{decode_index, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES, QUARTER_MOVE
 use crate::atm::moves as axis;
 use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
 use crate::cubie::Move;
+use crate::dense;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
 use crate::simd::{Cube, SYM_INVERSION, SYM_MIRROR};
 use crate::solver::{ALLOWED_AFTER, ALL_MOVES, QUARTER_TURNS};
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
-    packed_sym_to_rep, Cocsep, TableError,
+    packed_sym_to_rep, Cocsep, Codes, TableError, WORDS_PER_ROW,
 };
 use hashbrown::HashSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -100,8 +102,9 @@ pub struct Settings {
     pub prefix_depth: u8,
     /// Print progress to stderr.
     pub verbose: bool,
-    /// The metric of the distances.
+    /// The metric of the distances, and the table's layout.
     pub metric: Metric,
+    pub codes: Codes,
 }
 
 impl Settings {
@@ -242,7 +245,11 @@ fn root_moves<const HANDED: bool, S: Step>(
 /// the cube there: the one to its class's representative, and one of the
 /// representative's own.
 #[inline(always)]
-fn for_each_entry(corners: &Cocsep, cube: Cube, mut visit: impl FnMut(u64, usize, usize)) {
+pub(crate) fn for_each_entry(
+    corners: &Cocsep,
+    cube: Cube,
+    mut visit: impl FnMut(u64, usize, usize),
+) {
     // SAFETY: cocsep coordinates are below N_COCSEP.
     let entry = unsafe { *corners.entries.get_unchecked(cocsep(cube)) };
     let class = entry_class(entry);
@@ -410,15 +417,38 @@ impl Prefix {
 /// The table being generated: rows `rows.start..rows.end` of hk.
 pub struct Part<'a> {
     pub words: &'a [AtomicU64],
-    /// First slot of the part (`rows.start * N_SLOTS`) and its end.
+    /// First slot of the part (`rows.start * N_SLOTS` with `Codes::Min`) and
+    /// its end.
     pub first_slot: u64,
     pub end_slot: u64,
+}
+
+impl<'a> Part<'a> {
+    /// Rows `rows` of a table with `codes`, in `words`.
+    #[must_use]
+    pub fn of_rows(words: &'a [AtomicU64], rows: &Range<u64>, codes: Codes) -> Part<'a> {
+        let slots = row_slots(codes);
+        Part {
+            words,
+            first_slot: rows.start * slots,
+            end_slot: rows.end * slots,
+        }
+    }
+}
+
+/// The slots (index values) of a row, of 128 bytes, with `codes`.
+fn row_slots(codes: Codes) -> u64 {
+    match codes {
+        Codes::Min => N_SLOTS as u64,
+        Codes::Dense => dense::INDICES_PER_128_BYTES,
+    }
 }
 
 /// Leaf marks of one thread, in a ring: each index is prefetched when it is
 /// pushed and applied `RING` pushes later, so that ~`RING` table misses are
 /// in flight (batched prefetched writes; not measured separately).
-struct Marker<'a> {
+/// (`DENSE`: of a table with dense codes.)
+struct Marker<'a, const DENSE: bool> {
     /// The part's words, its first slot and its number of slots.
     words: &'a [AtomicU64],
     first_slot: u64,
@@ -429,6 +459,9 @@ struct Marker<'a> {
     clear: u64,
     /// The pass depth, if it also sets group minima (depth <= base).
     group_min: Option<u64>,
+    /// The pass depth and the table's base.
+    depth: u8,
+    base: u8,
 }
 
 const RING: usize = 32;
@@ -436,7 +469,7 @@ const RING: usize = 32;
 /// An empty ring slot.
 const EMPTY: u64 = u64::MAX;
 
-impl<'a> Marker<'a> {
+impl<'a, const DENSE: bool> Marker<'a, DENSE> {
     /// For the pass of `depth` over `part`, with codes above `base`.
     fn new(part: &Part<'a>, depth: u8, base: u8) -> Self {
         Marker {
@@ -448,6 +481,8 @@ impl<'a> Marker<'a> {
             clear: 3 ^ u64::from(depth.saturating_sub(base).min(3)),
             // (15 stays for "15 or more".)
             group_min: (depth <= base && depth < 15).then_some(u64::from(depth)),
+            depth,
+            base,
         }
     }
 
@@ -458,7 +493,12 @@ impl<'a> Marker<'a> {
         if local >= self.slots {
             return;
         }
-        prefetch_write(self.words, entry_position(local).0);
+        let word = if DENSE {
+            dense::word_of(local)
+        } else {
+            entry_position(local).0
+        };
+        prefetch_write(self.words, word);
         // SAFETY: `head` is below RING.
         let old = std::mem::replace(unsafe { self.ring.get_unchecked_mut(self.head) }, local);
         self.head = (self.head + 1) % RING;
@@ -469,6 +509,10 @@ impl<'a> Marker<'a> {
 
     #[inline(always)]
     fn apply(&self, local: u64) {
+        if DENSE {
+            dense::mark(self.words, local, self.depth, self.base);
+            return;
+        }
         let (w, sh) = entry_position(local);
         // SAFETY: `local` is below the part's slot count.
         let a = unsafe { self.words.get_unchecked(w) };
@@ -552,6 +596,7 @@ struct Run<'p, 'a> {
     prefix: &'p Prefix,
     part: &'p Part<'a>,
     index_shape: IndexShape,
+    dense_shape: dense::Shape,
     /// Classes of the part's rows, the first and how many more (leaves of
     /// other classes are skipped before their edge coordinates are computed).
     first_class: usize,
@@ -559,9 +604,19 @@ struct Run<'p, 'a> {
 }
 
 impl Run<'_, '_> {
+    /// The index of h11 entry `entry` in the table.
+    #[inline(always)]
+    fn index_of_entry<const DENSE: bool>(&self, entry: u64) -> u64 {
+        if DENSE {
+            self.dense_shape.index_of_key(entry)
+        } else {
+            reduce_key(entry, self.settings.k)
+        }
+    }
+
     /// Mark the hk entries of the coset of leaf `c`.
     #[inline(always)]
-    fn mark_leaf(&self, c: Cube, marker: &mut Marker) {
+    fn mark_leaf<const DENSE: bool>(&self, c: Cube, marker: &mut Marker<DENSE>) {
         let d = self.corners.packed(cocsep(c));
         let class = packed_class(d);
         // (One compare: classes before the first wrap to large numbers.)
@@ -570,10 +625,15 @@ impl Run<'_, '_> {
         }
         // SAFETY: classes are below N_CLASSES.
         if unsafe { *self.corners.self_symmetries.get_unchecked(class) } == 1 {
-            marker.push(index_sym(c, packed_sym_to_rep(d), class, self.index_shape));
+            let sym = packed_sym_to_rep(d);
+            marker.push(if DENSE {
+                self.dense_shape.index(c, sym, class)
+            } else {
+                index_sym(c, sym, class, self.index_shape)
+            });
         } else {
             for_each_entry(self.corners, c, |e, _, _| {
-                marker.push(reduce_key(e, self.settings.k));
+                marker.push(self.index_of_entry::<DENSE>(e));
             });
         }
     }
@@ -581,7 +641,7 @@ impl Run<'_, '_> {
     /// `mark_leaf` for `c` after each of `moves`: the last level of `walk`,
     /// apart from its recursion, whose calls would take the loop's registers.
     #[inline(never)]
-    fn mark_leaves(&self, c: Cube, mut moves: u32, marker: &mut Marker) {
+    fn mark_leaves<const DENSE: bool>(&self, c: Cube, mut moves: u32, marker: &mut Marker<DENSE>) {
         while let Some(m) = Move::lowest(moves) {
             moves ^= moves.isolate_lowest_one();
             self.mark_leaf(c.apply_move(m), marker);
@@ -590,7 +650,13 @@ impl Run<'_, '_> {
 
     /// Depth-first walk over canonical sequences of `remaining` more moves
     /// from `c` (`allowed`: the turns allowed next); marks the leaves.
-    fn walk<C: Costs>(&self, c: Cube, allowed: u32, remaining: u8, marker: &mut Marker) {
+    fn walk<C: Costs, const DENSE: bool>(
+        &self,
+        c: Cube,
+        allowed: u32,
+        remaining: u8,
+        marker: &mut Marker<DENSE>,
+    ) {
         let mut moves = allowed;
         while let Some(m) = Move::lowest(moves) {
             moves ^= moves.isolate_lowest_one();
@@ -604,14 +670,20 @@ impl Run<'_, '_> {
             match remaining - cost {
                 0 => self.mark_leaf(child, marker),
                 1 => self.mark_leaves(child, allowed & C::ONE, marker),
-                left => self.walk::<C>(child, allowed, left, marker),
+                left => self.walk::<C, DENSE>(child, allowed, left, marker),
             }
         }
     }
 
     /// `walk` in ATM: `remaining` more turns of an axis (`moves`: those
     /// allowed next).
-    fn walk_axes(&self, c: Cube, mut moves: u64, remaining: u8, marker: &mut Marker) {
+    fn walk_axes<const DENSE: bool>(
+        &self,
+        c: Cube,
+        mut moves: u64,
+        remaining: u8,
+        marker: &mut Marker<DENSE>,
+    ) {
         while moves != 0 {
             let mv = moves.trailing_zeros() as usize;
             moves ^= moves.isolate_lowest_one();
@@ -627,7 +699,12 @@ impl Run<'_, '_> {
 
     /// `mark_leaves` in ATM.
     #[inline(never)]
-    fn mark_axis_leaves(&self, c: Cube, mut moves: u64, marker: &mut Marker) {
+    fn mark_axis_leaves<const DENSE: bool>(
+        &self,
+        c: Cube,
+        mut moves: u64,
+        marker: &mut Marker<DENSE>,
+    ) {
         while moves != 0 {
             let mv = moves.trailing_zeros() as usize;
             moves ^= moves.isolate_lowest_one();
@@ -635,8 +712,19 @@ impl Run<'_, '_> {
         }
     }
 
+    /// Mark the prefix levels: every entry of each.
+    fn mark_prefix<const DENSE: bool>(&self, entry_of: fn(u64) -> u64) {
+        for (depth, level) in (0u8..).zip(&self.prefix.levels) {
+            let mut marker = Marker::<DENSE>::new(self.part, depth, self.settings.base);
+            for &key in level {
+                marker.push(self.index_of_entry::<DENSE>(entry_of(key)));
+            }
+            marker.flush();
+        }
+    }
+
     /// One pass: mark the cosets at the end of paths of length `depth`.
-    fn pass(&self, depth: u8) -> Result<(), WorkerPanicked> {
+    fn pass<const DENSE: bool>(&self, depth: u8) -> Result<(), WorkerPanicked> {
         let base = self.settings.base;
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
@@ -676,7 +764,7 @@ impl Run<'_, '_> {
                 })
             });
             let marked = crate::parallel::on_threads(self.settings.threads, |_| {
-                let mut marker = Marker::new(self.part, depth, base);
+                let mut marker = Marker::<DENSE>::new(self.part, depth, base);
                 loop {
                     let i = next.fetch_add(chunk, Relaxed);
                     if i >= roots.len() {
@@ -696,11 +784,20 @@ impl Run<'_, '_> {
                         #[expect(clippy::cast_possible_truncation, reason = "18 face turns")]
                         let faces = moves as u32;
                         match metric {
-                            Metric::Htm => self.walk::<Htm>(c, faces, remaining, &mut marker),
-                            Metric::Qtm => self.walk::<Qtm>(c, faces, remaining, &mut marker),
+                            Metric::Htm => {
+                                self.walk::<Htm, DENSE>(c, faces, remaining, &mut marker);
+                            }
+                            Metric::Qtm => {
+                                self.walk::<Qtm, DENSE>(c, faces, remaining, &mut marker);
+                            }
                             Metric::Atm => self.walk_axes(c, moves, remaining, &mut marker),
                             Metric::Cw => {
-                                self.walk::<Counterclockwise>(c, faces, remaining, &mut marker);
+                                self.walk::<Counterclockwise, DENSE>(
+                                    c,
+                                    faces,
+                                    remaining,
+                                    &mut marker,
+                                );
                             }
                         }
                     }
@@ -741,8 +838,15 @@ impl<'c> Generator<'c> {
             threads,
             verbose,
             metric,
+            codes,
         } = settings;
         let max_base = metric.max_base();
+        if codes == Codes::Dense && (metric != Metric::Atm || k > dense::MAX_K) {
+            return Err(TableError::Generate(format!(
+                "h{k} {metric}: dense tables hold ATM distances, up to h{}",
+                dense::MAX_K
+            )));
+        }
         if !(k <= 11 && base <= max_base && (1..=base + 2).contains(&prefix_depth)) {
             return Err(TableError::Generate(format!(
                 "h{k} base {base} prefix depth {prefix_depth}: k is at most 11, the base at \
@@ -795,7 +899,7 @@ impl<'c> Generator<'c> {
     /// # Errors
     /// If `rows` is empty or not within hk, or `part` does not match it, or
     /// a thread panicked.
-    pub fn generate(&self, rows: &std::ops::Range<u64>, part: &Part) -> Result<(), TableError> {
+    pub fn generate(&self, rows: &Range<u64>, part: &Part) -> Result<(), TableError> {
         let Settings {
             k,
             base,
@@ -803,14 +907,15 @@ impl<'c> Generator<'c> {
             threads,
             verbose,
             metric,
+            codes,
         } = self.settings;
         let t0 = Instant::now();
-        let n_slots = rows.end.saturating_sub(rows.start) * N_SLOTS as u64;
+        let row_slots = row_slots(codes);
         if !(rows.start < rows.end
             && rows.end <= h48_rows(k)
-            && part.words.len() as u64 == n_slots / 32
-            && part.first_slot == rows.start * N_SLOTS as u64
-            && part.end_slot == rows.end * N_SLOTS as u64)
+            && part.words.len() as u64 == (rows.end - rows.start) * WORDS_PER_ROW as u64
+            && part.first_slot == rows.start * row_slots
+            && part.end_slot == rows.end * row_slots)
         {
             return Err(TableError::Generate(format!(
                 "rows {rows:?} of h{k} into a part of {} words, slots {}..{}",
@@ -829,14 +934,6 @@ impl<'c> Generator<'c> {
             Metric::Cw => Coset::<true>::entry,
             _ => Coset::<false>::entry,
         };
-        // The prefix levels: every entry of each.
-        for (depth, level) in (0u8..).zip(&self.prefix.levels) {
-            let mut marker = Marker::new(part, depth, base);
-            for &key in level {
-                marker.push(reduce_key(entry_of(key), k));
-            }
-            marker.flush();
-        }
         // (A row is `(class * 70 + msplit) << k | top k eo bits`.)
         let rows_per_class = (N_MSPLIT as u64) << k;
         let class =
@@ -848,12 +945,23 @@ impl<'c> Generator<'c> {
             prefix: &self.prefix,
             part,
             index_shape: IndexShape::new(k),
+            dense_shape: dense::Shape::new(k),
             first_class,
             more_classes: last_class - first_class,
         };
+        let is_dense = codes == Codes::Dense;
+        if is_dense {
+            run.mark_prefix::<true>(entry_of);
+        } else {
+            run.mark_prefix::<false>(entry_of);
+        }
         for depth in prefix_depth + 1..=base + 2 {
             let tp = Instant::now();
-            run.pass(depth)?;
+            if is_dense {
+                run.pass::<true>(depth)?;
+            } else {
+                run.pass::<false>(depth)?;
+            }
             if verbose {
                 super::progress::line(format_args!(
                     "[gen h{k}] rows {}..{}: depth {depth} in {:.1}s ({:.1}s for these rows)",
@@ -863,6 +971,9 @@ impl<'c> Generator<'c> {
                     t0.elapsed().as_secs_f64()
                 ));
             }
+        }
+        if is_dense {
+            return Ok(());
         }
         Ok(finish_group_minima(words, base, threads)?)
     }

@@ -33,11 +33,14 @@
 
 use crate::coord::{cocsep_x3, index_sym, IndexShape};
 use crate::cubie::{inverse_move, CubieCube, Move};
+use crate::dense;
 use crate::metric::{move_cost, Metric};
 use crate::simd::Cube;
 use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::symstart::SymFilter;
-use crate::tables::{packed_class, packed_depth, packed_sym_to_rep, Cocsep, H48Table, TableError};
+use crate::tables::{
+    packed_class, packed_depth, packed_sym_to_rep, Cocsep, Codes, H48Table, TableError,
+};
 use std::cell::RefCell;
 
 /// All 18 moves (the low 18 bits).
@@ -94,6 +97,12 @@ pub struct Solver<'a> {
     /// `coord::index_sym` constants of the table's `k` (with `packed_ptr`,
     /// part of m6-micro's index patch: +0.7% at 1T, -0.4% at 48T).
     index_shape: IndexShape,
+    /// The table's codes are `dense`, and the index of those.
+    pub(crate) is_dense: bool,
+    dense_shape: dense::Shape,
+    /// The bits of the packed corner depths that are used: none if they are of
+    /// another metric than the dense table (`Solver::new`).
+    corner_mask: u8,
     /// The table's base: codes 1..=3 mean `base + code`.
     pub(crate) base: u8,
     /// The largest bound a lookup can give: `base + 3`, in QTM and ATM also
@@ -316,10 +325,12 @@ impl<'a> Solver<'a> {
     /// A solver with the tables' metric: CW if the table or the corner table
     /// holds CW distances (which bound no other), else QTM if one holds QTM
     /// distances (likewise), ATM if both hold ATM distances, else HTM.
-    /// (`with_metric` chooses it.)
+    /// (`with_metric` chooses it.) A dense table is searched in ATM, without
+    /// the corner depths if they are not of ATM.
     #[must_use]
     pub fn new(corners: &'a Cocsep, table: &'a H48Table) -> Solver<'a> {
         let metric = match (table.meta.metric, corners.metric()) {
+            _ if table.meta.codes == Codes::Dense => Metric::Atm,
             (Metric::Cw, _) | (_, Metric::Cw) => Metric::Cw,
             (Metric::Qtm, _) | (_, Metric::Qtm) => Metric::Qtm,
             (Metric::Atm, Metric::Atm) => Metric::Atm,
@@ -329,11 +340,13 @@ impl<'a> Solver<'a> {
     }
 
     /// A solver of `metric`: CW on any tables, QTM on any but CW ones, HTM on
-    /// HTM or ATM tables, ATM on ATM tables (`Metric::admits`).
+    /// HTM or ATM tables, ATM on ATM tables (`Metric::admits`). Dense tables
+    /// are for ATM alone.
     ///
     /// # Errors
     /// `TableError::WrongMetric` for a table or corner table whose values are
-    /// not lower bounds on distances in `metric`.
+    /// not lower bounds on distances in `metric`, `TableError::DenseTable` for
+    /// a dense table in another metric than ATM.
     pub fn with_metric(
         corners: &'a Cocsep,
         table: &'a H48Table,
@@ -347,6 +360,9 @@ impl<'a> Solver<'a> {
                 });
             }
         }
+        if table.meta.codes == Codes::Dense && metric != Metric::Atm {
+            return Err(TableError::DenseTable(metric));
+        }
         Ok(Solver::build(corners, table, metric))
     }
 
@@ -359,6 +375,13 @@ impl<'a> Solver<'a> {
             table_ptr: table.ptr(),
             packed_ptr: corners.packed_ptr(),
             index_shape: IndexShape::new(k),
+            is_dense: table.meta.codes == Codes::Dense,
+            dense_shape: dense::Shape::new(k),
+            corner_mask: if metric.admits(corners.metric()) {
+                15
+            } else {
+                0
+            },
             base,
             max_value: match metric {
                 Metric::Htm => base + 3,
@@ -456,6 +479,40 @@ impl<'a> Solver<'a> {
         (index, packed_depth(packed))
     }
 
+    /// `index` of a dense table (`dense`).
+    #[inline(always)]
+    pub(crate) fn dense_index(&self, cube: Cube) -> (u64, u8) {
+        self.dense_index_by_corners(cube, self.corner_entry(cube))
+    }
+
+    /// `index_by_corners` of a dense table.
+    #[inline(always)]
+    pub(crate) fn dense_index_by_corners(&self, cube: Cube, packed: u32) -> (u64, u8) {
+        let index = self
+            .dense_shape
+            .index(cube, packed_sym_to_rep(packed), packed_class(packed));
+        (index, packed_depth(packed) & self.corner_mask)
+    }
+
+    /// `value` of a dense table.
+    #[inline(always)]
+    pub(crate) fn dense_value(&self, index: u64, corner_bound: u8) -> u8 {
+        // SAFETY: indexes are of the table (`dense_index`).
+        let (code, minimum) = unsafe { dense::code(self.table_ptr, index) };
+        if code == 0 {
+            minimum.max(corner_bound)
+        } else {
+            self.base + 1 + code
+        }
+    }
+
+    /// `prefetch` of a dense table.
+    #[inline(always)]
+    pub(crate) fn dense_prefetch(&self, index: u64) {
+        // SAFETY: as in `prefetch`.
+        unsafe { crate::prefetch::read_once(self.table_ptr.wrapping_add((index >> 5) as usize)) };
+    }
+
     /// The lower bound of table entry `index`: `base + code`, or for code 0
     /// (at most `base`) the larger of the group minimum and the corner bound.
     #[inline(always)]
@@ -490,6 +547,10 @@ impl<'a> Solver<'a> {
     /// Lower bound for a single cube (no pipelining).
     #[must_use]
     pub fn lower_bound(&self, cube: Cube) -> u8 {
+        if self.is_dense {
+            let (index, corner_bound) = self.dense_index(cube);
+            return self.dense_value(index, corner_bound);
+        }
         let (index, corner_bound) = self.index(cube);
         self.value(index, corner_bound)
     }
@@ -1302,6 +1363,7 @@ mod tests {
                     k,
                     base: 10,
                     metric: Metric::Htm,
+                    codes: crate::tables::Codes::Min,
                 },
             };
             let solver = Solver::new(&corners, &table);

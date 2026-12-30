@@ -12,8 +12,8 @@ use egg_solver::simd::Cube;
 use egg_solver::solutions::{Options, Solutions, Stopped};
 use egg_solver::solver::Solver;
 use egg_solver::tables::{
-    entry_class, entry_depth, entry_sym_to_rep, h48_bytes, h48_rows, Cocsep, H48Meta, H48Table,
-    Memory,
+    entry_class, entry_depth, entry_sym_to_rep, h48_bytes, h48_rows, Cocsep, Codes, H48Meta,
+    H48Table, Memory,
 };
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -403,6 +403,7 @@ fn dfs_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
         prefix_depth,
         verbose: false,
         metric: Metric::Atm,
+        codes: Codes::Min,
     };
     let generator = dfs::Generator::new(corners(), settings).unwrap();
     let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
@@ -415,7 +416,16 @@ fn dfs_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
     };
     generator.generate(&(0..rows), &part).unwrap();
     let metric = Metric::Atm;
-    H48Table::from_memory(memory, H48Meta { k, base, metric }).unwrap()
+    H48Table::from_memory(
+        memory,
+        H48Meta {
+            k,
+            base,
+            metric,
+            codes: Codes::Min,
+        },
+    )
+    .unwrap()
 }
 
 /// ATM tables with a small base against brute force (every entry within 4
