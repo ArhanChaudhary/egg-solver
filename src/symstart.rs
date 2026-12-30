@@ -2,12 +2,8 @@
 //! each class of equivalent job prefixes (nissy's task filter, nxopt's `-s`,
 //! Rokicki's "drop symmetry duplicates in the first levels").
 //!
-//! Gains (x-h48's 14 symmetric and antisymmetric test positions, `solve -c
-//! 1`, on main d4125fd): 22.8x at 1T (9.75 -> 0.43 s) and 7.9x at 48T
-//! (267 -> 34 ms), nearly all of it the superflip's (71x at 1T, 21x at
-//! 48T); the 7 positions with only a symmetry 1.87x at 1T (-47% nodes) and
-//! 1.30x at 48T. Stream mode (8 threads, on 387034c): 28.9x solves/s,
-//! -96.6% nodes.
+//! It makes the search of the superflip 20 to 70 times faster (with many
+//! threads or one), and that of cubes with few symmetries up to twice as fast.
 //!
 //! A job is a canonical move prefix `p` of the solution, searched from
 //! `X·p`. A job is dropped if a lexicographically smaller job `q` (move
@@ -25,15 +21,12 @@
 //!   move: `X·p` and `X·p⁻¹`), and accidental ones.
 //!
 //! Which cubes: `keep` runs for every cube with a symmetry, `dedup` only if
-//! it also has an antisymmetry. On x-h48's symmetric timing set, `dedup` of
-//! the 7 cubes with only a symmetry dropped nothing beyond `keep` (1656 of
-//! 3240 3-move jobs kept either way) and took ~0.4 ms per cube at 1T; for
-//! the 6 with only an antisymmetry neither rule drops anything (it relates
-//! `X·p` to positions with `p` on the inverse side, which are not jobs), so
-//! they are not filtered (filtered by `dedup`: ~0.75 ms per cube at 1T, and
-//! 1.5-3.2x their time at 48T `-c 1` in one screening run). For the
-//! superflip, `dedup` takes the 3-move jobs from 60 to 44 and the 4-move
-//! ones from 553 to 380.
+//! it also has an antisymmetry. With only a symmetry, `dedup` takes time and
+//! dropped nothing beyond `keep` on the cubes tried. With only an antisymmetry
+//! neither rule drops anything (it relates `X·p` to positions with `p` on the
+//! inverse side, which are not jobs): those cubes are not filtered. For the
+//! superflip, `dedup` takes the 3-move jobs from 60 to 44 and the 4-move ones
+//! from 553 to 380.
 //!
 //! Why one optimal solution is still found: let `g` be the smallest job of
 //! its length that is the prefix of a canonical optimal solution. If `g` was
@@ -56,7 +49,7 @@
 //! costs 95 conjugations (~0.3 µs), and nothing else happens unless the cube
 //! has a symmetry.
 
-use crate::simd::{Cube, SYM_MIRROR};
+use crate::simd::{Cube, SYM_MIRROR, SYM_MOVE_MAP};
 use std::collections::HashMap;
 
 /// Exact classes are computed for levels of at most this many jobs (after
@@ -130,6 +123,12 @@ impl SymFilter {
         self
     }
 
+    /// The cube's symmetries other than the identity.
+    #[inline(always)]
+    fn symmetries(&self) -> &[u8] {
+        &self.symmetries[..usize::from(self.n_symmetries)]
+    }
+
     /// Whether the filter drops anything (the cube has a symmetry).
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -166,11 +165,10 @@ impl SymFilter {
     /// rest.)
     #[must_use]
     pub fn images(&self, moves: &[u8]) -> Vec<Vec<u8>> {
-        let conjugates = move_conjugates();
-        self.symmetries[..usize::from(self.n_symmetries)]
+        self.symmetries()
             .iter()
             .map(|&sym| {
-                let map = &conjugates[usize::from(sym)];
+                let map = &SYM_MOVE_MAP[usize::from(sym)];
                 moves
                     .iter()
                     .map(|&mv| map.get(usize::from(mv)).copied().unwrap_or(mv))
@@ -187,11 +185,10 @@ impl SymFilter {
         if !self.is_active() {
             return true;
         }
-        let conjugates = move_conjugates();
-        for &sym in &self.symmetries[..usize::from(self.n_symmetries)] {
+        for &sym in self.symmetries() {
             let mut image = [0u8; 4];
             for (image_move, &mv) in image.iter_mut().zip(moves) {
-                *image_move = conjugates[usize::from(sym)][usize::from(mv)];
+                *image_move = SYM_MOVE_MAP[usize::from(sym)][usize::from(mv)];
             }
             let image = &mut image[..moves.len()];
             // Canonical order of opposite-face pairs (no three consecutive
@@ -215,34 +212,29 @@ impl SymFilter {
     /// is, and that of a prefix is a prefix of the image.
     #[must_use]
     pub fn keep_axis_turns(&self, moves: &[u8]) -> bool {
-        self.symmetries[..usize::from(self.n_symmetries)]
-            .iter()
-            .all(|&sym| {
-                let image = moves
-                    .iter()
-                    .map(|&mv| crate::atm::moves::conjugate(usize::from(sym), mv));
-                !image.lt(moves.iter().copied())
-            })
+        self.symmetries().iter().all(|&sym| {
+            let image = moves
+                .iter()
+                .map(|&mv| crate::atm::moves::conjugate(usize::from(sym), mv));
+            !image.lt(moves.iter().copied())
+        })
     }
 
     /// `keep` for a job of clockwise quarter turns (CW), those of opposite
     /// faces in the order of `cw`: the first face's before the second's.
     #[must_use]
     pub fn keep_clockwise_turns(&self, moves: &[u8]) -> bool {
-        let conjugates = move_conjugates();
-        self.symmetries[..usize::from(self.n_symmetries)]
-            .iter()
-            .all(|&sym| {
-                let mut image = [0u8; crate::pool::MAX_JOB_LEN];
-                for (image_move, &mv) in image.iter_mut().zip(moves) {
-                    *image_move = conjugates[usize::from(sym)][usize::from(mv)];
-                }
-                let image = &mut image[..moves.len()];
-                for run in image.chunk_by_mut(|a, b| a / 6 == b / 6) {
-                    run.sort_unstable();
-                }
-                *image >= *moves
-            })
+        self.symmetries().iter().all(|&sym| {
+            let mut image = [0u8; crate::pool::MAX_JOB_LEN];
+            for (image_move, &mv) in image.iter_mut().zip(moves) {
+                *image_move = SYM_MOVE_MAP[usize::from(sym)][usize::from(mv)];
+            }
+            let image = &mut image[..moves.len()];
+            for run in image.chunk_by_mut(|a, b| a / 6 == b / 6) {
+                run.sort_unstable();
+            }
+            *image >= *moves
+        })
     }
 
     /// Keep only the smallest job (by `moves`) of each class of equivalent
@@ -260,14 +252,7 @@ impl SymFilter {
         }
         let keys: Vec<(u64, u128)> = jobs
             .iter()
-            .map(|job| {
-                let cube = position(job);
-                if self.clockwise {
-                    rotation_class_key(cube)
-                } else {
-                    class_key(cube)
-                }
-            })
+            .map(|job| self.class_key(position(job)))
             .collect();
         // The smallest job of each class.
         let mut smallest: HashMap<(u64, u128), usize> = HashMap::with_capacity(jobs.len());
@@ -288,12 +273,18 @@ impl SymFilter {
             keep
         });
     }
-}
 
-/// `conjugates[t][m]`: the move `t m t⁻¹` (`Cube::transform` by `t` of
-/// move `m`): each symmetry's move map, from build.rs.
-fn move_conjugates() -> &'static [[u8; 18]; 48] {
-    &crate::simd::SYM_MOVE_MAP
+    /// The same key for all cubes equivalent to `cube`: the least over its 48
+    /// conjugates and those of its inverse; with clockwise turns only over the
+    /// rotations of the cube and of its twin.
+    fn class_key(&self, cube: Cube) -> (u64, u128) {
+        let inverse = cube.inverse();
+        if self.clockwise {
+            least_key(rotations(), cube, crate::cw::twin_of_inverse(inverse))
+        } else {
+            least_key(0..48, cube, inverse)
+        }
+    }
 }
 
 /// The corner and edge bytes of a cube.
@@ -310,32 +301,10 @@ fn position_key(cube: Cube) -> (u64, u128) {
     (u64::from_le_bytes(corners), u128::from_le_bytes(edges))
 }
 
-/// The same key for all cubes equivalent to `cube`: the least over its 48
-/// conjugates and those of its inverse.
-fn class_key(cube: Cube) -> (u64, u128) {
-    let inverse = cube.inverse();
-    (0..48)
-        .flat_map(|sym| {
-            [
-                position_key(cube.transform(sym)),
-                position_key(inverse.transform(sym)),
-            ]
-        })
-        .fold((u64::MAX, u128::MAX), std::cmp::min)
-}
-
-/// `class_key` in a search with clockwise turns only (`cw`): of the
-/// rotations of `cube` and of its twin.
-fn rotation_class_key(cube: Cube) -> (u64, u128) {
-    let twin = crate::cw::twin_of_inverse(cube.inverse());
-    rotations()
-        .map(usize::from)
-        .flat_map(|sym| {
-            [
-                position_key(cube.transform(sym)),
-                position_key(twin.transform(sym)),
-            ]
-        })
+/// The least key of the conjugates of `cube` and `other` by `syms`.
+fn least_key(syms: impl Iterator<Item = u8>, cube: Cube, other: Cube) -> (u64, u128) {
+    syms.map(usize::from)
+        .flat_map(|sym| [cube, other].map(|cube| position_key(cube.transform(sym))))
         .fold((u64::MAX, u128::MAX), std::cmp::min)
 }
 
@@ -357,15 +326,14 @@ mod tests {
         )
     }
 
-    /// Conjugation is a homomorphism:
-    /// `t (X·m) t⁻¹ = (t X t⁻¹)·conjugates[t][m]`.
+    /// `SYM_MOVE_MAP[t][m]` is the move `t m t⁻¹`, and conjugation is a
+    /// homomorphism: `t (X·m) t⁻¹ = (t X t⁻¹)·(t m t⁻¹)`.
     #[test]
     fn move_conjugates_compose() {
-        let conjugates = move_conjugates();
         let mut rng = Rng(5);
         for _ in 0..if cfg!(miri) { 2 } else { 50 } {
             let x = Cube::from_cubie(&CubieCube::random(&mut rng));
-            for (sym, row) in conjugates.iter().enumerate() {
+            for (sym, row) in SYM_MOVE_MAP.iter().enumerate() {
                 for (mv, &image_move) in row.iter().enumerate() {
                     let lhs = x.apply_move(Move::ALL[mv]).transform(sym);
                     let rhs = x
