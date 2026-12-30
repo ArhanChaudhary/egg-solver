@@ -2,11 +2,10 @@
 //! and what `Solver::solve` runs in CW.
 
 use super::{
-    choose_side, last_turn, solution, turn, turn_other, turned, twin_of_inverse, Again, Last,
-    NO_TURN,
+    choose_side, last_turn, sides, solution, turn, turn_other, turned, Again, Last, NO_TURN,
 };
 use crate::cubie::CubieCube;
-use crate::reference::{End, Record, Search};
+use crate::reference::{End, Method, Search};
 use crate::simd::Cube;
 use crate::solutions::{Options, Solutions};
 use crate::solver::{Solver, Stats};
@@ -19,18 +18,6 @@ struct Node {
     bounds: [u8; 2],
     last: [Last; 2],
     again: Again,
-}
-
-impl Node {
-    fn root(solver: &Solver, cube: Cube) -> Node {
-        let cubes = [cube, twin_of_inverse(cube.inverse())];
-        Node {
-            cubes,
-            bounds: cubes.map(|cube| solver.lower_bound(cube)),
-            last: [NO_TURN; 2],
-            again: Again::NONE,
-        }
-    }
 }
 
 /// Search `node` for solutions of exactly `remaining` (> 0) more turns.
@@ -85,30 +72,27 @@ fn search(run: &mut Search, node: &Node, remaining: u8) -> Result<(), End> {
     Ok(())
 }
 
+const METHOD: Method = Method {
+    sides,
+    search: |run, cubes, bounds, target| {
+        let root = Node {
+            cubes,
+            bounds,
+            last: [NO_TURN; 2],
+            again: Again::NONE,
+        };
+        search(run, &root, target)
+    },
+};
+
 impl Solver<'_> {
     /// `Solver::solve` in CW.
     pub(crate) fn solve_cw(&self, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
-        let cube = Cube::from_cubie(cube);
-        if cube.is_solved() {
-            return (Some(vec![]), Stats::default());
-        }
-        let node = Node::root(self, cube);
-        let mut run = Search::new(self, Record::One);
-        let first = self.first_target(cube, node.bounds[0], node.bounds[1]);
-        run.iterate(first, |run, target| search(run, &node, target));
-        run.one()
+        METHOD.solve(self, cube)
     }
 
     /// `Solver::all_solutions` in CW.
     pub(crate) fn all_cw(&self, cube: &CubieCube, options: &Options) -> (Solutions, Stats) {
-        let cube = Cube::from_cubie(cube);
-        if cube.is_solved() {
-            return Search::solved(self, options);
-        }
-        let node = Node::root(self, cube);
-        let mut run = Search::new(self, Record::All(options));
-        let first = self.first_target(cube, node.bounds[0], node.bounds[1]);
-        run.iterate(first, |run, target| search(run, &node, target));
-        run.all(options)
+        METHOD.all(self, cube, options)
     }
 }

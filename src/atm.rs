@@ -32,6 +32,7 @@ mod order;
 mod reference;
 
 use crate::cubie::inverse_move;
+use crate::simd::Cube;
 use moves::{ALL_MOVES, AXES, HALF_TURNS, N_MOVES, PER_AXIS};
 
 /// "No axis turned yet" on a side of the search.
@@ -48,6 +49,10 @@ static ALLOWED_AFTER: [u64; AXES + 1] = [
 
 /// The two sides of a node: the cube (0) and its inverse (1).
 const NORMAL: usize = 0;
+
+fn sides(cube: Cube) -> [Cube; 2] {
+    [cube, cube.inverse()]
+}
 
 /// Which side to move, and the moves to try there: those allowed after
 /// `last` (the axis last turned on each side), without half turns if the
@@ -70,7 +75,7 @@ fn choose_side(last: [u8; 2], bounds: [u8; 2], remaining: u8) -> (usize, u64) {
 }
 
 /// The move that solves `cube`, if one that is allowed on both sides does.
-fn last_move(cube: crate::simd::Cube, last: [u8; 2]) -> Option<u8> {
+fn last_move(cube: Cube, last: [u8; 2]) -> Option<u8> {
     let [normal, inverse] = last.map(|axis| ALLOWED_AFTER[usize::from(axis) & 3]);
     let mut todo = normal & inverse;
     while todo != 0 {

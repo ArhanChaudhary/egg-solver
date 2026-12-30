@@ -2,6 +2,7 @@
 //! `cw::reference`) share: the iterations over the target length, the
 //! solutions found, and when to give up.
 
+use crate::cubie::CubieCube;
 use crate::simd::Cube;
 use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats};
@@ -11,15 +12,50 @@ use std::time::Instant;
 /// Lookups between two looks at the clock and the cancel flag.
 const LOOKUPS_PER_CHECK: u64 = 4096;
 
-/// The solutions wanted: one, or all of some lengths.
-#[derive(Clone, Copy)]
-pub(crate) enum Record<'o> {
-    One,
-    All(&'o Options<'o>),
-}
-
 /// The search ends: a solution was found, or the list is to stop.
 pub(crate) struct End;
+
+/// A search of a cube, given its two sides and their bounds, for solutions of
+/// a target length.
+type SearchRoot = fn(&mut Search, [Cube; 2], [u8; 2], u8) -> Result<(), End>;
+
+/// How a metric searches.
+pub(crate) struct Method {
+    /// The two sides of the search of a cube.
+    pub(crate) sides: fn(Cube) -> [Cube; 2],
+    pub(crate) search: SearchRoot,
+}
+
+impl Method {
+    /// `Solver::solve`.
+    pub(crate) fn solve(&self, solver: &Solver, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
+        let cube = Cube::from_cubie(cube);
+        if cube.is_solved() {
+            return (Some(vec![]), Stats::default());
+        }
+        let mut run = Search::new(solver, None);
+        run.iterate(self, cube);
+        (run.found, run.stats)
+    }
+
+    /// `Solver::all_solutions`.
+    pub(crate) fn all(
+        &self,
+        solver: &Solver,
+        cube: &CubieCube,
+        options: &Options,
+    ) -> (Solutions, Stats) {
+        let cube = Cube::from_cubie(cube);
+        let no_moves = || Collector::solved(solver.metric(), options);
+        if cube.is_solved() {
+            return (no_moves(), Stats::default());
+        }
+        let mut run = Search::new(solver, Some(options));
+        run.iterate(self, cube);
+        let list = run.collector.map_or_else(no_moves, Collector::finish);
+        (list, run.stats)
+    }
+}
 
 /// The search of one cube.
 pub(crate) struct Search<'s, 'a> {
@@ -35,11 +71,8 @@ pub(crate) struct Search<'s, 'a> {
 }
 
 impl<'s, 'a> Search<'s, 'a> {
-    pub(crate) fn new(solver: &'s Solver<'a>, record: Record<'s>) -> Self {
-        let options = match record {
-            Record::One => None,
-            Record::All(options) => Some(options),
-        };
+    /// A search for one solution, or for all within the limits of `options`.
+    fn new(solver: &'s Solver<'a>, options: Option<&'s Options<'s>>) -> Self {
         Search {
             solver,
             path: [Vec::new(), Vec::new()],
@@ -99,14 +132,12 @@ impl<'s, 'a> Search<'s, 'a> {
         }
     }
 
-    /// Run `search` for every target from `first` on.
-    pub(crate) fn iterate(
-        &mut self,
-        first: u8,
-        mut search: impl FnMut(&mut Self, u8) -> Result<(), End>,
-    ) {
+    /// Search `cube` for every target from its first on.
+    fn iterate(&mut self, method: &Method, cube: Cube) {
+        let cubes = (method.sides)(cube);
+        let bounds = cubes.map(|cube| self.solver.lower_bound(cube));
+        let mut target = self.solver.first_target(cube, bounds[0], bounds[1]);
         let step = self.solver.target_step();
-        let mut target = first;
         if let Some(collector) = &mut self.collector {
             collector.start(target);
         }
@@ -115,7 +146,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 Some(collector) => collector.limit(),
                 None => self.solver.max_target(),
             };
-            if target > limit || search(self, target).is_err() {
+            if target > limit || (method.search)(self, cubes, bounds, target).is_err() {
                 return;
             }
             if let Some(collector) = &mut self.collector {
@@ -125,25 +156,5 @@ impl<'s, 'a> Search<'s, 'a> {
             }
             target += step;
         }
-    }
-
-    /// The solution found, if any.
-    pub(crate) fn one(self) -> (Option<Vec<u8>>, Stats) {
-        (self.found, self.stats)
-    }
-
-    /// The solutions found, for `options`.
-    pub(crate) fn all(self, options: &Options) -> (Solutions, Stats) {
-        let list = match self.collector {
-            Some(collector) => collector.finish(),
-            None => Collector::solved(self.solver.metric(), options),
-        };
-        (list, self.stats)
-    }
-
-    /// `all` for the solved cube.
-    pub(crate) fn solved(solver: &Solver, options: &Options) -> (Solutions, Stats) {
-        let list = Collector::solved(solver.metric(), options);
-        (list, Stats::default())
     }
 }

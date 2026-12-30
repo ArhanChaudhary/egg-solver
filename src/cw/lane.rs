@@ -10,8 +10,8 @@
 
 use super::batch::{faces, Asked, Batch, Bounds, Lookup, GROUP};
 use super::{
-    allowed_after, barred_after, choose_side, last_turn, solution, turn, turn_other, turned,
-    twin_of_inverse, Again, Last, NO_TURN,
+    allowed_after, barred_after, choose_side, last_turn, solution, turn, turn_other, turned, Again,
+    Last, NO_TURN,
 };
 use crate::metric::Metric;
 use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
@@ -164,7 +164,7 @@ impl pool::Lane for Lane {
     type Batch = Batch;
 
     fn sides(cube: Cube) -> [Cube; 2] {
-        [cube, twin_of_inverse(cube.inverse())]
+        super::sides(cube)
     }
 
     fn turn_other(cube: Cube, mv: u8) -> Cube {

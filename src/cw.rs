@@ -154,6 +154,11 @@ pub fn twin_of_inverse(inverse: Cube) -> Cube {
     inverse.transform(SYM_INVERSION)
 }
 
+/// The two sides of a search: the cube and its twin.
+fn sides(cube: Cube) -> [Cube; 2] {
+    [cube, twin_of_inverse(cube.inverse())]
+}
+
 /// The last turn that was made, if it is made again: the side it was on, its
 /// face, and what bounds the other side's cube then.
 #[derive(Clone, Copy)]

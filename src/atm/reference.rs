@@ -2,9 +2,9 @@
 //! and what `Solver::solve` runs in ATM.
 
 use super::moves::{apply, axis_moves, premove_inverse, CLASS_MOVES, PER_AXIS};
-use super::{choose_side, last_move, solution, CLASS_MOVE, NORMAL, NO_AXIS};
+use super::{choose_side, last_move, sides, solution, CLASS_MOVE, NORMAL, NO_AXIS};
 use crate::cubie::CubieCube;
-use crate::reference::{End, Record, Search};
+use crate::reference::{End, Method, Search};
 use crate::simd::Cube;
 use crate::solutions::{Options, Solutions};
 use crate::solver::{Solver, Stats};
@@ -89,40 +89,26 @@ fn search(run: &mut Search, node: &Node, remaining: u8) -> Result<u8, End> {
     Ok(learned.saturating_sub(1))
 }
 
-impl Solver<'_> {
-    /// The root of the search of `cube`, and its first target.
-    fn root_atm(&self, cube: Cube) -> (Node, u8) {
-        let cubes = [cube, cube.inverse()];
-        let bounds = cubes.map(|cube| self.lower_bound(cube));
+const METHOD: Method = Method {
+    sides,
+    search: |run, cubes, bounds, target| {
         let root = Node {
             cubes,
             bounds,
             last: [NO_AXIS; 2],
         };
-        (root, self.first_target(cube, bounds[0], bounds[1]))
-    }
+        search(run, &root, target).map(drop)
+    },
+};
 
+impl Solver<'_> {
     /// `Solver::solve` in ATM.
     pub(crate) fn solve_atm(&self, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
-        let cube = Cube::from_cubie(cube);
-        if cube.is_solved() {
-            return (Some(vec![]), Stats::default());
-        }
-        let (root, first) = self.root_atm(cube);
-        let mut run = Search::new(self, Record::One);
-        run.iterate(first, |run, target| search(run, &root, target).map(drop));
-        run.one()
+        METHOD.solve(self, cube)
     }
 
     /// `Solver::all_solutions` in ATM.
     pub(crate) fn all_atm(&self, cube: &CubieCube, options: &Options) -> (Solutions, Stats) {
-        let cube = Cube::from_cubie(cube);
-        if cube.is_solved() {
-            return Search::solved(self, options);
-        }
-        let (root, first) = self.root_atm(cube);
-        let mut run = Search::new(self, Record::All(options));
-        run.iterate(first, |run, target| search(run, &root, target).map(drop));
-        run.all(options)
+        METHOD.all(self, cube, options)
     }
 }

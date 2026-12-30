@@ -413,7 +413,7 @@ impl pool::Lane for Lane {
     type Batch = Batch;
 
     fn sides(cube: Cube) -> [Cube; 2] {
-        [cube, cube.inverse()]
+        super::sides(cube)
     }
 
     fn turn_other(cube: Cube, mv: u8) -> Cube {
