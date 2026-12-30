@@ -376,7 +376,9 @@ let kind = handheld ? '3' : '4:8';
 
 const DB = 'egg-solver';
 const STORE = 'tables';
-const key = (t, m) => (m === 'htm' ? `${t}-v1` : `${t}-${m}-v1`);
+// (A version for each layout: a kept table of another one is made again, and `tidy` deletes it.)
+const VERSION = { htm: 'v1', qtm: 'v1', atm: 'v2', cw: 'v1' };
+const key = (t, m) => (m === 'htm' ? `${t}-${VERSION[m]}` : `${t}-${m}-${VERSION[m]}`);
 const db = () => new Promise((resolve, reject) => {
   const r = indexedDB.open(DB, 1);
   r.onupgradeneeded = () => r.result.createObjectStore(STORE);
