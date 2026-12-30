@@ -75,24 +75,6 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
     )
 }
 
-/// x86 `coord::edge_parts_sym_raw`: (msplit, eo of edges 0..12 in bits
-/// 16..28, eslot) of `cube` conjugated by symmetry `sym`.
-#[inline(always)]
-#[must_use]
-pub fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
-    let (s_slice, eo_bits, non_e) = edge_masks_sym(cube, sym);
-    let tabs = &HOT_TABLES;
-    // SAFETY: a mask of 12 bits, and one of as many as that has set (8), in
-    // tables of all of them.
-    let (msplit, eslot) = unsafe {
-        (
-            u64::from(*tabs.rank8.get_unchecked(pext12(s_slice, non_e) as usize)),
-            u64::from(*tabs.eslot_complement.get_unchecked(non_e as usize)),
-        )
-    };
-    (msplit, eo_bits, eslot)
-}
-
 /// x86 `coord::edge_masks_sym`. One lookup classifies each piece (E/S flags,
 /// eo of T), xor adds the cube's eo and Tinv's (by source position), a second
 /// lookup applies the position permutation Tinv.
@@ -172,6 +154,17 @@ mod cross_check {
             + tabs.co_high[index(co_fields >> 8)]
             + u32::from(tabs.rank8[index(tetrads)]);
         usize::try_from(sum).unwrap()
+    }
+
+    /// `coord::edge_parts_sym_raw` from the portable parts.
+    fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
+        let (s_slice, eo_bits, non_e) = edge_masks_sym(cube, sym);
+        let index = |x: u32| usize::try_from(x).unwrap();
+        (
+            u64::from(HOT_TABLES.rank8[index(pext12(s_slice, non_e))]),
+            eo_bits,
+            u64::from(HOT_TABLES.eslot_complement[index(non_e)]),
+        )
     }
 
     fn check_coordinates(p: Cube, x: X86Cube) {

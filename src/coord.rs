@@ -37,7 +37,7 @@ pub use crate::simd::coord::edge_masks;
 #[cfg(not(backend = "x86"))]
 pub(crate) use crate::simd::coord::edge_masks_sym;
 #[cfg(not(backend = "x86"))]
-use crate::simd::coord::{corner_fields, edge_parts_sym_raw, pext12, pext_contiguous};
+use crate::simd::coord::{corner_fields, pext12, pext_contiguous};
 
 /// Corner orientations (the 8th follows from the others).
 pub const N_CO: usize = 2187;
@@ -49,8 +49,7 @@ pub const N_COCSEP: usize = N_CO * N_CSEP;
 pub const N_CLASSES: usize = 3393;
 /// msplit values.
 pub const N_MSPLIT: usize = 70;
-/// Edge orientations (11 bits).
-pub const N_EO: usize = 2048;
+
 /// eslot slots (495 used).
 pub const N_SLOTS: usize = 512;
 
@@ -354,19 +353,12 @@ pub fn edge_masks(cube: Cube) -> (u32, u32, u32) {
 /// `(msplit << 20) | (eo11 << 9) | eslot`.
 #[must_use]
 #[inline(always)]
-#[cfg_attr(not(backend = "x86"), allow(unused_unsafe))]
 pub fn edge_key(cube: Cube) -> u64 {
     let (e_slice, s_slice, flips) = edge_masks(cube);
-    unsafe {
-        // (msplit ranks the S-slice positions among the non-E positions.)
-        #[cfg(backend = "x86")]
-        let s_among_non_e = _pext_u32(s_slice, !e_slice & 0xFFF);
-        #[cfg(not(backend = "x86"))]
-        let s_among_non_e = pext12(s_slice, !e_slice & 0xFFF);
-        let msplit = u64::from(RANK8[s_among_non_e as usize]);
-        let eslot = u64::from(ESLOT[e_slice as usize]);
-        (msplit << 20) | (u64::from(flips >> 1) << 9) | eslot
-    }
+    // (msplit ranks the S-slice positions among the non-E positions.)
+    let msplit = u64::from(RANK8[among(s_slice, !e_slice & 0xFFF)]);
+    let eslot = u64::from(ESLOT[e_slice as usize]);
+    (msplit << 20) | (u64::from(flips >> 1) << 9) | eslot
 }
 
 /// Edge part of the h11 key of `cube` conjugated by symmetry `sym`; equals
@@ -396,7 +388,6 @@ pub fn edge_parts_sym(cube: Cube, sym: usize) -> Option<(u64, u64, u64)> {
 
 /// `edge_parts_sym` with the eo part unshifted: the eo of edges 0..11 in
 /// bits 16..28 (the other bits are unspecified).
-#[cfg(backend = "x86")]
 #[inline(always)]
 fn edge_parts_sym_raw(cube: Cube, sym: usize) -> (u64, u32, u64) {
     let (s_slice, eo_bits, non_e) = edge_masks_sym(cube, sym);
@@ -479,10 +470,10 @@ impl IndexShape {
     }
 }
 
-/// `index_from_parts(class, edge_parts_sym(cube, sym), k)` for `shape` =
-/// `IndexShape::new(k)`. (The index straight from the parts: part of
-/// packed-cocsep's +2.8% at 48T.) The msplit is known last: one multiply and
-/// one addition follow it, the rest is summed before.
+/// The hk index of a cube of corner class `class` that `sym` maps to its
+/// representative, for `shape` = `IndexShape::new(k)`: `reduce_key` of its h11
+/// key. The msplit is known last: one multiply and one addition follow it, the
+/// rest is summed before.
 #[must_use]
 #[inline(always)]
 pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, shape: IndexShape) -> u64 {
@@ -496,17 +487,6 @@ pub(crate) fn index_sym(cube: Cube, sym: usize, class: usize, shape: IndexShape)
     // would not be added last.)
     let rest = (class as u64 * shape.class_mul) | (eo << 9) | eslot;
     msplit * shape.msplit_mul + rest
-}
-
-/// hk index of class `class` and edge parts `(msplit, eo11, eslot)`; equals
-/// `reduce_key((class * 70 + msplit) << 20 | eo11 << 9 | eslot, k)` but with
-/// a shorter dependency chain from msplit.
-#[must_use]
-#[inline(always)]
-pub fn index_from_parts(class: usize, parts: (u64, u64, u64), k: u32) -> u64 {
-    let (msplit, eo11, eslot) = parts;
-    let row = class as u64 * N_MSPLIT as u64 + msplit;
-    (row << (k + 9)) | ((eo11 >> (11 - k)) << 9) | eslot
 }
 
 /// Full h11 key from a corner class and transformed edges.
@@ -657,10 +637,7 @@ mod tests {
                 assert_eq!(edge_key_sym(c, t), Some(ek));
                 for k in 0..=11 {
                     let x = ((1234 * N_MSPLIT as u64) << 20) + ek;
-                    assert_eq!(
-                        index_from_parts(1234, edge_parts_sym(c, t).unwrap(), k),
-                        reduce_key(x, k)
-                    );
+                    assert_eq!(index_sym(c, t, 1234, IndexShape::new(k)), reduce_key(x, k));
                 }
             }
         }
