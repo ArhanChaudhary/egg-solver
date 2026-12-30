@@ -36,11 +36,13 @@ use crate::coord::{
 };
 use crate::cubie::Move;
 use crate::metric::Metric;
+use crate::parallel::{on_threads, WorkerPanicked};
 use crate::simd::Cube;
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_bytes, h48_rows, Cocsep,
     H48Meta, Memory, TableError, WORDS_PER_ROW,
 };
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -66,6 +68,57 @@ const BACKWARD_BATCH: usize = 32;
 /// face, in ATM three by each axis.
 const FACES: usize = 6;
 const AXIS_BATCH: usize = 9;
+
+/// Words of a table that a thread takes at once (whole rows).
+const WORD_CHUNK: usize = WORDS_PER_ROW << 12;
+
+/// Hands out `0..len` to the threads that ask, `chunk` at a time.
+struct Chunks {
+    next: AtomicUsize,
+    len: usize,
+    chunk: usize,
+}
+
+impl Chunks {
+    fn new(len: usize, chunk: usize) -> Chunks {
+        Chunks {
+            next: AtomicUsize::new(0),
+            len,
+            chunk,
+        }
+    }
+
+    /// The next chunk (the last one can be shorter).
+    fn take(&self) -> Option<Range<usize>> {
+        let start = self.next.fetch_add(self.chunk, Relaxed);
+        (start < self.len).then(|| start..(start + self.chunk).min(self.len))
+    }
+}
+
+/// Run `f` on `0..len`, `chunk` at a time, on `threads` threads.
+fn for_chunks(
+    len: usize,
+    chunk: usize,
+    threads: usize,
+    f: impl Fn(Range<usize>) + Sync,
+) -> Result<(), WorkerPanicked> {
+    let chunks = Chunks::new(len, chunk);
+    on_threads(threads, |_| {
+        while let Some(range) = chunks.take() {
+            f(range);
+        }
+    })?;
+    Ok(())
+}
+
+/// Set all codes of a table to 3 (unvisited), and all group minima to 15.
+fn clear(words: &[AtomicU64], threads: usize) -> Result<(), WorkerPanicked> {
+    for_chunks(words.len(), WORD_CHUNK, threads, |range| {
+        for word in &words[range] {
+            word.store(u64::MAX, Relaxed);
+        }
+    })
+}
 
 /// A move of a BFS step.
 pub trait Step: Copy + Send + Sync + 'static {
@@ -296,24 +349,6 @@ impl Generator<'_> {
         index_sym(cube, entry_sym_to_rep(entry), entry_class(entry), shape)
     }
 
-    /// Run `f(first_word, end_word)` over chunks of whole rows in parallel.
-    fn for_word_chunks(
-        &self,
-        words: usize,
-        f: impl Fn(usize, usize) + Sync,
-    ) -> Result<(), crate::parallel::WorkerPanicked> {
-        let chunk = WORDS_PER_ROW << 12;
-        let next = AtomicUsize::new(0);
-        crate::parallel::on_threads(self.threads, |_| loop {
-            let start = next.fetch_add(chunk, Relaxed);
-            if start >= words {
-                break;
-            }
-            f(start, (start + chunk).min(words));
-        })?;
-        Ok(())
-    }
-
     /// Run the BFS, filling `memory` and the derived tables. Returns the
     /// number of entries per depth.
     ///
@@ -379,18 +414,9 @@ impl Generator<'_> {
             }
         }
         let t0 = Instant::now();
-        // init: all entries 3, all group minima 15
-        self.for_word_chunks(n_words, |first, end| {
-            for word in &words[first..end] {
-                word.store(u64::MAX, Relaxed);
-            }
-        })?;
+        clear(&words[..n_words], self.threads)?;
         for (meta, derived_words) in &self.derived {
-            self.for_word_chunks(table_words(meta.k)?, |first, end| {
-                for word in &derived_words[first..end] {
-                    word.store(u64::MAX, Relaxed);
-                }
-            })?;
+            clear(&derived_words[..table_words(meta.k)?], self.threads)?;
         }
         // depth 0
         let mut start = Vec::new();
@@ -414,7 +440,7 @@ impl Generator<'_> {
         progress::line(format_args!("[gen h{}] depth 0: {} entries", self.k, total));
         let last = u64::from(self.base) + 2;
         // (Progress: each level's expansion and finishing pass, by chunks.)
-        let chunks = n_words.div_ceil(WORDS_PER_ROW << 12) as u64;
+        let chunks = n_words.div_ceil(WORD_CHUNK) as u64;
         for depth in 1..=last {
             progress::start(
                 format_args!("h{} depth {depth} of {last}", self.k),
@@ -427,24 +453,24 @@ impl Generator<'_> {
             let forward = frontier.saturating_mul(18) < unvisited.saturating_mul(4);
             let level_start = Instant::now();
             if forward {
-                self.for_word_chunks(n_words, |first, end| {
-                    self.expand_forward(words, first, end, steps);
+                for_chunks(n_words, WORD_CHUNK, self.threads, |range| {
+                    self.expand_forward(words, range, steps);
                     progress::advance(1);
                 })?;
             } else {
-                self.for_word_chunks(n_words, |first, end| {
-                    self.expand_backward::<S, WIDTH>(words, first, end, steps);
+                for_chunks(n_words, WORD_CHUNK, self.threads, |range| {
+                    self.expand_backward::<S, WIDTH>(words, range, steps);
                     progress::advance(1);
                 })?;
             }
             let step_seconds = level_start.elapsed().as_secs_f64();
             let relabel = depth != last;
             let new_entries = AtomicU64::new(0);
-            self.for_word_chunks(n_words, |first, end| {
+            for_chunks(n_words, WORD_CHUNK, self.threads, |range| {
                 // SAFETY: the chunks are disjoint and of whole rows, the
                 // level's expansion has ended, and nobody else uses the
                 // memory (the caller's contract).
-                let count = unsafe { self.finish_level(words, first, end, depth, relabel) };
+                let count = unsafe { self.finish_level(words, range, depth, relabel) };
                 new_entries.fetch_add(count, Relaxed);
                 progress::advance(1);
             })?;
@@ -470,11 +496,11 @@ impl Generator<'_> {
     }
 
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
-    /// words `first..end` as new (code 2).
-    fn expand_forward<S: Step>(&self, words: &[AtomicU64], first: usize, end: usize, steps: &[S]) {
+    /// words `range` as new (code 2).
+    fn expand_forward<S: Step>(&self, words: &[AtomicU64], range: Range<usize>, steps: &[S]) {
         let mut marks = Marks::new(words);
         let mut neighbor_corners = NeighborCorners::new(self.corners, steps, 0);
-        for (w, word) in (first as u64..).zip(&words[first..end]) {
+        for (w, word) in (range.start as u64..).zip(&words[range]) {
             let bits = word.load(Relaxed);
             let mask = entry_low_bits(w);
             let lo = bits & mask;
@@ -492,19 +518,18 @@ impl Generator<'_> {
         marks.finish();
     }
 
-    /// Mark the unvisited (code 3) entries in words `first..end` that have a
+    /// Mark the unvisited (code 3) entries in words `range` that have a
     /// frontier neighbor as new (code 2).
     fn expand_backward<S: Step, const WIDTH: usize>(
         &self,
         words: &[AtomicU64],
-        first: usize,
-        end: usize,
+        range: Range<usize>,
         steps: &[S],
     ) {
         let mut pending = [0u64; BACKWARD_BATCH];
         let mut n_pending = 0;
         let mut neighbor_corners = NeighborCorners::new(self.corners, steps, 0);
-        for (w, word) in (first as u64..).zip(&words[first..end]) {
+        for (w, word) in (range.start as u64..).zip(&words[range]) {
             let bits = word.load(Relaxed);
             let mut unvisited = bits & (bits >> 1) & entry_low_bits(w); // code 3
             while unvisited != 0 {
@@ -568,18 +593,17 @@ impl Generator<'_> {
         }
     }
 
-    /// Count the new (code 2) entries in words `first..end` (whole rows),
+    /// Count the new (code 2) entries in words `range` (whole rows),
     /// update group minima and derived tables, and optionally relabel (1 ->
     /// 0, 2 -> 1). A row at a time, with plain loops over its words for the
     /// compiler to vectorize; rows that stay as they are are not written.
     ///
     /// # Safety
-    /// Nothing else may access words `first..end` during the call.
+    /// Nothing else may access words `range` during the call.
     unsafe fn finish_level(
         &self,
         words: &[AtomicU64],
-        first: usize,
-        end: usize,
+        range: Range<usize>,
         depth: u64,
         relabel: bool,
     ) -> u64 {
@@ -588,8 +612,9 @@ impl Generator<'_> {
         // Last derived index updated per derived table: neighboring h11
         // entries often share one.
         let mut last = [u64::MAX; 8];
-        let rows = words[first..end].as_chunks::<WORDS_PER_ROW>().0;
-        for (first_word, row) in (first as u64..).step_by(WORDS_PER_ROW).zip(rows) {
+        let first_words = (range.start as u64..).step_by(WORDS_PER_ROW);
+        let rows = words[range].as_chunks::<WORDS_PER_ROW>().0;
+        for (first_word, row) in first_words.zip(rows) {
             let row = row.as_ptr().cast_mut().cast::<[u64; WORDS_PER_ROW]>();
             // SAFETY: the caller's contract; `AtomicU64` has the layout of
             // `u64` and allows writes through a shared reference.

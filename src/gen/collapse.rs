@@ -8,11 +8,14 @@
 //! (`min(code)` is the code of the minimum), so for example h7..h10 of base
 //! 10 follow from h11, and this checks directly generated tables.
 
-use crate::parallel::WorkerPanicked;
+use super::for_chunks;
 use crate::tables::{
     entry_low_bits, h48_rows, Codes, H48Meta, H48Table, TableError, WORDS_PER_ROW,
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Rows that a thread takes at once.
+const ROW_CHUNK: usize = 1 << 12;
 
 /// Per 2-bit field minimum of two words of codes.
 #[inline(always)]
@@ -91,10 +94,12 @@ pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, Tab
     let memory = crate::table_memory(k)?;
     // SAFETY: fresh writable memory, read only after all workers finish.
     let words = unsafe { memory.words()? };
-    par_rows(rows, threads, |row| {
-        let covered = &source_words[row * factor * 16..(row + 1) * factor * 16];
-        for w in 0..16 {
-            words[row * 16 + w].store(collapsed_word(covered, w), Relaxed);
+    for_chunks(rows, ROW_CHUNK, threads, |range| {
+        for row in range {
+            let covered = &source_words[row * factor * 16..(row + 1) * factor * 16];
+            for w in 0..16 {
+                words[row * 16 + w].store(collapsed_word(covered, w), Relaxed);
+            }
         }
     })?;
     Ok(H48Table {
@@ -147,9 +152,9 @@ pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Di
         return Err(TableError::TooLarge(table.meta.k));
     }
     let total = [(); 4].map(|()| AtomicU64::new(0));
-    par_rows_chunked(rows, threads, |first, end| {
+    for_chunks(rows, ROW_CHUNK, threads, |range| {
         let mut counts = [0u64; 4];
-        for row in first..end {
+        for row in range {
             let collapsed = &larger_words[row * factor * 16..(row + 1) * factor * 16];
             for w in 0..16 {
                 let x = words[row * 16 + w].load(Relaxed);
@@ -182,27 +187,6 @@ pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Di
         group_minima,
         unread_group_minima,
     })
-}
-
-fn par_rows(rows: usize, threads: usize, f: impl Fn(usize) + Sync) -> Result<(), WorkerPanicked> {
-    par_rows_chunked(rows, threads, |a, b| (a..b).for_each(&f))
-}
-
-fn par_rows_chunked(
-    rows: usize,
-    threads: usize,
-    f: impl Fn(usize, usize) + Sync,
-) -> Result<(), WorkerPanicked> {
-    let chunk = 1 << 12;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    crate::parallel::on_threads(threads, |_| loop {
-        let a = next.fetch_add(chunk, Relaxed);
-        if a >= rows {
-            break;
-        }
-        f(a, (a + chunk).min(rows));
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -58,13 +58,16 @@
 //! image. About `5.4^(base + 2 - prefix_depth)` leaves per root, from a
 //! deeper prefix (`PREFIX_DEPTH_CW`).
 
-use super::{decode_index, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES, QUARTER_MOVES};
+use super::{
+    clear, decode_index, for_chunks, Chunks, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES,
+    QUARTER_MOVES,
+};
 use crate::atm::moves as axis;
 use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
 use crate::cubie::Move;
 use crate::dense;
 use crate::metric::{move_cost, Metric};
-use crate::parallel::WorkerPanicked;
+use crate::parallel::{on_threads, WorkerPanicked};
 use crate::simd::{Cube, SYM_INVERSION, SYM_MIRROR};
 use crate::solver::{ALLOWED_AFTER, ALL_MOVES, QUARTER_TURNS};
 use crate::tables::{
@@ -91,6 +94,10 @@ pub const PREFIX_DEPTH_CW: u8 = 11;
 /// place in the prefix and 18 lookups per pass, as much as 50-300 leaves:
 /// little next to the ~2400 leaves of three moves, but not the ~180 of two.
 const LAST_PASS_MOVES: u8 = 3;
+
+/// Cosets of the prefix, and roots of a pass, that a thread takes at once.
+const COSET_CHUNK: usize = 4096;
+const ROOT_CHUNK: usize = 64;
 
 /// Settings of a generation run.
 #[derive(Clone, Debug)]
@@ -214,15 +221,9 @@ fn root_moves<const HANDED: bool, S: Step>(
     threads: usize,
 ) -> Result<Vec<u64>, WorkerPanicked> {
     let masks: Vec<AtomicU64> = roots.iter().map(|_| AtomicU64::new(0)).collect();
-    let next = AtomicUsize::new(0);
-    let chunk = 4096;
-    crate::parallel::on_threads(threads, |_| loop {
-        let first = next.fetch_add(chunk, Relaxed);
-        if first >= roots.len() {
-            break;
-        }
-        let end = (first + chunk).min(roots.len());
-        for (&root, mask) in roots[first..end].iter().zip(&masks[first..end]) {
+    for_chunks(roots.len(), COSET_CHUNK, threads, |range| {
+        let done = range.len() as u64;
+        for (&root, mask) in roots[range.clone()].iter().zip(&masks[range]) {
             let c = Coset::<HANDED>::cube(corners, root);
             let mut smallest = root;
             Coset::<HANDED>::for_each_key(corners, c, |key| smallest = smallest.min(key));
@@ -235,7 +236,7 @@ fn root_moves<const HANDED: bool, S: Step>(
                 .fold(0, |leaving, (i, _)| leaving | 1 << i);
             mask.store(leaving, Relaxed);
         }
-        super::progress::advance((end - first) as u64);
+        super::progress::advance(done);
     })?;
     Ok(masks.into_iter().map(AtomicU64::into_inner).collect())
 }
@@ -288,14 +289,10 @@ fn merge_new(
         .skip(1)
         .copied()
         .collect();
-    let next = AtomicUsize::new(0);
-    let merged = crate::parallel::on_threads(threads, |_| {
+    let chunks = Chunks::new(bounds.len() + 1, 1);
+    let merged = on_threads(threads, |_| {
         let mut ranges = Vec::new();
-        loop {
-            let r = next.fetch_add(1, Relaxed);
-            if r > bounds.len() {
-                return ranges;
-            }
+        while let Some(Range { start: r, .. }) = chunks.take() {
             let from = r.checked_sub(1).and_then(|before| bounds.get(before));
             let to = bounds.get(r);
             let mut entries = Vec::new();
@@ -315,6 +312,7 @@ fn merge_new(
             super::progress::advance(read as u64);
             ranges.push((r, entries));
         }
+        ranges
     })?;
     let mut ranges: Vec<(usize, Vec<u64>)> = merged.into_iter().flatten().collect();
     ranges.sort_unstable_by_key(|&(r, _)| r);
@@ -347,27 +345,22 @@ impl Prefix {
         for d in 1..=depth {
             // (Level `d - 1`: there is one per depth so far.)
             let last = levels.last().map_or(&[][..], Vec::as_slice);
-            let next_index = AtomicUsize::new(0);
-            let chunk = 4096;
+            let chunks = Chunks::new(last.len(), COSET_CHUNK);
             // (A step of its own for a progress bar: the last levels take seconds.)
             super::progress::start(
                 format_args!("prefix depth {d} of {depth}"),
                 last.len() as u64,
             );
-            let parts: Vec<Vec<u64>> = crate::parallel::on_threads(threads, |_| {
+            let parts: Vec<Vec<u64>> = on_threads(threads, |_| {
                 let mut out = Vec::new();
-                loop {
-                    let i = next_index.fetch_add(chunk, Relaxed);
-                    if i >= last.len() {
-                        break;
-                    }
-                    for &e in &last[i..(i + chunk).min(last.len())] {
+                while let Some(range) = chunks.take() {
+                    for &e in &last[range] {
                         let c = Coset::<HANDED>::cube(corners, e);
                         for step in steps {
                             Coset::<HANDED>::for_each_key(corners, step.apply(c), |x| out.push(x));
                         }
                     }
-                    super::progress::advance(chunk as u64);
+                    super::progress::advance(COSET_CHUNK as u64);
                 }
                 out.sort_unstable();
                 out.dedup();
@@ -738,9 +731,8 @@ impl Run<'_, '_> {
         // (The prefix's last level is at `prefix_depth`.)
         let roots = self.prefix.levels.last().map_or(&[][..], Vec::as_slice);
         let root_moves = &self.prefix.root_moves;
-        let next = AtomicUsize::new(0);
+        let chunks = Chunks::new(roots.len(), ROOT_CHUNK);
         let done = AtomicUsize::new(0);
-        let chunk = 64;
         let t0 = Instant::now();
         let finished = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -772,15 +764,10 @@ impl Run<'_, '_> {
                     }
                 })
             });
-            let marked = crate::parallel::on_threads(self.settings.threads, |_| {
+            let marked = on_threads(self.settings.threads, |_| {
                 let mut marker = Marker::<DENSE>::new(self.part, depth, base);
-                loop {
-                    let i = next.fetch_add(chunk, Relaxed);
-                    if i >= roots.len() {
-                        break;
-                    }
-                    let end = (i + chunk).min(roots.len());
-                    for (&root, &moves) in roots[i..end].iter().zip(&root_moves[i..end]) {
+                while let Some(range) = chunks.take() {
+                    for (&root, &moves) in roots[range.clone()].iter().zip(&root_moves[range]) {
                         if moves == 0 {
                             continue;
                         }
@@ -810,8 +797,8 @@ impl Run<'_, '_> {
                             }
                         }
                     }
-                    done.fetch_add(chunk, Relaxed);
-                    super::progress::advance(chunk as u64);
+                    done.fetch_add(ROOT_CHUNK, Relaxed);
+                    super::progress::advance(ROOT_CHUNK as u64);
                 }
                 marker.flush();
             });
@@ -934,11 +921,7 @@ impl<'c> Generator<'c> {
             )));
         }
         let words = part.words;
-        par_chunks(words.len(), threads, |a, b| {
-            for w in &words[a..b] {
-                w.store(u64::MAX, Relaxed);
-            }
-        })?;
+        clear(words, threads)?;
         let entry_of = match metric {
             Metric::Cw => Coset::<true>::entry,
             _ => Coset::<false>::entry,
@@ -997,8 +980,8 @@ fn finish_group_minima(
     threads: usize,
 ) -> Result<(), WorkerPanicked> {
     let groups = words.as_chunks::<2>().0;
-    par_chunks(groups.len(), threads, |a, b| {
-        for (g, [w0, w1]) in (a..b).zip(&groups[a..b]) {
+    for_chunks(groups.len(), 1 << 16, threads, |range| {
+        for (g, [w0, w1]) in range.clone().zip(&groups[range]) {
             let (x0, x1) = (w0.load(Relaxed), w1.load(Relaxed));
             if x0 & 15 != 15 {
                 continue;
@@ -1029,22 +1012,4 @@ fn finish_group_minima(
             w0.store((x0 & !15) | min.min(15), Relaxed);
         }
     })
-}
-
-/// Run `f(start, end)` over `n` items in parallel chunks.
-fn par_chunks(
-    n: usize,
-    threads: usize,
-    f: impl Fn(usize, usize) + Sync,
-) -> Result<(), WorkerPanicked> {
-    let chunk = 1 << 16;
-    let next = AtomicUsize::new(0);
-    crate::parallel::on_threads(threads, |_| loop {
-        let a = next.fetch_add(chunk, Relaxed);
-        if a >= n {
-            break;
-        }
-        f(a, (a + chunk).min(n));
-    })?;
-    Ok(())
 }
