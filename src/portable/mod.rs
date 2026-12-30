@@ -412,13 +412,8 @@ impl Cube {
     /// Parse the byte layout, rejecting duplicate pieces and invalid orientations.
     /// Unused bytes are ignored. This does not require physical reachability.
     #[must_use]
-    pub fn from_bytes(mut bytes: [u8; 32]) -> Option<Cube> {
-        if !crate::cubie::valid_cube_bytes(&bytes) {
-            return None;
-        }
-        bytes[8..16].fill(0);
-        bytes[28..32].fill(0);
-        Some(Self::from_bytes_internal(bytes))
+    pub fn from_bytes(bytes: [u8; 32]) -> Option<Cube> {
+        crate::cubie::checked_simd_bytes(bytes).map(Cube::from_bytes_internal)
     }
 
     /// Internal coordinate construction and raw-byte backend tests only.
@@ -439,14 +434,7 @@ impl Cube {
 
     #[must_use]
     pub fn from_cubie(cube: &CubieCube) -> Cube {
-        let mut bytes = [0u8; 32];
-        for (i, byte) in bytes[..8].iter_mut().enumerate() {
-            *byte = cube.corner_perm[i] | (cube.corner_orient[i] << 5);
-        }
-        for (i, byte) in bytes[16..28].iter_mut().enumerate() {
-            *byte = cube.edge_perm[i] | (cube.edge_orient[i] << 4);
-        }
-        Cube::from_bytes_internal(bytes)
+        Cube::from_bytes_internal(cube.to_simd_bytes())
     }
 
     /// The 32 bytes, the unspecified ones zeroed.
@@ -464,17 +452,7 @@ impl Cube {
 
     #[must_use]
     pub fn to_cubie(self) -> CubieCube {
-        let bytes = self.to_bytes();
-        let mut cube = CubieCube::SOLVED;
-        for (i, &byte) in bytes[..8].iter().enumerate() {
-            cube.corner_perm[i] = byte & 7;
-            cube.corner_orient[i] = byte >> 5;
-        }
-        for (i, &byte) in bytes[16..28].iter().enumerate() {
-            cube.edge_perm[i] = byte & 15;
-            cube.edge_orient[i] = (byte >> 4) & 1;
-        }
-        cube
+        CubieCube::from_simd_bytes(&self.to_bytes())
     }
 
     /// Orientation fix-up after adding two orientations (mod 3 for twists,

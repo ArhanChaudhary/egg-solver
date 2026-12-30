@@ -27,20 +27,6 @@ use std::fmt::Write as _;
 /// A build error: the message of a failed step.
 type Error = Box<dyn std::error::Error>;
 
-/// The 32 bytes of a cube in the SIMD layout.
-fn simd_bytes(cube: &cubie::CubieCube) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
-    let corners = cube.corner_perm.iter().zip(&cube.corner_orient);
-    for (byte, (&piece, &twist)) in bytes.iter_mut().zip(corners) {
-        *byte = piece | (twist << 5);
-    }
-    let edges = cube.edge_perm.iter().zip(&cube.edge_orient);
-    for (byte, (&piece, &flip)) in bytes.iter_mut().skip(16).zip(edges) {
-        *byte = piece | (flip << 4);
-    }
-    bytes
-}
-
 /// Rust source of a list of numbers: `1,2,3`.
 fn list<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String {
     let mut text = String::new();
@@ -56,6 +42,15 @@ fn list<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String {
 /// Rust source of an `Aligned32` constant.
 fn aligned32(bytes: &[u8; 32]) -> String {
     format!("Aligned32([{}])", list(bytes))
+}
+
+/// Writes `pub <item>: [Aligned32; <length>] = [...];`.
+fn write_vectors(s: &mut String, item: &str, vectors: &[[u8; 32]]) -> std::fmt::Result {
+    writeln!(s, "pub {item}: [Aligned32; {}] = [", vectors.len())?;
+    for bytes in vectors {
+        writeln!(s, "  {},", aligned32(bytes))?;
+    }
+    writeln!(s, "];")
 }
 
 /// The cube backend for the target: `x86` (AVX2 + BMI2, `simd.rs`), `neon`
@@ -132,8 +127,8 @@ fn sym_edge_vectors(
     cube: &cubie::CubieCube,
     inverse: &cubie::CubieCube,
 ) -> Result<[[u8; 32]; 3], Error> {
-    let t = simd_bytes(cube);
-    let t_inverse = simd_bytes(inverse);
+    let t = cube.to_simd_bytes();
+    let t_inverse = inverse.to_simd_bytes();
     let (mut classes, mut perm, mut perm_eo) = ([0u8; 32], [0u8; 32], [0u8; 32]);
     // (Bits 2 and 3 of a piece: S-slice, E-slice.)
     for (i, class) in classes.iter_mut().enumerate() {
@@ -196,33 +191,24 @@ fn main() -> Result<(), Error> {
         cubie_consts(&moves, &syms, &inverses)?,
     )?;
     let mut s = String::new();
-    writeln!(s, "pub const MOVES: [Aligned32; 18] = [")?;
-    for m in &moves {
-        writeln!(s, "  {},", aligned32(&simd_bytes(m)))?;
-    }
-    writeln!(s, "];")?;
+    let cubes = |cubes: &[cubie::CubieCube]| -> Vec<[u8; 32]> {
+        cubes.iter().map(|cube| cube.to_simd_bytes()).collect()
+    };
+    write_vectors(&mut s, "const MOVES", &cubes(&moves))?;
     // Orientation part of each move (the `ORIENT_BITS` term of `compose`).
-    writeln!(s, "pub const MOVE_ORIENTS: [Aligned32; 18] = [")?;
-    for m in &moves {
-        let mut bytes = simd_bytes(m);
+    let mut orients = cubes(&moves);
+    for bytes in &mut orients {
         for (i, x) in bytes.iter_mut().enumerate() {
             *x &= if i < 8 { 0x60 } else { 0x10 };
         }
-        writeln!(s, "  {},", aligned32(&bytes))?;
     }
-    writeln!(s, "];")?;
+    write_vectors(&mut s, "const MOVE_ORIENTS", &orients)?;
     // Premove cubes: applying move m to the inverse = premove of inverse(m).
-    writeln!(s, "pub const INVERSE_MOVES: [Aligned32; 18] = [")?;
-    for m in 0..18u8 {
-        let inverse = moves
-            .get(usize::from(cubie::inverse_move(m)))
-            .ok_or("no inverse move")?;
-        writeln!(s, "  {},", aligned32(&simd_bytes(inverse)))?;
-    }
-    writeln!(s, "];")?;
+    let inverse_moves = moves.map(|m| m.inverse());
+    write_vectors(&mut s, "const INVERSE_MOVES", &cubes(&inverse_moves))?;
     // The turns of an axis (`atm::moves`): a quarter turns of its first face,
     // then b of its second one.
-    writeln!(s, "pub static AXIS_TURNS: [Aligned32; 45] = [")?;
+    let mut axis_turns = Vec::new();
     for axis in 0..3usize {
         for turn in 1..16usize {
             let mut cube = cubie::CubieCube::SOLVED;
@@ -232,20 +218,14 @@ fn main() -> Result<(), Error> {
                     cube = cube.compose(mv);
                 }
             }
-            writeln!(s, "  {},", aligned32(&simd_bytes(&cube)))?;
+            axis_turns.push(cube);
         }
     }
-    writeln!(s, "];")?;
-    writeln!(s, "pub static SYM_CUBES: [Aligned32; 48] = [")?;
-    for sym in &syms {
-        writeln!(s, "  {},", aligned32(&simd_bytes(&sym.cube)))?;
-    }
-    writeln!(s, "];")?;
-    writeln!(s, "pub static SYM_CUBE_INVERSES: [Aligned32; 48] = [")?;
-    for sym in &syms {
-        writeln!(s, "  {},", aligned32(&simd_bytes(&sym.cube_inverse)))?;
-    }
-    writeln!(s, "];")?;
+    write_vectors(&mut s, "static AXIS_TURNS", &cubes(&axis_turns))?;
+    let sym_cubes: Vec<_> = syms.iter().map(|sym| sym.cube).collect();
+    write_vectors(&mut s, "static SYM_CUBES", &cubes(&sym_cubes))?;
+    let sym_inverses: Vec<_> = syms.iter().map(|sym| sym.cube_inverse).collect();
+    write_vectors(&mut s, "static SYM_CUBE_INVERSES", &cubes(&sym_inverses))?;
     // Edge-only conjugation tables (see `coord::edge_key_sym`), per symmetry.
     writeln!(s, "pub const SYM_EDGES: [SymEdge; 48] = [")?;
     for sym in &syms {

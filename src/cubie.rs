@@ -88,26 +88,29 @@ pub struct CubieCube {
     pub(crate) edge_orient: [u8; 12],
 }
 
-/// Structural validity of the SIMD byte layout. Reachability is separate:
+/// `bytes` in the layout of `simd`, with the unused ones zeroed, if they hold
+/// every piece once with an orientation in range. Reachability is separate:
 /// coordinate generation also uses cubes with mismatched permutation parity.
-pub(crate) fn valid_cube_bytes(bytes: &[u8; 32]) -> bool {
+pub(crate) fn checked_simd_bytes(mut bytes: [u8; 32]) -> Option<[u8; 32]> {
     let mut corners = 0u16;
     let mut edges = 0u16;
     for &byte in &bytes[..8] {
         let piece = byte & 31;
         if piece >= 8 || byte >> 5 >= 3 {
-            return false;
+            return None;
         }
         corners |= 1 << piece;
     }
     for &byte in &bytes[16..28] {
         let piece = byte & 15;
         if piece >= 12 || byte >> 4 >= 2 {
-            return false;
+            return None;
         }
         edges |= 1 << piece;
     }
-    corners == 0xFF && edges == 0xFFF
+    bytes[8..16].fill(0);
+    bytes[28..32].fill(0);
+    (corners == 0xFF && edges == 0xFFF).then_some(bytes)
 }
 
 impl CubieCube {
@@ -117,6 +120,35 @@ impl CubieCube {
         edge_perm: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         edge_orient: [0; 12],
     };
+
+    /// The cube in the byte layout of `simd`: corners (`piece | twist << 5`)
+    /// in bytes 0..8, edges (`piece | flip << 4`) in 16..28, the others 0.
+    pub(crate) fn to_simd_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        let corners = self.corner_perm.iter().zip(&self.corner_orient);
+        for (byte, (&piece, &twist)) in bytes[..8].iter_mut().zip(corners) {
+            *byte = piece | (twist << 5);
+        }
+        let edges = self.edge_perm.iter().zip(&self.edge_orient);
+        for (byte, (&piece, &flip)) in bytes[16..28].iter_mut().zip(edges) {
+            *byte = piece | (flip << 4);
+        }
+        bytes
+    }
+
+    /// The cube of bytes as `to_simd_bytes` gives them.
+    pub(crate) fn from_simd_bytes(bytes: &[u8; 32]) -> CubieCube {
+        let mut cube = CubieCube::SOLVED;
+        for (i, &byte) in bytes[..8].iter().enumerate() {
+            cube.corner_perm[i] = byte & 7;
+            cube.corner_orient[i] = byte >> 5;
+        }
+        for (i, &byte) in bytes[16..28].iter().enumerate() {
+            cube.edge_perm[i] = byte & 15;
+            cube.edge_orient[i] = (byte >> 4) & 1;
+        }
+        cube
+    }
 
     /// "`self` then `other`".
     #[must_use]
