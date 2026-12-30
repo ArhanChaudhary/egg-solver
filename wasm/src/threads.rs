@@ -2,12 +2,10 @@
 //! that `_initialize` installs, so that solves and table generation start no
 //! threads after the first ones.
 //!
-//! With a thread per share and call, a thread that had ended in Rust could
-//! stay stuck in wasi-libc's thread exit and hold its worker forever (under
-//! load, `solve`s right after one another then found no idle worker: 6 in
-//! 200 runs of `wasm/test.mjs`). wasi-libc's exit frees a detached thread's
-//! stack before its last steps, so a thread created at that moment can reuse
-//! the memory under it. Threads that never exit avoid the window.
+//! wasi-libc's exit frees a detached thread's stack before its last steps, so
+//! a thread created at that moment can reuse the memory under it, and the
+//! ending one may stay stuck and hold its worker forever. Threads that never
+//! exit avoid that window.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 

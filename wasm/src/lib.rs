@@ -13,10 +13,10 @@
 //! threads as natively). See README.md, "WebAssembly".
 //!
 //! The solving and generating exports take a `metric` argument: 0 the
-//! table's metric (HTM for HTM tables, the default and the behaviour before
-//! QTM; for `egg_solver_generate`: HTM), 1 HTM, 2 QTM (the quarter-turn
-//! metric, on any table but a CW one), 3 ATM (the axial-turn metric, on an
-//! ATM table), 4 CW (clockwise quarter turns only, on any table).
+//! table's metric (for `egg_solver_generate`: HTM), 1 HTM, 2 QTM (the
+//! quarter-turn metric, on any table but a CW one), 3 ATM (the axial-turn
+//! metric, on an ATM table), 4 CW (clockwise quarter turns only, on any
+//! table).
 //! Callers that pass fewer arguments get 0 (wasm fills missing arguments
 //! with zeros).
 
@@ -34,14 +34,15 @@
     )
 )]
 
-use egg_solver::cubie::{format_moves, CubieCube, Rng};
-use egg_solver::lanes::share::Pool;
+use egg_solver::cubie::{format_moves, CubeInputError, CubieCube, Rng};
+use egg_solver::gen::progress::{Overall, Shares};
+use egg_solver::lanes::share::{all_solutions, Pool, SEARCH_PROGRESS};
 use egg_solver::metric::Metric;
-use egg_solver::solutions::{Options, Solutions, Stopped, DEFAULT_MAX_SOLUTIONS};
+use egg_solver::parallel::on_threads;
+use egg_solver::solutions::{Options, Solutions, DEFAULT_MAX_SOLUTIONS};
 use egg_solver::solver::{Solver, Stats};
 use egg_solver::tables::{default_base_metric, h48_bytes, Cocsep, H48Table, Memory};
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(wasm_threads)]
@@ -53,12 +54,10 @@ const THREADS: bool = cfg!(wasm_threads);
 /// The WASI reactor initializer, which a Rust cdylib does not get from
 /// wasi-libc (its `crt1-reactor`): the host calls it once, on the main
 /// thread, before any other export (`egg-solver.mjs` does). In the threads
-/// build it first sets up the main thread's pthread record. Without that,
-/// wasi-libc's thread list grew from a zeroed record and came apart: an
-/// exiting thread could find itself alone in the list and call `exit(0)`
-/// instead of finishing its exit, so a `join` on it waited forever (the
-/// intermittent hang of `wasm/test.mjs`, at ~1 in 3 runs under load). It
-/// then installs the thread pool (`threads.rs`).
+/// build it first sets up the main thread's pthread record: from a zeroed
+/// one wasi-libc's thread list comes apart, and an exiting thread that finds
+/// itself alone in it calls `exit(0)` instead of finishing its exit, so that
+/// a `join` on it waits forever. It then installs the thread pool (`threads.rs`).
 ///
 /// Rust 1.100 and later link wasi-libc's `crt1-reactor` into the module
 /// themselves (`cfg(libc_reactor)`, see build.rs). Its `_initialize` runs
@@ -70,13 +69,13 @@ const THREADS: bool = cfg!(wasm_threads);
 #[cfg(not(libc_reactor))]
 #[unsafe(no_mangle)]
 pub extern "C" fn _initialize() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
     unsafe extern "C" {
         #[cfg(wasm_threads)]
         fn __wasi_init_tp();
         fn __wasm_call_ctors();
     }
-    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
     // SAFETY: wasi-libc's and the linker's initializers, run once, first.
@@ -198,23 +197,19 @@ unsafe fn text_argument<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Strin
 /// without suffixes of all six faces would read as facelets.
 fn parse_cube(text: &str) -> Result<CubieCube, String> {
     egg_solver::cubie::parse_cube(text).map_err(|error| match error {
-        egg_solver::cubie::CubeInputError::Facelets(error) => error.to_string(),
+        CubeInputError::Facelets(error) => error.to_string(),
         _ => format!("neither a scramble nor 54 facelets: {text:?}"),
     })
 }
 
-/// A solved cube as JSON (`{"index":..,"error":..}` if it has no
-/// solution); its length in `metric`.
+/// A solved cube as JSON; its length in `metric`.
 fn result_json(
     index: usize,
-    solution: Option<&[u8]>,
+    solution: &[u8],
     stats: Stats,
     seconds: f64,
     metric: Metric,
 ) -> String {
-    let Some(solution) = solution else {
-        return format!(r#"{{"index":{index},"error":"{}"}}"#, no_solution(metric));
-    };
     format!(
         r#"{{"index":{index},"moves":"{}","length":{},"metric":"{metric}","nodes":{},"lookups":{},"seconds":{seconds:.6}}}"#,
         format_moves(solution),
@@ -230,6 +225,19 @@ fn no_solution(metric: Metric) -> String {
         "no solution within {} moves ({metric}): is the table damaged?",
         metric.max_target()
     )
+}
+
+/// A JSON array of `items`, which are JSON.
+fn json_array(items: impl IntoIterator<Item = String>) -> String {
+    let mut json = String::from("[");
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(&item);
+    }
+    json.push(']');
+    json
 }
 
 /// Threads to use: as asked (0: all the host offers), 1 without threads.
@@ -424,20 +432,18 @@ pub unsafe extern "C" fn egg_solver_solve(
         let lanes = lanes_for(lanes);
         let threads = threads_for(threads);
         let get = |i: usize| (i == 0).then_some(cube);
+        // (None: no solution.)
         let result = Mutex::new(None);
         let done = |i: usize, solution: Option<Vec<u8>>, stats: Stats, seconds: f64| {
-            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(
-                solution.map(|solution| result_json(i, Some(&solution), stats, seconds, metric)),
-            );
+            *result.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(solution.map(|solution| result_json(i, &solution, stats, seconds, metric)));
         };
         // (`share::solve_all`, on `on_threads`: the pool's threads in the
         // threads build, this thread alone in the other.)
         let pool = Pool::new(&get, 1, threads);
         let stop = AtomicBool::new(false);
-        egg_solver::parallel::on_threads(threads, |_| {
-            pool.run(&solver, lanes, &stop, |i, solution, stats, seconds| {
-                done(i, solution, stats, seconds);
-            });
+        on_threads(threads, |_| {
+            pool.run(&solver, lanes, &stop, done);
         })
         .map_err(|e| e.to_string())?;
         let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -463,7 +469,7 @@ pub extern "C" fn egg_solver_cancel_address() -> *const u8 {
 }
 
 /// How far the running `egg_solver_generate` is.
-static GENERATED: egg_solver::gen::progress::Overall = egg_solver::gen::progress::Overall::new();
+static GENERATED: Overall = Overall::new();
 
 /// The address of a 32-bit word that holds how far the running
 /// `egg_solver_generate` is, 0 to 1000 (`gen::progress::Overall`): a thread
@@ -483,40 +489,28 @@ pub extern "C" fn egg_solver_generate_progress_address() -> *const u32 {
 /// words when they start.
 #[unsafe(no_mangle)]
 pub extern "C" fn egg_solver_search_progress_address() -> *const u32 {
-    egg_solver::lanes::share::SEARCH_PROGRESS
-        .as_ptr()
-        .cast::<u32>()
+    SEARCH_PROGRESS.as_ptr().cast::<u32>()
 }
 
 /// How the time to generate a table of `base` divides
 /// (`gen::progress::Shares`), estimated for h4 with 8 threads: HTM base 8
 /// spends about 1.5% on the prefix, QTM base 10 about 3%, most of it merging
 /// the last level and making the index. (ATM: under 1%, on h3 natively.)
-fn generate_shares(metric: Metric, base: u8) -> egg_solver::gen::progress::Shares {
+fn generate_shares(metric: Metric, base: u8) -> Shares {
     let prefix_depth = egg_solver::gen::dfs::Settings::default_prefix_depth(metric, base);
-    let passes = u32::from((base + 2).saturating_sub(prefix_depth));
     let (prefix, index, expand) = match metric {
-        Metric::Htm => (PREFIX_HTM, INDEX_HTM, EXPAND_HTM),
-        Metric::Qtm => (PREFIX_QTM, INDEX_QTM, EXPAND_QTM),
-        Metric::Atm => (PREFIX_ATM, INDEX_HTM, EXPAND_HTM),
-        Metric::Cw => (PREFIX_CW, INDEX_HTM, EXPAND_CW),
+        Metric::Htm => (15, 300, 500),
+        Metric::Qtm => (30, 450, 170),
+        Metric::Atm => (6, 300, 500),
+        Metric::Cw => (10, 300, 185),
     };
-    egg_solver::gen::progress::Shares {
+    Shares {
         prefix,
         index,
         expand,
-        passes,
+        passes: u32::from((base + 2).saturating_sub(prefix_depth)),
     }
 }
-const PREFIX_HTM: u32 = 15;
-const INDEX_HTM: u32 = 300;
-const EXPAND_HTM: u32 = 500;
-const PREFIX_QTM: u32 = 30;
-const INDEX_QTM: u32 = 450;
-const EXPAND_QTM: u32 = 170;
-const PREFIX_ATM: u32 = 6;
-const PREFIX_CW: u32 = 10;
-const EXPAND_CW: u32 = 185;
 
 #[cfg(not(wasm_threads))]
 #[link(wasm_import_module = "egg_solver")]
@@ -542,8 +536,8 @@ fn watch_progress() {
 
 /// A search starts: nothing known yet.
 fn clear_search_progress() {
-    for word in &egg_solver::lanes::share::SEARCH_PROGRESS {
-        word.store(0, std::sync::atomic::Ordering::Relaxed);
+    for word in &SEARCH_PROGRESS {
+        word.store(0, Ordering::Relaxed);
     }
     watch_progress();
 }
@@ -587,7 +581,7 @@ pub unsafe extern "C" fn egg_solver_solve_all(
 ) -> i32 {
     // SAFETY: as the caller promises.
     let text = unsafe { text_argument(text, len) };
-    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    CANCEL.store(false, Ordering::SeqCst);
     clear_search_progress();
     with_state(|state| {
         let cube = parse_cube(text?)?;
@@ -623,7 +617,7 @@ pub unsafe extern "C" fn egg_solver_solve_all(
             *result.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(solutions_json(i, &list, stats, seconds, metric));
         };
-        egg_solver::lanes::share::all_solutions(
+        all_solutions(
             &solver,
             &get,
             threads_for(threads),
@@ -658,44 +652,39 @@ fn solutions_json(
     }
     let stopped = list.stopped.map_or_else(
         || "null".to_string(),
-        |stopped| format!(r#""{}""#, Stopped::name(stopped)),
+        |stopped| format!(r#""{}""#, stopped.name()),
     );
     let optimal = list
         .optimal
         .map_or_else(|| "null".to_string(), |optimal| optimal.to_string());
-    let mut json = format!(
-        r#"{{"index":{index},"count":{},"optimal":{optimal},"max_length":{},"truncated":{},"stopped":{stopped},"complete_length":{},"metric":"{metric}","by_length":["#,
+    let counts = list.counts(metric).into_iter();
+    let by_length =
+        counts.map(|(length, count)| format!(r#"{{"length":{length},"count":{count}}}"#));
+    let solutions = list.solutions.iter().map(|solution| {
+        format!(
+            r#"{{"moves":"{}","length":{}}}"#,
+            format_moves(solution),
+            metric.length(solution)
+        )
+    });
+    Ok(format!(
+        r#"{{"index":{index},"count":{},"optimal":{optimal},"max_length":{},"truncated":{},"stopped":{stopped},"complete_length":{},"metric":"{metric}","by_length":{},"solutions":{},"nodes":{},"lookups":{},"seconds":{seconds:.6}}}"#,
         list.solutions.len(),
         list.max_length,
         list.truncated,
-        list.complete_length
-    );
-    for (i, (length, count)) in list.counts(metric).into_iter().enumerate() {
-        let separator = if i == 0 { "" } else { "," };
-        let _ = write!(json, r#"{separator}{{"length":{length},"count":{count}}}"#);
-    }
-    json.push_str(r#"],"solutions":["#);
-    for (i, solution) in list.solutions.iter().enumerate() {
-        let separator = if i == 0 { "" } else { "," };
-        let _ = write!(
-            json,
-            r#"{separator}{{"moves":"{}","length":{}}}"#,
-            format_moves(solution),
-            metric.length(solution)
-        );
-    }
-    let _ = write!(
-        json,
-        r#"],"nodes":{},"lookups":{},"seconds":{seconds:.6}}}"#,
-        stats.nodes, stats.lookups
-    );
-    Ok(json)
+        list.complete_length,
+        json_array(by_length),
+        json_array(solutions),
+        stats.nodes,
+        stats.lookups
+    ))
 }
 
 /// Solve many cubes, one per line, for throughput: the stream mode (each
 /// lane solves its own cube) on `threads` threads of `lanes` lanes, in
 /// `metric` (module docs). Output: a JSON array of the results (as
-/// `egg_solver_solve`) in input order.
+/// `egg_solver_solve`; `{"index":..,"error":..}` for a cube without a
+/// solution) in input order.
 ///
 /// # Safety
 /// If `len` is nonzero, `text` points into one live allocation containing
@@ -725,7 +714,10 @@ pub unsafe extern "C" fn egg_solver_solve_batch(
             // (`i` is the index of a cube: `get` has no others.)
             let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = results.get_mut(i) {
-                *slot = result_json(i, solution.as_deref(), stats, seconds, metric);
+                *slot = match solution {
+                    Some(solution) => result_json(i, &solution, stats, seconds, metric),
+                    None => format!(r#"{{"index":{i},"error":"{}"}}"#, no_solution(metric)),
+                };
             }
         };
         stream(
@@ -737,7 +729,7 @@ pub unsafe extern "C" fn egg_solver_solve_batch(
             &done,
         )?;
         let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-        Ok(format!("[{}]", results.join(",")))
+        Ok(json_array(results))
     })
 }
 
@@ -774,7 +766,7 @@ pub extern "C" fn egg_solver_bench(
         let done = |_: usize, _: Option<Vec<u8>>, stats: Stats, _: f64| {
             let at = start.elapsed().as_secs_f64();
             if at >= warmup + window {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
             } else if at >= warmup {
                 let mut counted = counted.lock().unwrap_or_else(PoisonError::into_inner);
                 counted.0 += 1;
@@ -813,7 +805,7 @@ fn stream(
     done: &(dyn Fn(usize, Option<Vec<u8>>, Stats, f64) + Sync),
 ) -> Result<(), String> {
     let next = AtomicUsize::new(0);
-    egg_solver::parallel::on_threads(threads, |_| {
+    on_threads(threads, |_| {
         egg_solver::lanes::run_lanes(solver, cubes, &next, stop, lanes, done);
     })
     .map_err(|e| e.to_string())?;
@@ -821,10 +813,8 @@ fn stream(
 }
 
 /// Lanes per thread: as asked, else 16. Lanes pay off in wasm too (the
-/// table load of one lane overlaps the work of the next ones; 8 lanes: +62%
-/// against 1), but already fully at 8: V8, h6, 100 depth-17 cubes, 1 thread,
-/// 1/8/16/24/40/64 lanes: 200.6/123.8/125.3/128.2/130.3/127.9 s. 16 lanes,
-/// with some margin, take 23 MB instead of the 56 MB of 40.
+/// table load of one lane overlaps the work of the next ones), but fully
+/// already at 8; 16, with some margin, take less than half the memory of 40.
 fn lanes_for(asked: u32) -> usize {
     match asked {
         0 => 16,
@@ -839,16 +829,8 @@ fn lanes_for(asked: u32) -> usize {
 pub extern "C" fn egg_solver_random(seed: u32, count: u32) -> i32 {
     with_state(|_| {
         let mut rng = Rng(u64::from(seed));
-        let mut json = String::from("[");
-        for i in 0..count {
-            let separator = if i == 0 { "" } else { "," };
-            let _ = write!(
-                json,
-                r#"{separator}"{}""#,
-                CubieCube::random(&mut rng).to_facelets()
-            );
-        }
-        json.push(']');
-        Ok(json)
+        let cubes =
+            (0..count).map(|_| format!(r#""{}""#, CubieCube::random(&mut rng).to_facelets()));
+        Ok(json_array(cubes))
     })
 }

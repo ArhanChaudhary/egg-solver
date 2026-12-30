@@ -4,12 +4,11 @@
 //!
 //! Memory that grows while threads run is not safe in V8: a bulk memory
 //! operation (`memory.fill`, `memory.copy`) checks its bounds against the
-//! size the thread's instance last saw, which a grow updates only later. A
-//! `memory.fill` of a block fresh from `malloc` then trapped ("memory access
-//! out of bounds"; 1 in ~100 runs of the module's tests under load). With
-//! 4 GiB less one 64 KiB page from the start (so that the heap's end,
-//! `__heap_end`, still fits in 32 bits), wasi-libc's `malloc` has it all
-//! without growing; the engine maps it, untouched pages cost no RAM.
+//! size the thread's instance last saw, which a grow updates only later: a
+//! `memory.fill` of a block fresh from `malloc` may trap ("memory access out
+//! of bounds"). With 4 GiB less one 64 KiB page from the start (so that the
+//! heap's end, `__heap_end`, still fits in 32 bits), wasi-libc's `malloc` has
+//! it all without growing; the engine maps it, untouched pages cost no RAM.
 
 // No intentional panics in shipped code (user request; asserts, which no
 // lint covers, are checked by tests/no_runtime_panics.rs).
