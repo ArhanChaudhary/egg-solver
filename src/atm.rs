@@ -88,9 +88,9 @@ fn last_move(cube: Cube, last: [u8; 2]) -> Option<u8> {
     None
 }
 
-/// The solution (as face turns) of a path: `normal` moves on the cube and
-/// `inverse` ones on its inverse, each in the order they were made.
-fn solution(normal: &[u8], inverse: &[u8]) -> Vec<u8> {
+/// The solution (as face turns) of a path: the moves on the cube and those on
+/// its inverse, each in the order they were made.
+fn solution([normal, inverse]: &[Vec<u8>; 2]) -> Vec<u8> {
     let mut turns = moves::to_face_turns(normal);
     // (The two turns of a move commute: reversed, they are in canonical
     // order again only after `simplify`.)

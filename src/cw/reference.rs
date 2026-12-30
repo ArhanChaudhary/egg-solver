@@ -27,7 +27,7 @@ fn search(run: &mut Search, node: &Node, remaining: u8) -> Result<(), End> {
         return match last_turn(node.cubes[0]) {
             Some(face) => {
                 run.path[0].push(face);
-                let solution = solution(&run.path[0], &run.path[1]);
+                let solution = solution(&run.path);
                 run.path[0].pop();
                 run.record(solution)
             }

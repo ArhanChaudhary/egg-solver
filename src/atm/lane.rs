@@ -25,7 +25,7 @@ use super::moves::{
 };
 use super::order::{self, State};
 use super::{choose_side, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
-use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
+use crate::pool::{self, Outcome, Prefix, Visit};
 use crate::simd::{Aligned32, Cube, AXIS_TURNS};
 use crate::solver::{Solver, MAX_TARGET};
 use crate::symstart::SymFilter;
@@ -371,8 +371,7 @@ static WEIGHTS: [u64; 16] = {
 pub(crate) struct Piece {
     nodes: Vec<Node>,
     side: u8,
-    prefix: [u8; MAX_JOB_LEN],
-    prefix_len: u8,
+    prefix: Prefix,
 }
 
 /// Where a lane's search is.
@@ -398,9 +397,8 @@ pub(crate) struct Lane {
     phase: Phase,
     /// The side moved.
     side: u8,
-    prefix_len: u8,
     /// The job's moves (on the cube).
-    prefix: [u8; MAX_JOB_LEN],
+    prefix: Prefix,
     /// (The statistic: `WEIGHTS`.)
     outcome: Outcome,
     nodes: [Node; MAX_NODES],
@@ -437,8 +435,7 @@ impl pool::Lane for Lane {
             open_nodes: 0,
             phase: Phase::Search,
             side: 0,
-            prefix: [0; MAX_JOB_LEN],
-            prefix_len: 0,
+            prefix: Prefix::default(),
             outcome: Outcome::default(),
             nodes: [Node::new([Cube::solved(); 2]); MAX_NODES],
         }
@@ -447,26 +444,18 @@ impl pool::Lane for Lane {
     /// Start the job `prefix` of the cube `root` (with its inverse) for
     /// solutions of `target` moves in all. `bounds`: those of the job's
     /// root, if known. (The job is searched from the next visit on.)
-    fn start(
-        &mut self,
-        _: &Solver,
-        root: [Cube; 2],
-        prefix: &[u8],
-        target: u8,
-        bounds: Option<[u8; 2]>,
-    ) {
+    fn start(&mut self, root: [Cube; 2], prefix: &[u8], target: u8, bounds: Option<[u8; 2]>) {
         let mut cubes = root;
-        for (to, &mv) in self.prefix.iter_mut().zip(prefix) {
-            *to = mv;
+        for &mv in prefix {
             cubes[0] = moves::apply(cubes[0], mv.into());
             cubes[1] = premove_inverse(cubes[1], mv.into());
         }
-        self.prefix_len = u8::try_from(prefix.len()).unwrap_or(0);
+        self.prefix = Prefix::new(prefix.iter().copied());
         self.asked = 0;
         self.depth = 0;
         self.open_nodes = 0;
         self.nodes[0] = Node::new(cubes);
-        self.nodes[0].remaining = target.saturating_sub(self.prefix_len);
+        self.nodes[0].remaining = target.saturating_sub(self.prefix.len());
         self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
         self.phase = Phase::Root;
@@ -559,7 +548,6 @@ impl pool::Lane for Lane {
             nodes,
             side: self.side,
             prefix: self.prefix,
-            prefix_len: self.prefix_len,
         })
     }
 
@@ -574,7 +562,6 @@ impl pool::Lane for Lane {
         self.phase = Phase::Search;
         self.side = piece.side;
         self.prefix = piece.prefix;
-        self.prefix_len = piece.prefix_len;
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
     }
@@ -635,10 +622,8 @@ impl Lane {
 
     /// The state after the job's moves.
     fn state(&self) -> State {
-        let moves = self.prefix[..usize::from(self.prefix_len)].iter();
-        moves.fold(NO_AXIS, |state, &mv| {
-            order::after(state, mv, self.outcome.once)
-        })
+        let after = |state, &mv: &u8| order::after(state, mv, self.outcome.once);
+        self.prefix.moves().iter().fold(NO_AXIS, after)
     }
 
     /// Take the values of the node's lookups in. The moves left to look up.
@@ -820,16 +805,8 @@ impl Lane {
     /// nodes and then `more` (each with its side).
     #[cold]
     fn path(&self, n_nodes: usize, more: &[(usize, u8)]) -> Vec<u8> {
-        let mut sides = [
-            self.prefix[..usize::from(self.prefix_len)].to_vec(),
-            Vec::new(),
-        ];
-        let nodes = self.nodes[..n_nodes].iter().skip(1);
+        let nodes = self.nodes[1..n_nodes].iter();
         let moves = nodes.map(|node| (usize::from(self.side), node.mv));
-        for (side, mv) in moves.chain(more.iter().copied()) {
-            sides[side].push(mv);
-        }
-        let [normal, inverse] = sides;
-        solution(&normal, &inverse)
+        solution(&self.prefix.then(moves.chain(more.iter().copied())))
     }
 }

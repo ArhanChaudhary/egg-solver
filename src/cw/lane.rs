@@ -14,7 +14,7 @@ use super::{
     Last, NO_TURN,
 };
 use crate::metric::Metric;
-use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
+use crate::pool::{self, Outcome, Prefix, Visit};
 use crate::simd::Cube;
 use crate::solver::Solver;
 use crate::symstart::SymFilter;
@@ -103,8 +103,7 @@ fn by_side(side: usize, moved: u8, other: u8) -> [u8; 2] {
 /// `open` turns are the part.
 pub(crate) struct Piece {
     nodes: Vec<Node>,
-    prefix: [u8; MAX_JOB_LEN],
-    prefix_len: u8,
+    prefix: Prefix,
 }
 
 /// What the next visit begins with.
@@ -133,8 +132,7 @@ pub(crate) struct Lane {
     /// highest one is where the search goes on, without a climb.
     open_nodes: u64,
     /// The faces turned by the job (on the cube).
-    prefix: [u8; MAX_JOB_LEN],
-    prefix_len: u8,
+    prefix: Prefix,
     /// Those of the job's root, by side.
     root_lookups: [Lookup; 2],
     /// (The statistic: `weight`.)
@@ -186,8 +184,7 @@ impl pool::Lane for Lane {
             stage: Stage::Open,
             depth: 0,
             open_nodes: 0,
-            prefix: [0; MAX_JOB_LEN],
-            prefix_len: 0,
+            prefix: Prefix::default(),
             root_lookups: [Lookup::NONE; 2],
             outcome: Outcome::default(),
             nodes: [Node::new(); MAX_NODES],
@@ -195,28 +192,20 @@ impl pool::Lane for Lane {
     }
 
     /// (The job is searched from the next visit on.)
-    fn start(
-        &mut self,
-        _: &Solver,
-        root: [Cube; 2],
-        prefix: &[u8],
-        target: u8,
-        bounds: Option<[u8; 2]>,
-    ) {
+    fn start(&mut self, root: [Cube; 2], prefix: &[u8], target: u8, bounds: Option<[u8; 2]>) {
         let mut cubes = root;
-        for (to, &mv) in self.prefix.iter_mut().zip(prefix) {
-            let face = usize::from(mv / 3);
-            *to = mv / 3;
+        let faces = prefix.iter().map(|mv| mv / 3);
+        for face in faces.clone().map(usize::from) {
             cubes = [turn(cubes[0], face), turn_other(cubes[1], face)];
         }
-        self.prefix_len = u8::try_from(prefix.len()).unwrap_or(0);
+        self.prefix = Prefix::new(faces);
         self.stage = Stage::Start;
         self.depth = 0;
         self.open_nodes = 0;
         let node = &mut self.nodes[0];
         node.cubes = cubes;
         node.last = [last_of(prefix), NO_TURN];
-        node.remaining = target.saturating_sub(self.prefix_len);
+        node.remaining = target.saturating_sub(self.prefix.len());
         self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
     }
@@ -279,7 +268,6 @@ impl pool::Lane for Lane {
         Some(Piece {
             nodes,
             prefix: self.prefix,
-            prefix_len: self.prefix_len,
         })
     }
 
@@ -292,7 +280,6 @@ impl pool::Lane for Lane {
         self.open_nodes = 1 << self.depth;
         self.stage = Stage::Open;
         self.prefix = piece.prefix;
-        self.prefix_len = piece.prefix_len;
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
     }
@@ -450,17 +437,9 @@ impl Lane {
     /// nodes and then `more` (each a face with its side).
     #[cold]
     fn path(&self, n_nodes: usize, more: &[(usize, u8)]) -> Vec<u8> {
-        let mut sides = [
-            self.prefix[..usize::from(self.prefix_len)].to_vec(),
-            Vec::new(),
-        ];
-        let turns = self.nodes[1..n_nodes]
-            .iter()
-            .map(|node| (node.again.side.into(), node.again.face));
-        for (side, face) in turns.chain(more.iter().copied()) {
-            sides[side].push(face);
-        }
-        solution(&sides[0], &sides[1])
+        let nodes = self.nodes[1..n_nodes].iter();
+        let turns = nodes.map(|node| (usize::from(node.again.side), node.again.face));
+        solution(&self.prefix.then(turns.chain(more.iter().copied())))
     }
 }
 
@@ -488,7 +467,7 @@ mod tests {
         for _ in 0..if cfg!(miri) { 1 } else { 50 } {
             let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
             let mut lane = Lane::new();
-            lane.start(&solver, Lane::sides(cube), &[], 15, None);
+            lane.start(Lane::sides(cube), &[], 15, None);
             for _ in 0..if cfg!(miri) { 40 } else { 400 } {
                 Lane::read_lookups(&mut batch, &solver);
                 let visit = lane.visit(&solver, &mut batch);

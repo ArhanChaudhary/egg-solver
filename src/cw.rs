@@ -203,7 +203,7 @@ fn last_turn(cube: Cube) -> Option<u8> {
 
 /// The solution of a path: the faces turned on the cube and on its twin, each
 /// in the order they were turned.
-fn solution(normal: &[u8], twin: &[u8]) -> Vec<u8> {
+fn solution([normal, twin]: &[Vec<u8>; 2]) -> Vec<u8> {
     let turns: Vec<u8> = (normal.iter().copied())
         .chain(twin.iter().rev().map(|&face| face ^ 1))
         .map(|face| 3 * face)
@@ -337,7 +337,7 @@ mod tests {
             for &(side, face) in &turns {
                 path[side].push(face);
             }
-            let moves = solution(&path[0], &path[1]);
+            let moves = solution(&path);
             let end = sides[0].to_cubie().apply_moves(&moves);
             assert_eq!(end, Some(CubieCube::SOLVED));
             assert!(moves.iter().all(|mv| mv % 3 == 0));

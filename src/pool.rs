@@ -33,6 +33,42 @@ use std::time::Instant;
 /// Room for the moves of a job.
 pub(crate) const MAX_JOB_LEN: usize = 6;
 
+/// The moves of the job that a lane is on, as the lane writes them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Prefix {
+    moves: [u8; MAX_JOB_LEN],
+    len: u8,
+}
+
+impl Prefix {
+    pub(crate) fn new(moves: impl Iterator<Item = u8>) -> Prefix {
+        let mut prefix = Prefix::default();
+        for (to, mv) in prefix.moves.iter_mut().zip(moves) {
+            *to = mv;
+            prefix.len += 1;
+        }
+        prefix
+    }
+
+    pub(crate) fn len(self) -> u8 {
+        self.len
+    }
+
+    pub(crate) fn moves(&self) -> &[u8] {
+        &self.moves[..usize::from(self.len)]
+    }
+
+    /// The moves made on each side: these on the first one, then `more`, each
+    /// with its side.
+    pub(crate) fn then(self, more: impl Iterator<Item = (usize, u8)>) -> [Vec<u8>; 2] {
+        let mut sides = [self.moves().to_vec(), Vec::new()];
+        for (side, mv) in more {
+            sides[side].push(mv);
+        }
+        sides
+    }
+}
+
 /// What a lane's search of a job has come to.
 #[derive(Default)]
 pub(crate) struct Outcome {
@@ -91,14 +127,7 @@ pub(crate) trait Lane: Sized {
 
     /// Start the job `prefix` of the cube `root` (both sides) for solutions
     /// of `target` moves in all. `bounds`: those of the job's root, if known.
-    fn start(
-        &mut self,
-        solver: &Solver,
-        root: [Cube; 2],
-        prefix: &[u8],
-        target: u8,
-        bounds: Option<[u8; 2]>,
-    );
+    fn start(&mut self, root: [Cube; 2], prefix: &[u8], target: u8, bounds: Option<[u8; 2]>);
 
     /// Read the lookups that a group made in its last round.
     fn read_lookups(batch: &mut Self::Batch, solver: &Solver);
@@ -508,7 +537,6 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         let lane = &mut self.lanes[i].lane;
         lane.outcome().once = iteration.cube.once();
         lane.start(
-            self.solver,
             iteration.cube.cubes,
             &prefix.moves[..iteration.job_len],
             iteration.target,
