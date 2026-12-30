@@ -10,6 +10,13 @@ import { EggSolver } from './egg-solver.mjs';
 
 let solver = null;
 
+/** The result of `solve`, and the seconds it took as `wall`. */
+const timed = (solve) => {
+  const start = performance.now();
+  const result = solve();
+  return { ...result, wall: (performance.now() - start) / 1000 };
+};
+
 const commands = {
   async init({ threads }) {
     solver?.close();
@@ -35,15 +42,11 @@ const commands = {
     return solver.exportTable();
   },
   solve({ cube, lanes, metric }) {
-    const start = performance.now();
-    const result = solver.solve(cube, { lanes, metric });
-    return { ...result, wall: (performance.now() - start) / 1000 };
+    return timed(() => solver.solve(cube, { lanes, metric }));
   },
   /** Every solution of at most `plus` moves more than the shortest (0: every shortest one). */
   solveAll({ cube, plus, maxSolutions, timeLimit, metric }) {
-    const start = performance.now();
-    const result = solver.solveAll(cube, { plus, maxSolutions, timeLimit, metric });
-    return { ...result, wall: (performance.now() - start) / 1000 };
+    return timed(() => solver.solveAll(cube, { plus, maxSolutions, timeLimit, metric }));
   },
 };
 

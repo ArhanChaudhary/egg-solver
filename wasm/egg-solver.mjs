@@ -65,20 +65,15 @@ function copyOut(memory, ptr, len) {
 export function wasiImports(getMemory, module) {
   const lines = { 1: '', 2: '' };
   const view = () => new DataView(getMemory().buffer);
+  const noStrings = (countPtr, sizePtr) => {
+    view().setUint32(countPtr >>> 0, 0, true);
+    view().setUint32(sizePtr >>> 0, 0, true);
+    return ERRNO_SUCCESS;
+  };
   const implemented = {
-    args_sizes_get(countPtr, sizePtr) {
-      [countPtr, sizePtr] = [countPtr >>> 0, sizePtr >>> 0];
-      view().setUint32(countPtr, 0, true);
-      view().setUint32(sizePtr, 0, true);
-      return ERRNO_SUCCESS;
-    },
+    args_sizes_get: noStrings,
     args_get: () => ERRNO_SUCCESS,
-    environ_sizes_get(countPtr, sizePtr) {
-      [countPtr, sizePtr] = [countPtr >>> 0, sizePtr >>> 0];
-      view().setUint32(countPtr, 0, true);
-      view().setUint32(sizePtr, 0, true);
-      return ERRNO_SUCCESS;
-    },
+    environ_sizes_get: noStrings,
     environ_get: () => ERRNO_SUCCESS,
     clock_time_get(id, _precision, outPtr) {
       outPtr >>>= 0;
@@ -273,15 +268,19 @@ function localFile(source) {
   return /^(https?|data|blob):/.test(String(source)) ? undefined : Bun.file(source);
 }
 
+/** `fetch`, failing on an HTTP error. */
+async function fetchOk(source) {
+  const response = await fetch(source);
+  if (!response.ok) throw new Error(`${source}: ${response.status} ${response.statusText}`);
+  return response;
+}
+
 /** The bytes of `source`: a path (Bun), a URL, or bytes already. */
 async function readSource(source) {
   if (source instanceof Uint8Array) return source;
   if (source instanceof ArrayBuffer) return new Uint8Array(source);
-  const file = localFile(source);
-  if (file) return new Uint8Array(await file.arrayBuffer());
-  const response = await fetch(source);
-  if (!response.ok) throw new Error(`${source}: ${response.status} ${response.statusText}`);
-  return new Uint8Array(await response.arrayBuffer());
+  const file = localFile(source) ?? await fetchOk(source);
+  return new Uint8Array(await file.arrayBuffer());
 }
 
 /** Start a pool worker (`egg-solver-thread.mjs`) and wait until it is idle. */
@@ -298,6 +297,16 @@ async function startWorker(module, memory, control, slot) {
   return worker;
 }
 
+/** Whether other threads can see `memory` (that of the threads build). */
+const isShared = (memory) => typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
+
+/** Where a solver's progress words are in its memory: a handle for `progress`. */
+const progressWords = ({ memory, exports }) => ({
+  buffer: memory.buffer,
+  generate: exports.egg_solver_generate_progress_address() >>> 0,
+  search: exports.egg_solver_search_progress_address() >>> 0,
+});
+
 /** The solver: one WebAssembly instance with its table. */
 export class EggSolver {
   /**
@@ -311,7 +320,7 @@ export class EggSolver {
     const needsThreads = WebAssembly.Module.imports(module).some((i) => i.module === 'wasi');
     let memory;
     let control;
-    const workers = [];
+    let slots = 0;
     const imports = {};
     if (needsThreads) {
       if (typeof SharedArrayBuffer === 'undefined') {
@@ -322,31 +331,28 @@ export class EggSolver {
       memory = new WebAssembly.Memory({ ...limits, shared: true });
       threads = Math.max(1, threads ?? navigator.hardwareConcurrency ?? 1);
       // One worker per thread a solve can spawn, plus one.
-      const slots = threads + 1;
+      slots = threads + 1;
       control = new Int32Array(new SharedArrayBuffer(4 * slotBase(slots)));
       imports.env = { memory };
       imports.wasi = { 'thread-spawn': threadSpawn(control) };
     } else {
       threads = 1;
     }
-    let instanceMemory = memory;
-    imports.wasi_snapshot_preview1 = wasiImports(() => instanceMemory, module);
+    imports.wasi_snapshot_preview1 = wasiImports(() => memory, module);
     // (The single-thread build calls this while it works: see `onProgress`.)
     let solver = null;
     imports.egg_solver = { progress: () => solver?.reportProgress() };
     const instance = await WebAssembly.instantiate(module, imports);
-    instanceMemory = memory ?? instance.exports.memory;
+    memory ??= instance.exports.memory;
     instance.exports._initialize?.();
     // (Modules built with Rust 1.100 or later get wasi-libc's `_initialize`;
     // the module's own setup then follows it: see wasm/src/lib.rs.)
     instance.exports.egg_solver_after_initialize?.();
-    if (needsThreads) {
-      const slots = (control.length - 4) / 4;
-      for (let slot = 0; slot < slots; slot++) {
-        workers.push(await startWorker(module, memory, control, slot));
-      }
+    const workers = [];
+    for (let slot = 0; slot < slots; slot++) {
+      workers.push(await startWorker(module, memory, control, slot));
     }
-    solver = new EggSolver(instance, instanceMemory, threads, workers);
+    solver = new EggSolver(instance, memory, threads, workers);
     return solver;
   }
 
@@ -374,11 +380,7 @@ export class EggSolver {
     const now = performance.now();
     if (now - (this.reported ?? -Infinity) < 20) return;
     this.reported = now;
-    this.onProgress(progress({
-      buffer: this.memory.buffer,
-      generate: this.exports.egg_solver_generate_progress_address() >>> 0,
-      search: this.exports.egg_solver_search_progress_address() >>> 0,
-    }));
+    this.onProgress(progress(progressWords(this)));
   }
 
   /** The output of the last call (JSON or an error message). */
@@ -426,27 +428,18 @@ export class EggSolver {
    * `gen --metric qtm`, and so on).
    */
   async loadTable(source, { verify = false, onProgress } = {}) {
-    let size;
-    let fill;
-    if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
-      const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
-      size = bytes.length;
-      fill = async (at) => at(0).set(bytes);
-    } else if (localFile(source) || (typeof Blob !== 'undefined' && source instanceof Blob)) {
-      const blob = localFile(source) ?? source;
-      size = blob.size;
-      fill = (at) => copyStream(blob.stream(), at, onProgress, size);
-    } else {
-      const response = await fetch(source);
-      if (!response.ok) throw new Error(`${source}: ${response.status} ${response.statusText}`);
-      size = Number(response.headers.get('content-length'));
-      if (!size) {
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        return this.loadTable(bytes, { verify });
-      }
-      fill = (at) => copyStream(response.body, at, onProgress, size);
+    if (source instanceof ArrayBuffer) source = new Uint8Array(source);
+    if (source instanceof Uint8Array) {
+      return this.fillTable(source.length, async (at) => at(0).set(source), verify);
     }
-    return this.fillTable(size, fill, verify);
+    const fromStream = (stream, size) =>
+      this.fillTable(size, (at) => copyStream(stream, at, onProgress, size), verify);
+    const blob = localFile(source) ?? source;
+    if (blob instanceof Blob) return fromStream(blob.stream(), blob.size);
+    const response = await fetchOk(source);
+    const size = Number(response.headers.get('content-length'));
+    if (!size) return this.loadTable(await response.arrayBuffer(), { verify });
+    return fromStream(response.body, size);
   }
 
   /** Allocate the table buffer, let `fill` write the file into it, install it. */
@@ -541,24 +534,20 @@ export class EggSolver {
   solveAll(cube, { plus, maxLength, maxSolutions, timeLimit, lanes = 0, metric } = {}) {
     const code = metricCode(metric);
     const count = (name, value, least) => {
-      if (value === undefined || value === null) return 0;
+      if (value == null) return 0;
       if (!Number.isInteger(value) || value < least || value > 0xfffffffe) {
         throw new Error(`egg-solver: ${name} ${value}: an integer from ${least}`);
       }
       return value;
     };
     // (The module takes 1 + plus: 0 means no such limit.)
-    const plusCode = plus === undefined || plus === null ? 0 : count('plus', plus, 0) + 1;
+    const plusCode = plus == null ? 0 : count('plus', plus, 0) + 1;
     const [length, most] = [count('maxLength', maxLength, 1), count('maxSolutions', maxSolutions, 1)];
-    let seconds = 0;
-    if (timeLimit !== undefined && timeLimit !== null) {
-      if (typeof timeLimit !== 'number' || !(timeLimit > 0)) {
-        throw new Error(`egg-solver: timeLimit ${timeLimit}: seconds, above 0`);
-      }
-      seconds = timeLimit;
+    if (timeLimit != null && (typeof timeLimit !== 'number' || !(timeLimit > 0))) {
+      throw new Error(`egg-solver: timeLimit ${timeLimit}: seconds, above 0`);
     }
     return this.withText(cube, (ptr, len) =>
-      this.call('egg_solver_solve_all', ptr, len, lanes, this.threads, code, plusCode, length, most, seconds));
+      this.call('egg_solver_solve_all', ptr, len, lanes, this.threads, code, plusCode, length, most, timeLimit ?? 0));
   }
 
   /**
@@ -570,9 +559,7 @@ export class EggSolver {
    * no other thread sees: there only `timeLimit` ends a list early.
    */
   get cancelHandle() {
-    if (typeof SharedArrayBuffer === 'undefined' || !(this.memory.buffer instanceof SharedArrayBuffer)) {
-      return null;
-    }
+    if (!isShared(this.memory)) return null;
     return { buffer: this.memory.buffer, offset: this.exports.egg_solver_cancel_address() >>> 0 };
   }
 
@@ -585,14 +572,7 @@ export class EggSolver {
    * Null for the single-thread build, whose memory no other thread sees.
    */
   get progressHandle() {
-    if (typeof SharedArrayBuffer === 'undefined' || !(this.memory.buffer instanceof SharedArrayBuffer)) {
-      return null;
-    }
-    return {
-      buffer: this.memory.buffer,
-      generate: this.exports.egg_solver_generate_progress_address() >>> 0,
-      search: this.exports.egg_solver_search_progress_address() >>> 0,
-    };
+    return isShared(this.memory) ? progressWords(this) : null;
   }
 
   /**
@@ -620,14 +600,12 @@ export class EggSolver {
    * now, so that the first real solves get it: V8 (Chrome) runs new code
    * with its baseline compiler and switches a function to optimized code
    * only on its next call, so a long first solve would run its whole search
-   * slowly: 187.7 s instead of 129.5 s for 100 depth-17 cubes on h6 (V8 in
-   * Node 26, one thread: +45% with the warm-up). Solves short scrambles
+   * slowly (about 1.4 times as long). Solves short scrambles
    * (cheap with any table) for about `seconds`, then gives the background
    * compiler time to finish. `loadTable` and `generateTable` call it (for
    * the table's metric; `warmUp({ metric: 'qtm' })` warms QTM solves on an
    * HTM table, which run other code). Not in Bun: JavaScriptCore moves a
-   * running loop to optimized code (126.5 s without, 127.0 s with the
-   * warm-up, same set).
+   * running loop to optimized code.
    */
   async warmUp({ seconds = 0.3, metric } = {}) {
     if (typeof Bun !== 'undefined') return;
