@@ -15,8 +15,7 @@
 //!
 //! The first moves of each iteration are split into "jobs" (prefixes of up
 //! to 4 moves), sorted by how promising they were in the last iteration,
-//! so that the last iteration tends to find its solution early (-36% nodes,
-//! +46% at 48T on a batch when added, job-order).
+//! so that the last iteration tends to find its solution early.
 //!
 //! `all_solutions` lists every distinct solution up to a length instead
 //! (`crate::solutions`): the same search, which records a solution and goes
@@ -28,8 +27,8 @@
 //! and the bounds learned from a child or sibling are lowered by the moves
 //! between them (see `Learned`).
 //!
-//! In the axial-turn metric the search is another one (`crate::atm`), over
-//! the turns of an axis: `solve` and `all_solutions` lead there.
+//! The axial-turn metric and clockwise turns only have searches of their
+//! own (`crate::atm`, `crate::cw`): `solve` and `all_solutions` lead there.
 
 use crate::coord::{cocsep_x3, index_sym, IndexShape};
 use crate::cubie::{inverse_move, CubieCube, Move};
@@ -44,24 +43,26 @@ use crate::tables::{
 use std::cell::RefCell;
 
 /// All 18 moves (the low 18 bits).
-pub const ALL_MOVES: u32 = u32::MAX.unbounded_shr(32 - 18);
+pub(crate) const ALL_MOVES: u32 = u32::MAX.unbounded_shr(32 - 18);
 
 /// The largest target (iteration depth) searched: every position is solved
-/// in at most 20 moves (God's number in HTM, and enough in ATM), so needing a later iteration means
-/// an unsolvable cube or a table whose bounds are too high, and the cube is
-/// given up (no solution). It also bounds the search stacks' depth.
+/// in at most 20 moves (God's number in HTM, and enough in ATM), so needing
+/// a later iteration means an unsolvable cube or a table whose bounds are
+/// too high, and the cube is given up (no solution). It also bounds the
+/// search stacks' depth.
 pub const MAX_TARGET: u8 = 20;
 /// `MAX_TARGET` in the quarter-turn metric: God's number there is 26 (the
 /// superflip composed with the four-spot pattern).
 pub const MAX_TARGET_QTM: u8 = 26;
 /// Quarter turns only (moves with m % 3 != 1).
-pub const QUARTER_TURNS: u32 = 0b101_101_101_101_101_101;
+pub(crate) const QUARTER_TURNS: u32 = 0b101_101_101_101_101_101;
 
-/// Moves allowed after a move on `face` (on the same side of the search):
+/// Moves allowed after a move on each face (on the same side of the search):
 /// not the same face again (two turns of a face are one turn or none), and
 /// after the second face of an opposite pair (D, L, B) not the first one
-/// (U D = D U: only one order is searched).
-const fn allowed_after_table() -> [u32; 6] {
+/// (U D = D U: only one order is searched). (For compile-time tables; else
+/// `ALLOWED_AFTER`.)
+pub(crate) const ALLOWED_AFTER_CONST: [u32; 6] = {
     let mut table = [0u32; 6];
     let mut face = 0;
     while face < 6 {
@@ -73,11 +74,9 @@ const fn allowed_after_table() -> [u32; 6] {
         face += 1;
     }
     table
-}
-/// Compile-time copy of `ALLOWED_AFTER` (for `simd::HOT_TABLES`).
-pub(crate) const ALLOWED_AFTER_CONST: [u32; 6] = allowed_after_table();
-/// Moves allowed after a move on each face (see `allowed_after_table`).
-pub static ALLOWED_AFTER: [u32; 6] = ALLOWED_AFTER_CONST;
+};
+/// `ALLOWED_AFTER_CONST` in memory.
+pub(crate) static ALLOWED_AFTER: [u32; 6] = ALLOWED_AFTER_CONST;
 
 /// The tables of a search, and the hot path's lookups.
 ///
@@ -89,13 +88,11 @@ pub static ALLOWED_AFTER: [u32; 6] = ALLOWED_AFTER_CONST;
 pub struct Solver<'a> {
     pub(crate) corners: &'a Cocsep,
     pub(crate) table: &'a H48Table,
-    /// `table.ptr()`, cached (saves a dependent load per prefetch/lookup;
-    /// with `value` and `prefetch`, part of m1-micro's +2.2% at 48T).
+    /// `table.ptr()`, cached (saves a dependent load per prefetch and lookup).
     table_ptr: *const u8,
     /// `corners.packed_ptr()`, cached (saves a dependent load per index).
     packed_ptr: *const u8,
-    /// `coord::index_sym` constants of the table's `k` (with `packed_ptr`,
-    /// part of m6-micro's index patch: +0.7% at 1T, -0.4% at 48T).
+    /// `coord::index_sym` constants of the table's `k`.
     index_shape: IndexShape,
     /// The table's codes are `dense`, and the index of those.
     pub(crate) is_dense: bool,
@@ -111,9 +108,8 @@ pub struct Solver<'a> {
     pub(crate) max_value: u8,
     /// The metric of the search.
     metric: Metric,
-    /// Symmetric-start filtering of the job prefixes (`symstart`; here -29%
-    /// nodes on the 21 positions of `symmetric_start_keeps_optimal_lengths`,
-    /// h0); off only to compare against the unfiltered search.
+    /// Symmetric-start filtering of the job prefixes (`symstart`); off only
+    /// to compare against the unfiltered search.
     pub sym_start: bool,
 }
 // `table_ptr` and `packed_ptr` point into `table` and `corners`, which are
@@ -259,9 +255,6 @@ const FOUND: u8 = 0xFE;
 /// What a search does with a solution: `One` ends with it (the path in
 /// `SearchState` is the solution); a search for all solutions
 /// (`Solver::all_solutions`) records it in its `Collector` and goes on.
-/// (A type parameter of the search, passed by value: `One` is no data, so
-/// the search for one solution has the code and the state it has without
-/// the other.)
 trait Found: Copy {
     /// Record the solution of the path in `state`. Returns whether the
     /// search goes on (false: there are more solutions than asked for).
@@ -601,8 +594,7 @@ impl<'a> Solver<'a> {
     /// Prefetch table entry `index` (`H48Table::prefetch`).
     #[inline(always)]
     pub(crate) fn prefetch(&self, index: u64) {
-        // NTA: each line is read once; less L2 pollution (cocsep data).
-        // (+2.6% at 48T when added, prefetch-nta.)
+        // (NTA: each line is read once, and L2 is for the corner table.)
         // SAFETY: an entry of the table (indices are below its size).
         unsafe { crate::prefetch::read_once(self.table_ptr.wrapping_add((index >> 2) as usize)) };
     }
@@ -664,8 +656,7 @@ impl<'a> Solver<'a> {
         out
     }
 
-    /// Compute the root bounds of jobs, prefetching in batches (+2.4%
-    /// throughput, +1.8% on a 48T batch when added, job-bounds).
+    /// Compute the root bounds of jobs, prefetching in batches.
     fn job_bounds(&self, jobs: &mut [Job]) {
         for chunk in jobs.chunks_mut(32) {
             let mut lookups = [(0u64, 0u8); 64];
@@ -882,8 +873,7 @@ impl<'a> Solver<'a> {
     /// lower bound on the child's true distance, and the true distance
     /// changes by at most one per move, so (a) a child value `v` bounds this
     /// node by `v - 1` and (b) bounds same-face siblings (one move apart) by
-    /// `v - 1` as well. (Both: -17.7% nodes, +7.5% throughput when added,
-    /// sibling-prune.) In QTM a half turn is two moves (`Learned`).
+    /// `v - 1` as well. In QTM a half turn is two moves (`Learned`).
     ///
     /// In a search for all solutions (`found`, see `Found`) a solution is
     /// recorded and the search goes on; `FOUND` then means that it is to
@@ -908,9 +898,7 @@ impl<'a> Solver<'a> {
             // with one move left, `useful_moves`.)
             return Self::last_move(state, cube, normal_moves & inverse_moves, found);
         }
-        // Move the side with fewer moves to try (ties: the normal cube; as
-        // the other search techniques of the first version, not measured
-        // separately).
+        // Move the side with fewer moves to try (ties: the normal cube).
         let normal = normal_moves.count_ones() <= inverse_moves.count_ones();
         let (moved, other, allowed, other_side_bound) = if normal {
             (cube, inverse, normal_moves, inverse_bound)
@@ -958,7 +946,7 @@ impl<'a> Solver<'a> {
             }
             // The child's two sides, back in normal/inverse terms.
             let after = ALLOWED_AFTER[face];
-            let (child_cube, child_inverse, bounds, moves) = if normal {
+            let (child_cube, child_inverse, bounds, sides) = if normal {
                 let bounds = (child.moved_bound, child.other_bound);
                 (child.moved, child.other, bounds, (after, inverse_moves))
             } else {
@@ -966,7 +954,7 @@ impl<'a> Solver<'a> {
                 (child.other, child.moved, bounds, (normal_moves, after))
             };
             let (child_normal_moves, child_inverse_moves) =
-                useful_moves::<QTM>(moves, bounds, child_remaining);
+                useful_moves::<QTM>(sides, bounds, child_remaining);
             state.push(normal, child.mv);
             let result = self.search::<QTM, F>(
                 state,
