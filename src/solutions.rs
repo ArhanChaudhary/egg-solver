@@ -192,6 +192,11 @@ impl<'a> Options<'a> {
 
 /// Why a list ended before its limit (`Solutions::stopped`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "cli",
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum Stopped {
     /// `Options::time_limit` was reached.
     Time,
