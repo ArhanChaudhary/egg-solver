@@ -339,7 +339,13 @@ fn atm_solutions_match_brute_force() {
         ]
         .map(cube_of),
     );
-    check_lists(Metric::Atm, &cubes, &[4, 5, 6], &[0, 1], all_by_brute_force);
+    check_lists(
+        Metric::Atm,
+        &cubes,
+        &[1, 4, 5, 6],
+        &[0, 1],
+        all_by_brute_force,
+    );
 }
 
 /// Lists that are cut short say so, and hold every shorter solution: by a

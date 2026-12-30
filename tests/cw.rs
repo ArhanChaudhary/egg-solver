@@ -446,7 +446,7 @@ fn cw_solutions_match_brute_force() {
     check_lists(
         Metric::Cw,
         &cubes,
-        &[8, 9, 10],
+        &[1, 8, 9, 10],
         &[0, 1, 2],
         all_by_brute_force,
     );

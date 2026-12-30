@@ -730,14 +730,20 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
                 shared.leave();
                 continue;
             }
-            let iteration = Arc::new(self.first_iteration(index, cube));
+            let Some(iteration) = self.first_iteration(index, cube) else {
+                shared.leave();
+                continue;
+            };
+            let iteration = Arc::new(iteration);
             shared.publish(None, &iteration);
             self.current = Some(iteration);
             return true;
         }
     }
 
-    fn first_iteration(&self, index: usize, cube: Cube) -> Iteration<L> {
+    /// The first iteration of a new cube; `None` if its list is empty, as its
+    /// bounds are above the limit (it is reported here).
+    fn first_iteration(&self, index: usize, cube: Cube) -> Option<Iteration<L>> {
         let started = Instant::now();
         let cubes = L::sides(cube);
         let bounds = self.rules.bounds(cubes);
@@ -745,11 +751,16 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         let mut filter = self.rules.sym_filter(cubes);
         let collector = match &self.output {
             Output::One(_) => None,
-            Output::All(options, _) => {
+            Output::All(options, done) => {
                 // (`dedup` would drop solutions: `crate::solutions`.)
                 filter = filter.without_dedup();
                 let mut collector = Collector::new(self.rules.notation(), options, filter);
                 collector.start(target);
+                if target > collector.limit() {
+                    let seconds = started.elapsed().as_secs_f64();
+                    done(index, collector.finish(), Stats::default(), seconds);
+                    return None;
+                }
                 Some(Mutex::new(collector))
             }
         };
@@ -769,7 +780,8 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
             bounds,
             looked_up: true,
         };
-        iteration(self.rules, Arc::new(search), target, vec![root], 0)
+        let search = Arc::new(search);
+        Some(iteration(self.rules, search, target, vec![root], 0))
     }
 
     /// Lane `i` found a solution.
