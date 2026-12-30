@@ -228,22 +228,11 @@ impl CubieCube {
     /// and flip 0, equal corner and edge parities.)
     #[must_use]
     pub fn is_solvable(&self) -> bool {
-        let mut seen_corners = [false; 8];
-        let mut seen_edges = [false; 12];
-        for &piece in &self.corner_perm {
-            match seen_corners.get_mut(usize::from(piece)) {
-                Some(seen @ false) => *seen = true,
-                _ => return false,
-            }
-        }
-        for &piece in &self.edge_perm {
-            match seen_edges.get_mut(usize::from(piece)) {
-                Some(seen @ false) => *seen = true,
-                _ => return false,
-            }
-        }
+        let pieces = |perm: &[u8]| perm.iter().fold(0u32, |seen, &piece| seen | 1 << piece);
         let total = |orients: &[u8]| orients.iter().map(|&x| u32::from(x)).sum::<u32>();
-        total(&self.corner_orient).is_multiple_of(3)
+        pieces(&self.corner_perm) == 0xFF
+            && pieces(&self.edge_perm) == 0xFFF
+            && total(&self.corner_orient).is_multiple_of(3)
             && total(&self.edge_orient).is_multiple_of(2)
             && self.corner_parity() == self.edge_parity()
     }
@@ -263,15 +252,15 @@ impl CubieCube {
             }
             // The last twist and flip make the totals valid.
             let mut twist = 0;
-            for i in 0..7 {
-                cube.corner_orient[i] = rng.below_u8(3);
-                twist += cube.corner_orient[i];
+            for orient in &mut cube.corner_orient[..7] {
+                *orient = rng.below_u8(3);
+                twist += *orient;
             }
             cube.corner_orient[7] = (3 - twist % 3) % 3;
             let mut flip = 0;
-            for i in 0..11 {
-                cube.edge_orient[i] = rng.below_u8(2);
-                flip += cube.edge_orient[i];
+            for orient in &mut cube.edge_orient[..11] {
+                *orient = rng.below_u8(2);
+                flip += *orient;
             }
             cube.edge_orient[11] = flip % 2;
             // Half of all such states have mismatched parities: retry.
@@ -508,27 +497,15 @@ impl CubieCube {
         for (position, ((perm, orient), facelets)) in corners.zip(&CORNER_FACELETS).enumerate() {
             let [first, second, third] = facelets.map(face_of);
             let seen = [first?, second?, third?];
-            // The piece whose stickers' faces are these, turned by `twist`
-            // (the faces of a piece's stickers: those of its home facelets).
-            let found = (0u8..).zip(&CORNER_FACELETS).find_map(|(piece, home)| {
-                (0u8..3)
-                    .find(|&twist| {
-                        (0..3).all(|j| seen[(usize::from(twist) + j) % 3] == home[j] / 9)
-                    })
-                    .map(|twist| (piece, twist))
-            });
-            (*perm, *orient) = found.ok_or(FaceletError::NoSuchCorner(position))?;
+            (*perm, *orient) =
+                find_piece(&CORNER_FACELETS, seen).ok_or(FaceletError::NoSuchCorner(position))?;
         }
         let edges = cube.edge_perm.iter_mut().zip(&mut cube.edge_orient);
         for (position, ((perm, orient), facelets)) in edges.zip(&EDGE_FACELETS).enumerate() {
             let [first, second] = facelets.map(face_of);
             let seen = [first?, second?];
-            let found = (0u8..).zip(&EDGE_FACELETS).find_map(|(piece, home)| {
-                (0u8..2)
-                    .find(|&flip| (0..2).all(|j| seen[(usize::from(flip) + j) % 2] == home[j] / 9))
-                    .map(|flip| (piece, flip))
-            });
-            (*perm, *orient) = found.ok_or(FaceletError::NoSuchEdge(position))?;
+            (*perm, *orient) =
+                find_piece(&EDGE_FACELETS, seen).ok_or(FaceletError::NoSuchEdge(position))?;
         }
         if cube.is_solvable() {
             Ok(cube)
@@ -552,24 +529,36 @@ impl CubieCube {
         {
             face[4] = letter;
         }
-        // The letter of the face of a home facelet.
-        let letter = |facelet: u8| FACELET_LETTERS[usize::from(facelet / 9)];
+        // A piece's stickers, by their home facelets: the letters of those
+        // faces, `turn` facelets on from the position's first.
+        let mut place = |facelets: &[u8], home: &[u8], turn: u8| {
+            let turned = facelets.iter().cycle().skip(usize::from(turn));
+            for (&facelet, &home) in turned.zip(home) {
+                letters[usize::from(facelet)] = FACELET_LETTERS[usize::from(home / 9)];
+            }
+        };
         let corners = self.corner_perm.iter().zip(&self.corner_orient);
         for ((&piece, &twist), facelets) in corners.zip(&CORNER_FACELETS) {
-            let home = CORNER_FACELETS[usize::from(piece)];
-            for (k, &facelet) in facelets.iter().enumerate() {
-                letters[usize::from(facelet)] = letter(home[(k + 3 - usize::from(twist)) % 3]);
-            }
+            place(facelets, &CORNER_FACELETS[usize::from(piece)], twist);
         }
         let edges = self.edge_perm.iter().zip(&self.edge_orient);
         for ((&piece, &flip), facelets) in edges.zip(&EDGE_FACELETS) {
-            let home = EDGE_FACELETS[usize::from(piece)];
-            for (k, &facelet) in facelets.iter().enumerate() {
-                letters[usize::from(facelet)] = letter(home[(k + usize::from(flip)) % 2]);
-            }
+            place(facelets, &EDGE_FACELETS[usize::from(piece)], flip);
         }
         letters.iter().collect()
     }
+}
+
+/// The piece, and by how much it is turned, whose stickers are of the faces
+/// `seen` at a position; `homes` are the home facelets of each piece's
+/// stickers.
+#[cfg(cubie_generated)]
+fn find_piece<const N: usize>(homes: &[[u8; N]], seen: [u8; N]) -> Option<(u8, u8)> {
+    (0..).zip(homes).find_map(|(piece, home)| {
+        let faces = home.map(|facelet| facelet / 9);
+        let turn = (0..N).find(|&turn| (0..N).all(|j| seen[(turn + j) % N] == faces[j]))?;
+        Some((piece, u8::try_from(turn).ok()?))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -682,8 +671,6 @@ pub fn parse_cube(text: &str) -> Result<CubieCube, CubeInputError> {
 /// A move sequence in Singmaster notation, separated by spaces.
 #[must_use]
 pub fn format_moves(moves: &[u8]) -> String {
-    // (One String, not a String per move, a Vec and a join: `solve -c 1`
-    // allocates 6.5 instead of 25.2 times per cube.)
     let mut text = String::with_capacity(3 * moves.len());
     for (i, &mv) in moves.iter().enumerate() {
         if i > 0 {
@@ -768,8 +755,8 @@ pub(crate) mod model {
         std::array::from_fn(|a| if a == axis { sign } else { 0 })
     }
 
-    /// Determinant of the matrix with rows `a`, `b`, `c`.
-    fn determinant(a: Vec3, b: Vec3, c: Vec3) -> i32 {
+    /// Determinant of a matrix.
+    fn determinant([a, b, c]: Matrix) -> i32 {
         a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
             + a[2] * (b[0] * c[1] - b[1] * c[0])
     }
@@ -781,7 +768,7 @@ pub(crate) mod model {
         let a = axis_vector(0, position[0]);
         let b = axis_vector(2, position[2]);
         // (Clockwise seen from outside: a positive determinant.)
-        let (second, third) = if determinant(up_down, a, b) > 0 {
+        let (second, third) = if determinant([up_down, a, b]) > 0 {
             (a, b)
         } else {
             (b, a)
@@ -821,10 +808,6 @@ pub(crate) mod model {
     /// `m` times the column vector `v`.
     fn matrix_apply(m: &Matrix, v: Vec3) -> Vec3 {
         m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
-    }
-
-    fn matrix_determinant(m: &Matrix) -> i32 {
-        determinant(m[0], m[1], m[2])
     }
 
     fn matrix_product(a: &Matrix, b: &Matrix) -> Matrix {
@@ -995,7 +978,7 @@ pub(crate) mod model {
         matrices
             .iter()
             .map(|m| {
-                let mirror = matrix_determinant(m) < 0;
+                let mirror = determinant(*m) < 0;
                 let cube = StickerCube::symmetry_state(m)?.to_cubie()?;
                 let mut move_map = [0u8; N_MOVES];
                 let faces = move_map.as_chunks_mut::<3>().0;
@@ -1063,28 +1046,31 @@ pub(crate) mod model {
             .map(|(i, _)| i)
     }
 
+    /// The facelet of each of the `N` stickers of each of `P` positions.
+    fn facelets<const N: usize, const P: usize>(
+        stickers: [[Sticker; N]; P],
+    ) -> Option<[[u8; N]; P]> {
+        let mut table = [[0; N]; P];
+        for (x, &sticker) in table
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(stickers.as_flattened())
+        {
+            *x = facelet(sticker)?;
+        }
+        Some(table)
+    }
+
     /// The facelet of each sticker of each corner position (in
     /// `corner_stickers` order).
     pub(crate) fn corner_facelets() -> Option<[[u8; 3]; 8]> {
-        let mut table = [[0; 3]; 8];
-        for (row, &position) in table.iter_mut().zip(&CORNER_POSITIONS) {
-            for (x, sticker) in row.iter_mut().zip(corner_stickers(position)) {
-                *x = facelet(sticker)?;
-            }
-        }
-        Some(table)
+        facelets(CORNER_POSITIONS.map(corner_stickers))
     }
 
     /// The facelet of each sticker of each edge position (in
     /// `edge_stickers` order).
     pub(crate) fn edge_facelets() -> Option<[[u8; 2]; 12]> {
-        let mut table = [[0; 2]; 12];
-        for (row, &position) in table.iter_mut().zip(&EDGE_POSITIONS) {
-            for (x, sticker) in row.iter_mut().zip(edge_stickers(position)) {
-                *x = facelet(sticker)?;
-            }
-        }
-        Some(table)
+        facelets(EDGE_POSITIONS.map(edge_stickers))
     }
 
     /// Reference conjugation through the sticker model (slow; for tests).
