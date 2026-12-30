@@ -191,14 +191,17 @@ impl Lookups {
     /// Compute the indices and prefetch the entries.
     #[inline(always)]
     fn make(&mut self, solver: &Solver, operands: &Operands) {
+        let (left, right) = (self.left.as_flattened(), self.right.as_flattened());
+        let indices = self.indices.as_flattened_mut();
+        let corner_bounds = self.corner_bounds.as_flattened_mut();
         for &slot in self.slots.iter().take(self.n_slots) {
-            let (visit, axis) = (usize::from(slot) / SLOTS % LANES, usize::from(slot) % SLOTS);
-            let [left, right] =
-                [&self.left, &self.right].map(|side| operands.0[usize::from(side[visit][axis])]);
-            let (index, corner_bound) = solver.index(left.compose(right));
+            let slot = usize::from(slot) % (SLOTS * LANES);
+            let operand = |number: u8| operands.0[usize::from(number)];
+            let cube = operand(left[slot]).compose(operand(right[slot]));
+            let (index, corner_bound) = solver.index(cube);
             solver.prefetch(index);
-            self.indices[visit][axis] = index;
-            self.corner_bounds[visit][axis] = corner_bound;
+            indices[slot] = index;
+            corner_bounds[slot] = corner_bound;
         }
     }
 
