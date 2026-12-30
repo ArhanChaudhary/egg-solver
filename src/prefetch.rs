@@ -4,8 +4,8 @@
 //! so the pointers need not be valid (except for `read_once`).
 
 /// Prefetch for a read used once (table lookups): x86 `prefetchnta`
-/// (measured better than T0 for the table, 6ccd6c8: +2.6%), aarch64
-/// `pldl1strm`, wasm32 a one-byte load (below).
+/// (faster than T0 for the table), aarch64 `pldl1strm`, wasm32 a one-byte
+/// load (below).
 ///
 /// # Safety
 /// `p` points into an allocation: on wasm32 its byte is read.
@@ -13,10 +13,8 @@
 pub unsafe fn read_once<T>(p: *const T) {
     // wasm has no prefetch, but a load whose value is dropped starts the
     // cache miss just the same: the CPU runs on past it (the next lanes)
-    // while it is pending. (Measured when added, h6, 100 depth-17 cubes, 1
-    // thread, 40 lanes: wasmtime +53% (187.4/190.7 s -> 122.4/125.1 s), V8
-    // +45% with its optimizing compiler (188.8 -> 130.6 s). Clamping `p`
-    // into linear memory instead of requiring it valid cost 2-4%.)
+    // while it is pending. (`p` is required to be valid: clamping it into
+    // linear memory instead would cost 2-4%.)
     #[cfg(target_arch = "wasm32")]
     // SAFETY: as the caller promises.
     unsafe {
