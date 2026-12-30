@@ -425,17 +425,28 @@ impl<'a> Solver<'a> {
     /// (table index, corner lower bound) of a cube.
     #[inline(always)]
     pub(crate) fn index(&self, cube: Cube) -> (u64, u8) {
-        // `self.corners.packed(cocsep(cube))`
+        self.index_by_corners(cube, self.corner_entry(cube))
+    }
+
+    /// The first half of `index`: the packed entry of the cube's corners,
+    /// `self.corners.packed(cocsep(cube))`.
+    #[inline(always)]
+    pub(crate) fn corner_entry(&self, cube: Cube) -> u32 {
         let (orientations, tetrads) = cocsep_x3(cube);
         // SAFETY: the parts add up to 3 * a coordinate below `N_COCSEP`, and
         // the packed table has 3 * N_COCSEP + 1 bytes (4-byte reads).
-        let packed = unsafe {
+        unsafe {
             self.packed_ptr
                 .add(tetrads)
                 .add(orientations)
                 .cast::<u32>()
                 .read_unaligned()
-        };
+        }
+    }
+
+    /// The second half of `index`: `packed` is the cube's `corner_entry`.
+    #[inline(always)]
+    pub(crate) fn index_by_corners(&self, cube: Cube, packed: u32) -> (u64, u8) {
         let index = index_sym(
             cube,
             packed_sym_to_rep(packed),

@@ -152,6 +152,7 @@ pub(crate) struct Batch {
     made: Box<Lookups>,
     asked: Box<Lookups>,
     operands: Box<Operands>,
+    cubes: Box<Cubes>,
 }
 
 /// The lookups that the visits of a round ask for.
@@ -184,17 +185,25 @@ impl Lookups {
         values: [[0; SLOTS]; LANES],
     };
 
-    /// Compute the indices and prefetch the entries.
+    /// Compute the indices and prefetch the entries: in two loops, so that
+    /// half as long a chain of dependent steps is under way for each lookup
+    /// (the corner table is larger than the first cache).
     #[inline(always)]
-    fn make(&mut self, solver: &Solver, operands: &Operands) {
+    fn make(&mut self, solver: &Solver, operands: &Operands, cubes: &mut Cubes) {
         let (left, right) = (self.left.as_flattened(), self.right.as_flattened());
-        let indices = self.indices.as_flattened_mut();
-        let corner_bounds = self.corner_bounds.as_flattened_mut();
-        for &slot in self.slots.iter().take(self.n_slots) {
+        let slots = self.slots.iter().take(self.n_slots);
+        let to = cubes.cubes.iter_mut().zip(&mut cubes.corners);
+        for (&slot, (cube, corners)) in slots.clone().zip(to) {
             let slot = usize::from(slot) % (SLOTS * LANES);
             let operand = |number: u8| operands.0[usize::from(number)];
-            let cube = operand(left[slot]).compose(operand(right[slot]));
-            let (index, corner_bound) = solver.index(cube);
+            *cube = operand(left[slot]).compose(operand(right[slot]));
+            *corners = solver.corner_entry(*cube);
+        }
+        let indices = self.indices.as_flattened_mut();
+        let corner_bounds = self.corner_bounds.as_flattened_mut();
+        for (&slot, (&cube, &corners)) in slots.zip(cubes.cubes.iter().zip(&cubes.corners)) {
+            let slot = usize::from(slot) % (SLOTS * LANES);
+            let (index, corner_bound) = solver.index_by_corners(cube, corners);
             solver.prefetch(index);
             indices[slot] = index;
             corner_bounds[slot] = corner_bound;
@@ -225,6 +234,13 @@ impl Lookups {
 /// `NO_TURN`, the turns of classes (`CLASS_TURNS`), and the cubes of the
 /// round's visits (`CUBES`).
 struct Operands([Cube; 256]);
+
+/// The cubes looked up, in the order of `Lookups::slots`, and their corners'
+/// entries.
+struct Cubes {
+    cubes: [Cube; SLOTS * LANES],
+    corners: [u32; SLOTS * LANES],
+}
 
 const NO_TURN: u8 = 63;
 /// The inverse of a move of each class (1 to 3) and axis: number
@@ -261,6 +277,10 @@ impl Default for Batch {
             made: Box::new(Lookups::EMPTY),
             asked: Box::new(Lookups::EMPTY),
             operands,
+            cubes: Box::new(Cubes {
+                cubes: [Cube::solved(); SLOTS * LANES],
+                corners: [0; SLOTS * LANES],
+            }),
         }
     }
 }
@@ -447,7 +467,7 @@ impl pool::Lane for Lane {
 
     #[inline(always)]
     fn make_lookups(batch: &mut Batch, solver: &Solver) {
-        batch.asked.make(solver, &batch.operands);
+        batch.asked.make(solver, &batch.operands, &mut batch.cubes);
     }
 
     /// Search on to the next lookups.
