@@ -4,106 +4,44 @@
 //! with QTM. Every solution is replayed. The tables are small ones made in
 //! memory (no table file needed).
 
-use egg_solver::coord::{cocsep, N_SLOTS};
-use egg_solver::cubie::{format_moves, parse_moves, CubieCube, Move, Rng};
-use egg_solver::lanes::share;
-use egg_solver::metric::Metric;
-use egg_solver::simd::Cube;
-use egg_solver::solutions::{Options, Solutions, Stopped};
-use egg_solver::solver::Solver;
-use egg_solver::tables::{
-    entry_class, entry_depth, entry_sym_to_rep, h48_bytes, h48_rows, Cocsep, Codes, H48Meta,
-    H48Table, Memory,
+mod common;
+
+use common::engines::{
+    check_engines, check_lists, check_lists_can_be_stopped, check_stopped_searches_return,
+    parallel_map, run, Engine, ENGINES, FEW_ENGINES,
 };
-use std::collections::HashMap;
+use common::{
+    ball, check_corner_depths, check_table, corners, cube_of, default_h0, dfs_table, h0, meet,
+    new_h0, positions, same_bytes, solver_on_own_tables, unfiltered, Ball,
+};
+use egg_solver::coord::{cocsep, N_SLOTS};
+use egg_solver::cubie::{CubieCube, Move, Rng};
+use egg_solver::metric::Metric;
+use egg_solver::simd::{Cube, SYM_INVERSION, SYM_MIRROR};
+use egg_solver::solver::Solver;
+use egg_solver::tables::{entry_depth, h48_rows, H48Table};
 use std::sync::OnceLock;
 
-/// The corner table, HTM depths (built once).
-fn corners() -> &'static Cocsep {
-    static CORNERS: OnceLock<Cocsep> = OnceLock::new();
-    CORNERS.get_or_init(|| Cocsep::generate().unwrap())
+/// The cubes one clockwise quarter turn from `cube`.
+fn after(cube: Cube) -> impl Iterator<Item = Cube> {
+    (0..6).map(move |face| cube.apply_move(Move::from_index(3 * face).unwrap()))
 }
 
-/// The corner table with CW depths (built once).
-fn corners_cw() -> &'static Cocsep {
-    static CORNERS: OnceLock<Cocsep> = OnceLock::new();
-    CORNERS.get_or_init(|| Cocsep::generate_metric(Metric::Cw).unwrap())
-}
-
-/// h0 of `metric` with `base`.
-fn h0(metric: Metric, base: u8) -> H48Table {
-    let threads = egg_solver::thread_count();
-    egg_solver::generate_table_metric(corners(), 0, base, metric, threads, false).unwrap()
-}
-
-/// A CW h0 with the default base (generated once).
-fn h0_cw() -> &'static H48Table {
-    static TABLE: OnceLock<H48Table> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let base = egg_solver::tables::default_base_metric(0, Metric::Cw);
-        h0(Metric::Cw, base)
-    })
-}
-
-/// A QTM h0 (generated once).
-fn h0_qtm() -> &'static H48Table {
-    static TABLE: OnceLock<H48Table> = OnceLock::new();
-    TABLE.get_or_init(|| h0(Metric::Qtm, 9))
-}
-
-fn cw_solver() -> Solver<'static> {
-    Solver::with_metric(corners_cw(), h0_cw(), Metric::Cw).unwrap()
-}
-
-/// The six quarter turns: clockwise, or (`back`) counterclockwise ones.
-fn turns(back: bool) -> impl Iterator<Item = Move> {
-    (0..6).map(move |face| Move::from_index(3 * face + if back { 2 } else { 0 }).unwrap())
-}
-
-/// Positions (as bytes) and their distances.
-type Ball = HashMap<[u8; 32], u8>;
-
-/// The positions that at most `radius` clockwise turns reach from `start`
-/// or, if `back`, from which they reach it.
-fn ball(start: Cube, radius: u8, back: bool) -> Ball {
-    let mut seen = Ball::new();
-    seen.insert(start.to_bytes(), 0);
-    let mut frontier = vec![start];
-    for distance in 1..=radius {
-        let mut next = Vec::new();
-        for cube in frontier {
-            for child in turns(back).map(|mv| cube.apply_move(mv)) {
-                if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(child.to_bytes()) {
-                    e.insert(distance);
-                    next.push(child);
-                }
-            }
-        }
-        frontier = next;
-    }
-    seen
+/// The cubes that one clockwise quarter turn takes to `cube`.
+fn before(cube: Cube) -> impl Iterator<Item = Cube> {
+    (0..6).map(move |face| cube.apply_move(Move::from_index(3 * face + 2).unwrap()))
 }
 
 /// Every position that at most 8 clockwise turns solve (built once).
 fn solved_ball() -> &'static Ball {
     static BALL: OnceLock<Ball> = OnceLock::new();
-    BALL.get_or_init(|| ball(Cube::solved(), 8, true))
+    BALL.get_or_init(|| ball(Cube::solved(), 8, before))
 }
 
 /// The fewest clockwise turns that solve `cube`, at most 14.
 fn distance(cube: &CubieCube) -> usize {
-    ball(Cube::from_cubie(cube), 6, false)
-        .iter()
-        .filter_map(|(position, &d)| solved_ball().get(position).map(|&e| d + e))
-        .min()
-        .unwrap()
-        .into()
-}
-
-fn cube_of(moves: &str) -> CubieCube {
-    CubieCube::SOLVED
-        .apply_moves(&parse_moves(moves).unwrap())
-        .unwrap()
+    let around = ball(Cube::from_cubie(cube), 6, after);
+    meet(&around, solved_ball()).unwrap().into()
 }
 
 /// Random cubes that at most `length` clockwise turns solve (made by as many
@@ -123,87 +61,6 @@ fn scrambles(seed: u64, length: usize, count: usize) -> Vec<CubieCube> {
     (0..count).map(|_| scramble()).collect()
 }
 
-/// Check a solution: it solves the cube, has `length` moves, all clockwise
-/// quarter turns, and is in canonical order.
-fn check(engine: &str, cube: &CubieCube, solution: &[u8], length: usize) {
-    let text = format_moves(solution);
-    let end = cube.apply_moves(solution);
-    assert_eq!(end, Some(CubieCube::SOLVED), "{engine}: {text}");
-    assert_eq!(solution.len(), length, "{engine}: {text}");
-    assert!(solution.iter().all(|mv| mv % 3 == 0), "{engine}: {text}");
-    assert_eq!(Metric::Cw.write(solution), solution, "{engine}");
-}
-
-/// Solve with the recursive solver, on all threads.
-fn recursive(solver: &Solver, cubes: &[CubieCube]) -> Vec<Vec<u8>> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let solutions: Vec<_> = cubes.iter().map(|_| OnceLock::new()).collect();
-    std::thread::scope(|s| {
-        for _ in 0..egg_solver::thread_count() {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(cube) = cubes.get(i) else { break };
-                let (solution, _) = solver.solve(cube);
-                solutions[i].set(solution.expect("no solution")).unwrap();
-            });
-        }
-    });
-    solutions
-        .into_iter()
-        .map(|s| s.into_inner().unwrap())
-        .collect()
-}
-
-/// Solve with `threads` threads of the stream (`max_active` None) or of the
-/// work-sharing mode. Every cube is reported once.
-fn interleaved(
-    solver: &Solver,
-    cubes: &[CubieCube],
-    threads: usize,
-    lanes: usize,
-    max_active: Option<usize>,
-) -> Vec<Vec<u8>> {
-    let get = |i: usize| cubes.get(i).copied();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let solutions: Vec<_> = cubes.iter().map(|_| OnceLock::new()).collect();
-    let done = |i: usize, solution: Option<Vec<u8>>, _, _| {
-        let set = solutions[i].set(solution.expect("no solution"));
-        set.expect("reported twice");
-    };
-    let pool = max_active.map(|n| share::Pool::new(&get, n, threads));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| match &pool {
-                Some(pool) => {
-                    pool.run(solver, lanes, &stop, done);
-                }
-                None => egg_solver::lanes::run_lanes(solver, &get, &next, &stop, lanes, done),
-            });
-        }
-    });
-    (solutions.into_iter())
-        .map(|solution| solution.into_inner().expect("not reported"))
-        .collect()
-}
-
-/// Every engine's solutions of `cubes` have the lengths `want`.
-fn check_engines(solver: &Solver, cubes: &[CubieCube], want: &[usize]) {
-    let runs = [
-        ("recursive", recursive(solver, cubes)),
-        ("stream, 1 lane", interleaved(solver, cubes, 1, 1, None)),
-        ("stream", interleaved(solver, cubes, 3, 7, None)),
-        ("batch", interleaved(solver, cubes, 3, 5, Some(usize::MAX))),
-        ("one at a time", interleaved(solver, cubes, 4, 5, Some(1))),
-        ("one lane each", interleaved(solver, cubes, 8, 1, Some(2))),
-    ];
-    for (engine, solutions) in runs {
-        for ((cube, solution), &length) in cubes.iter().zip(&solutions).zip(want) {
-            check(engine, cube, solution, length);
-        }
-    }
-}
-
 /// The number of positions at each distance up to 8: 6 turns, then 36 pairs
 /// less the three that are the same in either order (`U D`). There are as
 /// many that so many clockwise turns reach as they solve, the inverses, but
@@ -220,7 +77,7 @@ fn balls_grow_as_known() {
     };
     let counts = count(solved_ball());
     assert_eq!(counts[..3], [1, 6, 33]);
-    let reached = ball(Cube::solved(), 6, false);
+    let reached = ball(Cube::solved(), 6, after);
     assert_eq!(counts[..7], count(&reached)[..7]);
     let same = |cube: &&[u8; 32]| solved_ball().get(*cube) == reached.get(*cube);
     assert!(reached.keys().filter(same).count() < reached.len() / 2);
@@ -234,29 +91,22 @@ fn cw_lengths_match_brute_force() {
     for length in 1..=14 {
         cubes.extend(scrambles(2026 + length as u64, length, 8));
     }
-    for moves in [
-        "U",
-        "U'",
-        "U2 D2 R2 L2",
-        "R L'",
-        "R' L",
-        "U D' R L'",
-        "R2 L2 U2",
-    ] {
-        cubes.push(cube_of(moves));
-    }
-    let want: Vec<usize> = std::thread::scope(|scope| {
-        solved_ball();
-        let runs: Vec<_> = cubes
-            .chunks(cubes.len().div_ceil(egg_solver::thread_count().min(8)))
-            .map(|cubes| scope.spawn(|| cubes.iter().map(distance).collect::<Vec<_>>()))
-            .collect();
-        runs.into_iter()
-            .flat_map(|run| run.join().unwrap())
-            .collect()
-    });
+    cubes.extend(
+        [
+            "U",
+            "U'",
+            "U2 D2 R2 L2",
+            "R L'",
+            "R' L",
+            "U D' R L'",
+            "R2 L2 U2",
+        ]
+        .map(cube_of),
+    );
+    let want = parallel_map(&cubes, egg_solver::thread_count().min(8), distance);
     assert!((0..=14).all(|length| want.contains(&length)), "{want:?}");
-    check_engines(&cw_solver(), &cubes, &want);
+    let solver = solver_on_own_tables(Metric::Cw);
+    check_engines("brute force", &ENGINES, &solver, &cubes, &want);
 }
 
 /// The two ways between two positions are not equally long, but a cube and
@@ -265,7 +115,7 @@ fn cw_lengths_match_brute_force() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_is_not_symmetric() {
-    let solver = cw_solver();
+    let solver = solver_on_own_tables(Metric::Cw);
     let length = |cube: Cube| solver.solve(&cube.to_cubie()).0.unwrap().len();
     assert_eq!(length(Cube::from_cubie(&cube_of("U'"))), 1);
     assert_eq!(length(Cube::from_cubie(&cube_of("U"))), 3);
@@ -274,12 +124,13 @@ fn cw_is_not_symmetric() {
         let cube = Cube::from_cubie(&cube);
         let want = length(cube);
         inverses_differ += usize::from(length(cube.inverse()) != want);
-        for sym in 0..48 {
-            let mirror = egg_solver::simd::SYM_MIRROR[sym];
-            let image = if mirror { cube.inverse() } else { cube };
-            if sym % 5 == 0 {
-                assert_eq!(length(image.transform(sym)), want, "symmetry {sym}");
-            }
+        for sym in (0..48).step_by(5) {
+            let image = if SYM_MIRROR[sym] {
+                cube.inverse()
+            } else {
+                cube
+            };
+            assert_eq!(length(image.transform(sym)), want, "symmetry {sym}");
         }
     }
     assert!(inverses_differ > 6, "{inverses_differ}");
@@ -294,30 +145,23 @@ fn cw_engines_agree_on_deeper_cubes() {
     cubes.extend(scrambles(6, 18, 6));
     cubes.extend(scrambles(7, 20, 2));
     // Cubes with symmetries.
-    for moves in [
-        "U2 D2 R2 L2 F2 B2",
-        "F2 R2 F2 R2 F2 R2",
-        "U D' R L' F B' U D'",
-        "U D R L",
-        "U' D' R' L' F' B' U' D' R' L' F' B' U' D' R' L'",
-        "U2 R2 F2 U2 R2 F2",
-    ] {
-        cubes.push(cube_of(moves));
-    }
-    let solver = cw_solver();
-    let mut plain = cw_solver();
-    plain.sym_start = false;
-    let want: Vec<usize> = recursive(&solver, &cubes).iter().map(Vec::len).collect();
+    cubes.extend(
+        [
+            "U2 D2 R2 L2 F2 B2",
+            "F2 R2 F2 R2 F2 R2",
+            "U D' R L' F B' U D'",
+            "U D R L",
+            "U' D' R' L' F' B' U' D' R' L' F' B' U' D' R' L'",
+            "U2 R2 F2 U2 R2 F2",
+        ]
+        .map(cube_of),
+    );
+    let solver = solver_on_own_tables(Metric::Cw);
+    let want = run(Engine::Recursive, &solver, &cubes).lengths(Metric::Cw);
     assert!(want.iter().any(|&length| length >= 18), "{want:?}");
-    check_engines(&solver, &cubes, &want);
-    for solutions in [
-        interleaved(&plain, &cubes, 3, 5, Some(1)),
-        interleaved(&plain, &cubes, 3, 5, Some(usize::MAX)),
-    ] {
-        for ((cube, solution), &length) in cubes.iter().zip(&solutions).zip(&want) {
-            check("no symmetry filter", cube, solution, length);
-        }
-    }
+    check_engines("deeper cubes", &ENGINES, &solver, &cubes, &want);
+    let plain = unfiltered(solver);
+    check_engines("no symmetry filter", &FEW_ENGINES, &plain, &cubes, &want);
 }
 
 /// On the same cubes, the CW length is at least the QTM one and at most
@@ -326,26 +170,24 @@ fn cw_engines_agree_on_deeper_cubes() {
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_is_at_least_qtm() {
     let cubes = scrambles(8, 13, 12);
-    let cw = interleaved(&cw_solver(), &cubes, 3, 8, Some(1));
-    let (htm, atm) = (h0(Metric::Htm, 7), h0(Metric::Atm, 6));
-    let qtm_corners = Cocsep::generate_metric(Metric::Qtm).unwrap();
-    let atm_corners = Cocsep::generate_metric(Metric::Atm).unwrap();
-    let qtm_solver = Solver::with_metric(&qtm_corners, h0_qtm(), Metric::Qtm).unwrap();
-    for (solution, qtm) in cw.iter().zip(recursive(&qtm_solver, &cubes)) {
-        let qtm = Metric::Qtm.length(&qtm);
-        assert!(qtm <= solution.len() && solution.len() <= 3 * qtm);
-        assert_eq!(qtm % 2, solution.len() % 2);
+    let cw = solver_on_own_tables(Metric::Cw);
+    let cw = run(Engine::Share(3, 8, 1), &cw, &cubes).lengths(Metric::Cw);
+    let qtm = solver_on_own_tables(Metric::Qtm);
+    let qtm = run(Engine::Recursive, &qtm, &cubes).lengths(Metric::Qtm);
+    for (&cw, &qtm) in cw.iter().zip(&qtm) {
+        assert!(qtm <= cw && cw <= 3 * qtm, "CW {cw}, QTM {qtm}");
+        assert_eq!(qtm % 2, cw % 2);
     }
-    let want: Vec<usize> = cw.iter().map(Vec::len).collect();
-    for (corner_table, table) in [
-        (corners_cw(), h0_qtm()),
-        (&qtm_corners, h0_qtm()),
-        (&qtm_corners, h0_cw()),
-        (corners(), &htm),
-        (&atm_corners, &atm),
+    for (corners_of, table) in [
+        (Metric::Cw, default_h0(Metric::Qtm)),
+        (Metric::Qtm, default_h0(Metric::Qtm)),
+        (Metric::Qtm, default_h0(Metric::Cw)),
+        (Metric::Htm, h0(Metric::Htm, 7)),
+        (Metric::Atm, h0(Metric::Atm, 6)),
     ] {
-        let solver = Solver::with_metric(corner_table, table, Metric::Cw).unwrap();
-        check_engines(&solver, &cubes, &want);
+        let name = format!("{corners_of} corners, {} h0", table.meta().metric);
+        let solver = Solver::with_metric(corners(corners_of), table, Metric::Cw).unwrap();
+        check_engines(&name, &ENGINES, &solver, &cubes, &cw);
     }
 }
 
@@ -364,11 +206,12 @@ fn cw_lengths_on_tables_of_low_bases() {
         (Metric::Atm, 4),
         (Metric::Cw, 6),
     ] {
-        let table = h0(metric, base);
+        let table = new_h0(metric, base);
         let mut entries = (0..).map_while(|index| table.get(index));
         assert!(entries.any(|entry| entry == (3, 15)), "{metric:?}");
-        let solver = Solver::with_metric(corners_cw(), &table, Metric::Cw).unwrap();
-        check_engines(&solver, &cubes, &want);
+        let solver = Solver::with_metric(corners(Metric::Cw), &table, Metric::Cw).unwrap();
+        let name = format!("{metric} h0 base {base}");
+        check_engines(&name, &ENGINES, &solver, &cubes, &want);
     }
 }
 
@@ -377,23 +220,20 @@ fn cw_lengths_on_tables_of_low_bases() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_metric_rules() {
-    for (corner_table, table) in [
-        (corners_cw(), h0_cw()),
-        (corners_cw(), h0_qtm()),
-        (corners(), h0_cw()),
-    ] {
+    let (htm, cw) = (corners(Metric::Htm), corners(Metric::Cw));
+    let (qtm_h0, cw_h0) = (default_h0(Metric::Qtm), default_h0(Metric::Cw));
+    for (corner_table, table) in [(cw, cw_h0), (cw, qtm_h0), (htm, cw_h0)] {
         for metric in Metric::ALL {
             let solver = Solver::with_metric(corner_table, table, metric);
             assert_eq!(solver.is_ok(), metric == Metric::Cw);
         }
         assert_eq!(Solver::new(corner_table, table).metric(), Metric::Cw);
     }
-    let solver = cw_solver();
+    let solver = solver_on_own_tables(Metric::Cw);
     assert_eq!(solver.solve(&CubieCube::SOLVED).0, Some(vec![]));
     let threads = egg_solver::thread_count();
     // SAFETY: no output files.
-    let bfs =
-        unsafe { egg_solver::generate_metric(corners(), 0, 6, Metric::Cw, None, &[], threads) };
+    let bfs = unsafe { egg_solver::generate_metric(htm, 0, 6, Metric::Cw, None, &[], threads) };
     assert!(bfs.is_err(), "no CW table by BFS");
 }
 
@@ -401,22 +241,7 @@ fn cw_metric_rules() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn stopped_searches_return() {
-    // (A random cube: hours of work on this table.)
-    let mut rng = Rng(9);
-    let cubes: Vec<CubieCube> = (0..8).map(|_| CubieCube::random(&mut rng)).collect();
-    let get = |i: usize| cubes.get(i).copied();
-    let solver = cw_solver();
-    for max_active in [1, usize::MAX] {
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let pool = share::Pool::new(&get, max_active, 3);
-        std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| pool.run(&solver, 6, &stop, |_, _, _, _| {}));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-    }
+    check_stopped_searches_return(&solver_on_own_tables(Metric::Cw));
 }
 
 /// The CW corner table: the HTM one's classes and symmetries, at least the
@@ -424,14 +249,9 @@ fn stopped_searches_return() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_corner_table() {
-    let (htm, cw) = (corners(), corners_cw());
-    let qtm = Cocsep::generate_metric(Metric::Qtm).unwrap();
-    assert_eq!((htm.metric(), cw.metric()), (Metric::Htm, Metric::Cw));
-    for ((&h, &c), &q) in htm.entries().iter().zip(cw.entries()).zip(qtm.entries()) {
-        assert_eq!(entry_class(h), entry_class(c));
-        assert_eq!(entry_sym_to_rep(h), entry_sym_to_rep(c));
-        assert!(entry_depth(q) <= entry_depth(c));
-    }
+    check_corner_depths(Metric::Htm, Metric::Cw);
+    check_corner_depths(Metric::Qtm, Metric::Cw);
+    let cw = corners(Metric::Cw);
     // (Each turn takes a coordinate to one: no depth can be lowered by a
     // turn, and each but solved's is one more than that after some turn.)
     let table: Vec<u8> = cw.entries().iter().map(|&e| entry_depth(e)).collect();
@@ -441,7 +261,7 @@ fn cw_corner_table() {
     let mut head = 0;
     while let Some(&cube) = order.get(head) {
         head += 1;
-        for next in turns(false).map(|mv| cube.apply_move(mv)) {
+        for next in after(cube) {
             let slot = &mut cube_of_coordinate[cocsep(next)];
             if slot.is_none() {
                 *slot = Some(next);
@@ -451,7 +271,7 @@ fn cw_corner_table() {
     }
     for (&depth, cube) in table.iter().zip(&cube_of_coordinate) {
         let cube = cube.unwrap();
-        let next = turns(false).map(|mv| table[cocsep(cube.apply_move(mv))]);
+        let next = after(cube).map(|next| table[cocsep(next)]);
         let is_solved = cocsep(cube) == cocsep(Cube::solved());
         let want = if is_solved {
             0
@@ -467,41 +287,6 @@ fn cw_corner_table() {
     );
 }
 
-/// A CW hk of base `base` with the prefix up to `prefix_depth`.
-fn dfs_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
-    use egg_solver::gen::dfs;
-    let settings = dfs::Settings {
-        k,
-        base,
-        threads: egg_solver::thread_count(),
-        prefix_depth,
-        verbose: false,
-        metric: Metric::Cw,
-        codes: Codes::Min,
-    };
-    let generator = dfs::Generator::new(corners(), settings).unwrap();
-    let memory = Memory::anonymous(usize::try_from(h48_bytes(k)).unwrap()).unwrap();
-    let rows = h48_rows(k);
-    let part = dfs::Part {
-        // SAFETY: fresh writable memory, read only after the workers finish.
-        words: unsafe { memory.words().unwrap() },
-        first_slot: 0,
-        end_slot: rows * N_SLOTS as u64,
-    };
-    generator.generate(&(0..rows), &part).unwrap();
-    let metric = Metric::Cw;
-    H48Table::from_memory(
-        memory,
-        H48Meta {
-            k,
-            base,
-            metric,
-            codes: Codes::Min,
-        },
-    )
-    .unwrap()
-}
-
 /// CW tables with a small base against brute force (every entry within 8
 /// moves: codes and group minima), for h0 and h2; and the same table for any
 /// prefix depth. An entry is that of the nearest position it stands for,
@@ -509,34 +294,17 @@ fn dfs_table(k: u32, base: u8, prefix_depth: u8) -> H48Table {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_tables_match_brute_force() {
-    let base = 6;
-    let bytes = |table: &H48Table| table.memory().bytes().unwrap().to_vec();
+    let near = || {
+        positions(solved_ball())
+            .flat_map(|(cube, d)| [(cube, d), (cube.transform(SYM_INVERSION), d)])
+    };
     for k in [0, 2] {
-        let table = dfs_table(k, base, 4);
+        let table = dfs_table(Metric::Cw, k, 6, 4);
         assert_eq!(table.meta().metric, Metric::Cw);
-        let mut best: HashMap<u64, u8> = HashMap::new();
-        for (bytes, &d) in solved_ball() {
-            let cube = Cube::from_bytes(*bytes).unwrap();
-            for image in [cube, cube.transform(egg_solver::simd::SYM_INVERSION)] {
-                let e = best.entry(corners().index(image, k)).or_insert(d);
-                *e = (*e).min(d);
-            }
-        }
-        let mut group_min: HashMap<u64, u8> = HashMap::new();
-        for (&index, &d) in &best {
-            let (code, _) = table.get(index).unwrap();
-            assert_eq!(code, d.saturating_sub(base), "h{k} index {index}");
-            let g = group_min.entry(index >> 6).or_insert(d);
-            *g = (*g).min(d);
-        }
-        let codes = table.distribution().unwrap();
-        let within = codes[0] + codes[1] + codes[2];
-        assert_eq!(within, best.len() as u64, "h{k}: no entry too low");
-        for (&g, &d) in &group_min {
-            assert_eq!(table.get(g << 6 | 2).unwrap().1, d, "h{k} group {g}");
-        }
+        check_table(&table, 8, near());
         for prefix_depth in [1, 3, 6, 8] {
-            let same = bytes(&dfs_table(k, base, prefix_depth)) == bytes(&table);
+            let other = dfs_table(Metric::Cw, k, 6, prefix_depth);
+            let same = same_bytes(&other, &table);
             assert!(same, "h{k} prefix depth {prefix_depth}");
         }
     }
@@ -572,7 +340,7 @@ fn check_bases(k: u32, low: &H48Table, high: &H48Table) {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_tables_of_two_bases_agree() {
-    check_bases(0, &h0(Metric::Cw, 9), h0_cw());
+    check_bases(0, &new_h0(Metric::Cw, 9), default_h0(Metric::Cw));
 }
 
 /// (About 10^11 leaves: minutes.)
@@ -580,7 +348,7 @@ fn cw_tables_of_two_bases_agree() {
 #[ignore = "takes minutes"]
 fn cw_tables_of_high_bases_agree() {
     for base in 13..=Metric::Cw.max_base() {
-        check_bases(0, h0_cw(), &h0(Metric::Cw, base));
+        check_bases(0, default_h0(Metric::Cw), &new_h0(Metric::Cw, base));
     }
 }
 
@@ -589,15 +357,15 @@ fn cw_tables_of_high_bases_agree() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_bounds_are_lower_bounds() {
-    let solver = cw_solver();
+    let solver = solver_on_own_tables(Metric::Cw);
     for length in 1..=24 {
         for cube in scrambles(300 + length as u64, length, 5_000) {
             let bound = solver.lower_bound(Cube::from_cubie(&cube));
             assert!(usize::from(bound) <= length);
         }
     }
-    for (bytes, &d) in solved_ball() {
-        assert!(solver.lower_bound(Cube::from_bytes(*bytes).unwrap()) <= d);
+    for (cube, d) in positions(solved_ball()) {
+        assert!(solver.lower_bound(cube) <= d);
     }
 }
 
@@ -613,9 +381,9 @@ fn all_by_brute_force(cube: &CubieCube, max_length: usize) -> Vec<Vec<u8>> {
         if left == 0 || (left <= 8 && distance.is_none_or(|&d| usize::from(d) > left)) {
             return;
         }
-        for mv in turns(false) {
-            path.push(mv as u8);
-            go(path, cube.apply_move(mv), left - 1, out);
+        for (face, next) in (0..6).zip(after(cube)) {
+            path.push(3 * face);
+            go(path, next, left - 1, out);
             path.pop();
         }
     }
@@ -665,23 +433,6 @@ fn all_by_brute_force(cube: &CubieCube, max_length: usize) -> Vec<Vec<u8>> {
     out
 }
 
-/// The lists of the recursive solver and of the work-sharing mode.
-fn lists(solver: &Solver, cubes: &[CubieCube], options: &Options) -> [Vec<Solutions>; 3] {
-    let share = |threads, lanes, max_active| {
-        let get = |i: usize| cubes.get(i).copied();
-        let lists: Vec<_> = cubes.iter().map(|_| OnceLock::new()).collect();
-        let done = |i: usize, list, _, _| lists[i].set(list).expect("reported twice");
-        share::all_solutions(solver, &get, threads, lanes, max_active, options, &done).unwrap();
-        (lists.into_iter())
-            .map(|list| list.into_inner().expect("not reported"))
-            .collect()
-    };
-    let recursive = cubes
-        .iter()
-        .map(|cube| solver.all_solutions(cube, options).0);
-    [recursive.collect(), share(3, 5, 1), share(3, 5, usize::MAX)]
-}
-
 /// Lists of all solutions against brute force, some moves above the optimum
 /// and for cubes with symmetries.
 #[test]
@@ -691,44 +442,14 @@ fn cw_solutions_match_brute_force() {
     for length in 1..=8 {
         cubes.extend(scrambles(40 + length as u64, length, 2));
     }
-    for moves in ["U2 D2", "U D'", "R L'", "U2 D2 R2 L2", "U D R L", "U"] {
-        cubes.push(cube_of(moves));
-    }
-    let solver = cw_solver();
-    let mut plain = cw_solver();
-    plain.sym_start = false;
-    for max_length in [8, 9, 10] {
-        let want: Vec<_> = cubes
-            .iter()
-            .map(|cube| all_by_brute_force(cube, max_length))
-            .collect();
-        let limit = u8::try_from(max_length).unwrap();
-        for solver in [&solver, &plain] {
-            for engine in lists(solver, &cubes, &Options::max_length(limit)) {
-                for ((cube, list), want) in cubes.iter().zip(&engine).zip(&want) {
-                    let text = format!("{cube:?}, up to {max_length}");
-                    assert_eq!(&list.solutions, want, "{text}");
-                    let optimal = want.first().map(Vec::len);
-                    assert_eq!(list.optimal.map(usize::from), optimal, "{text}");
-                    assert!(!list.truncated && list.stopped.is_none());
-                    assert_eq!(list.complete_length, list.max_length);
-                }
-            }
-        }
-        for plus in 0..3u8 {
-            for engine in lists(&solver, &cubes, &Options::plus(plus)) {
-                for (list, want) in engine.iter().zip(&want) {
-                    let limit = want.first().map_or(0, Vec::len) + usize::from(plus);
-                    if want.is_empty() || limit > max_length {
-                        continue;
-                    }
-                    let within = |moves: &&Vec<u8>| moves.len() <= limit;
-                    let want: Vec<&Vec<u8>> = want.iter().filter(within).collect();
-                    assert_eq!(list.solutions.iter().collect::<Vec<_>>(), want);
-                }
-            }
-        }
-    }
+    cubes.extend(["U2 D2", "U D'", "R L'", "U2 D2 R2 L2", "U D R L", "U"].map(cube_of));
+    check_lists(
+        Metric::Cw,
+        &cubes,
+        &[8, 9, 10],
+        &[0, 1, 2],
+        all_by_brute_force,
+    );
 }
 
 /// Lists that are cut short say so, and hold every shorter solution: by a
@@ -736,68 +457,6 @@ fn cw_solutions_match_brute_force() {
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri")]
 fn cw_lists_can_be_stopped() {
-    let solver = cw_solver();
     let cubes = [cube_of("U2 D2 R2"), cube_of("R L' F2 U' D'")];
-    let full = &lists(&solver, &cubes, &Options::max_length(16))[0];
-    let counts: Vec<usize> = full.iter().map(|list| list.solutions.len()).collect();
-    assert!(counts.iter().all(|&count| count > 20), "{counts:?}");
-    for engine in lists(
-        &solver,
-        &cubes,
-        &Options::max_length(16).with_max_solutions(10),
-    ) {
-        for (list, full) in engine.iter().zip(full) {
-            assert!(list.truncated && list.solutions.len() == 10);
-            check_part(list, full);
-        }
-    }
-    let far = [
-        CubieCube::random(&mut Rng(3)),
-        CubieCube::random(&mut Rng(4)),
-    ];
-    let limit = std::time::Duration::from_millis(100);
-    for engine in lists(&solver, &far, &Options::plus(0).with_time_limit(limit)) {
-        for list in engine {
-            assert_eq!(list.stopped, Some(Stopped::Time));
-        }
-    }
-    for wait in [0, 20, 100] {
-        let cancel = std::sync::atomic::AtomicBool::new(wait == 0);
-        let options = Options::plus(0).with_cancel(&cancel);
-        let reported = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
-            let get = |i: usize| far.get(i).copied();
-            let done = |i: usize, list: Solutions, _, _| {
-                assert_eq!(list.stopped, Some(Stopped::Cancelled));
-                reported.lock().unwrap().push(i);
-            };
-            share::all_solutions(&solver, &get, 3, 4, 2, &options, &done).unwrap();
-        });
-        let mut reported = reported.into_inner().unwrap();
-        reported.sort_unstable();
-        // (Every cube that was started, once.)
-        assert!(
-            reported == [0, 1] || (wait < 100 && reported.len() < 2),
-            "{reported:?}"
-        );
-    }
-}
-
-/// `list` holds every solution of `full` up to its `complete_length`, and
-/// only solutions of `full`.
-fn check_part(list: &Solutions, full: &Solutions) {
-    let complete = usize::from(list.complete_length);
-    let short = |list: &Solutions| -> Vec<Vec<u8>> {
-        let within = |moves: &&Vec<u8>| moves.len() <= complete;
-        list.solutions.iter().filter(within).cloned().collect()
-    };
-    assert_eq!(short(list), short(full));
-    assert!(list
-        .solutions
-        .iter()
-        .all(|moves| full.solutions.contains(moves)));
+    check_lists_can_be_stopped(&solver_on_own_tables(Metric::Cw), &cubes, 16);
 }
