@@ -381,7 +381,7 @@ impl Classes {
 
 /// How many moves `steps` lead from the solved cube to some cube of each of
 /// the `values` values of `index`: a BFS that expands one cube per value (the
-/// values that a step leads to must depend on the cube's value alone).
+/// set of values one step further must be the same for all cubes of a value).
 ///
 /// # Errors
 /// If some value is not reached (a bug in the cube model; `what` names them).

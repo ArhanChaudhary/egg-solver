@@ -49,7 +49,6 @@ pub const N_COCSEP: usize = N_CO * N_CSEP;
 pub const N_CLASSES: usize = 3393;
 /// msplit values.
 pub const N_MSPLIT: usize = 70;
-
 /// eslot slots (495 used).
 pub const N_SLOTS: usize = 512;
 
