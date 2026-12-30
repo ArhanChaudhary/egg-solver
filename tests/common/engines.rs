@@ -298,6 +298,7 @@ pub fn check_full_lists(
     max_length: u8,
     truth: &[Vec<Vec<u8>>],
 ) {
+    assert_eq!(cubes.len(), truth.len());
     let metric = solver.metric();
     for &engine in engines {
         let lists = lists(engine, solver, cubes, &Options::max_length(max_length));
