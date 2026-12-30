@@ -70,8 +70,8 @@
 //! does not change how the search for one solution compiles.
 
 use super::{
-    extend_jobs, job_key, key_index, max_target, moves_after, sort_by_keys, target_step, Job, Lane,
-    Node, Phase, Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
+    extend_jobs, job_key, key_index, max_target, moves_after, quantize, sort_by_keys, target_step,
+    Job, Lane, Node, Phase, Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
@@ -210,7 +210,7 @@ struct Inner {
     runs: Vec<u64>,
     /// Split iterations: leads with codes above it run first.
     lead_threshold: u8,
-    /// A job's bound is tight (`super::tight`) if it is at least the
+    /// A job's bound is tight (`solver::tight`) if it is at least the
     /// remaining depth less this: 0 in HTM, 1 in QTM.
     tight_slack: u8,
     /// The tags (`lead_tag`) of the leads that this iteration's build reads
@@ -1673,7 +1673,7 @@ fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
     };
     let (stat16, stat17) = (high(16), high(17));
     let best = low_best.max(stat16).max(stat17);
-    let code = super::quantize(best);
+    let code = quantize(best);
     if code == 0 {
         return 0;
     }
@@ -1698,7 +1698,7 @@ fn lead_of(child_stats: &[f32; 18], children: u32, tag: u32) -> u32 {
         }
     });
     let best = weighted.iter().copied().fold(0.0, f32::max);
-    let code = super::quantize(best);
+    let code = quantize(best);
     if code == 0 {
         return 0;
     }
@@ -2025,7 +2025,7 @@ fn plan_leads(inner: &mut Inner, first: bool, record: bool, sorted_in_stages: bo
     }
 }
 
-/// Whether a bound of `job` is tight (`super::tight`) in iteration
+/// Whether a bound of `job` is tight (`solver::tight`) in iteration
 /// `target`, a bound being tight at `slack` below the remaining depth
 /// (`Inner::tight_slack`).
 #[inline(always)]
@@ -4888,7 +4888,7 @@ mod tests {
                 })
                 .collect();
             let best = weighted.iter().copied().fold(0f32, f32::max);
-            let code = super::super::quantize(best);
+            let code = quantize(best);
             let mut group = 0u32;
             for (mv, &stat) in weighted.iter().enumerate() {
                 if children >> mv & 1 != 0 && stat >= best * LEAD_SHARE {
