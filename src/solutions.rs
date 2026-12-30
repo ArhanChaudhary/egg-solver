@@ -157,9 +157,7 @@ impl<'a> Options<'a> {
         Options {
             plus: None,
             max_length: Some(max_length),
-            max_solutions: DEFAULT_MAX_SOLUTIONS,
-            time_limit: None,
-            cancel: None,
+            ..Options::all_optimal()
         }
     }
 
