@@ -3,5 +3,6 @@
 
 pub mod group;
 pub mod order;
+pub mod positions;
 pub mod set;
 pub mod word;
