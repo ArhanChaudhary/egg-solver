@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// The largest `k`: all flips (the last edge's follows from the others).
 pub const MAX_K: u32 = 11;
+/// The largest `base`.
+pub const MAX_BASE: u8 = 200;
 const ROW_BYTES: usize = N_SLOTS / 4;
 
 /// See the module docs.
@@ -155,7 +157,7 @@ impl Table {
         threads: usize,
         mut progress: impl FnMut(u8),
     ) -> Result<Table, TableError> {
-        if k > MAX_K || base > 200 {
+        if k > MAX_K || base > MAX_BASE {
             return Err(TableError::Generate(format!(
                 "no table for k {k} and base {base}"
             )));
@@ -186,7 +188,7 @@ impl Table {
     }
 
     /// The table of `set` in `memory`.
-    fn new(set: &GeneratorSet, memory: Memory, k: u32, base: u8) -> Table {
+    pub(super) fn new(set: &GeneratorSet, memory: Memory, k: u32, base: u8) -> Table {
         let sides = Side::both(set);
         let halves = halves(set);
         Table {

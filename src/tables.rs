@@ -686,6 +686,31 @@ impl Memory {
         Ok(memory)
     }
 
+    /// The first `len` bytes of the file at `path`: mapped with
+    /// `LoadMode::Map`, else copied.
+    ///
+    /// # Errors
+    /// If the file cannot be read or there is not enough memory.
+    ///
+    /// # Safety
+    /// A mapped file must not be changed or truncated while the memory is used.
+    pub(crate) unsafe fn load(
+        path: &str,
+        len: usize,
+        mode: file::LoadMode,
+        prefault: bool,
+    ) -> Result<Memory, TableError> {
+        let io_error = file::io_error(path);
+        if mode == file::LoadMode::Map {
+            // SAFETY: the caller's contract.
+            return unsafe { Memory::map_read_only(path, len, prefault) }.map_err(io_error);
+        }
+        let memory = Memory::anonymous(len)?;
+        let table_file = std::fs::File::open(path).map_err(io_error)?;
+        read_parallel(&table_file, &memory, len).map_err(io_error)?;
+        Ok(memory)
+    }
+
     /// Fault every page of the mapping in, reading in parallel.
     ///
     /// # Errors
@@ -1296,15 +1321,8 @@ impl H48Table {
                 return Ok((H48Table { memory, meta }, report));
             }
         }
-        let memory = if report.mode == file::LoadMode::Map {
-            // SAFETY: the caller promises an immutable, untruncated file.
-            unsafe { Memory::map_read_only(path, len, options.prefault) }.map_err(io_error)?
-        } else {
-            let memory = Memory::anonymous(len)?;
-            let table_file = std::fs::File::open(path).map_err(io_error)?;
-            read_parallel(&table_file, &memory, len).map_err(io_error)?;
-            memory
-        };
+        // SAFETY: the caller promises an immutable, untruncated file.
+        let memory = unsafe { Memory::load(path, len, report.mode, options.prefault) }?;
         Ok((H48Table { memory, meta }, report))
     }
 

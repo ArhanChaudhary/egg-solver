@@ -28,9 +28,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 /// Size of the trailer at the end of a table file.
 pub const TRAILER_BYTES: u64 = 4096;
 /// `TRAILER_BYTES` as a length.
-pub(super) const TRAILER_LEN: usize = 4096;
+pub(crate) const TRAILER_LEN: usize = 4096;
 const _: () = assert!(TRAILER_LEN as u64 == TRAILER_BYTES);
-const MAGIC: &str = "egg-solver h48 table v1\n";
+pub(crate) const MAGIC: &str = "egg-solver h48 table v1\n";
 const LEGACY_MAGIC: &str = "cubeopt h48 table v1\n";
 /// The index layout of the tables this code reads and writes.
 pub const LAYOUT: &str = "h48";
@@ -180,6 +180,12 @@ pub enum TableError {
         found: usize,
         expected: usize,
     },
+    /// A table of generators, of other ones than those asked for.
+    #[error("the table is for the generators {table}, not {asked}")]
+    OtherGenerators { table: String, asked: String },
+    /// Generators whose text is too long for a table's trailer.
+    #[error("the generators are too long to be written into a table file")]
+    LongGenerators,
     /// Table generation asked for something out of range.
     #[error("table generation: {0}")]
     Generate(String),
@@ -283,15 +289,10 @@ impl Trailer {
     /// `MalformedTrailer` if the magic line is there but the rest is
     /// malformed.
     pub fn parse(bytes: &[u8]) -> Result<Option<Trailer>, TableError> {
-        let Some(rest) = bytes
-            .strip_prefix(MAGIC.as_bytes())
-            .or_else(|| bytes.strip_prefix(LEGACY_MAGIC.as_bytes()))
-        else {
+        let Some(text) = trailer_text(bytes)? else {
             return Ok(None);
         };
-        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
         let invalid = |what: &str| TableError::MalformedTrailer(what.to_string());
-        let text = std::str::from_utf8(&rest[..end]).map_err(|_| invalid("not text"))?;
         let (mut k, mut base, mut data_bytes) = (None, None, None);
         let (mut distribution, mut checksum) = (None, None);
         let (mut metric, mut codes) = (Metric::Htm, Codes::Min);
@@ -347,6 +348,25 @@ impl Trailer {
     }
 }
 
+/// The lines after the magic line of a trailer, or `None` if `bytes` does not
+/// start with one.
+///
+/// # Errors
+/// If they are not text.
+pub(crate) fn trailer_text(bytes: &[u8]) -> Result<Option<&str>, TableError> {
+    let Some(rest) = bytes
+        .strip_prefix(MAGIC.as_bytes())
+        .or_else(|| bytes.strip_prefix(LEGACY_MAGIC.as_bytes()))
+    else {
+        return Ok(None);
+    };
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    match std::str::from_utf8(&rest[..end]) {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => Err(TableError::MalformedTrailer("not text".to_string())),
+    }
+}
+
 /// Whether `path` is on a hugetlbfs mount (whose files are whole huge pages
 /// and can only be written through a mapping).
 #[must_use]
@@ -398,7 +418,18 @@ pub fn file_bytes(data_bytes: u64, hugetlbfs: bool) -> u64 {
 /// # Errors
 /// If the file cannot be read, or has a malformed trailer.
 pub fn read_trailer(path: &str) -> Result<Option<Trailer>, TableError> {
-    let read = || -> std::io::Result<Option<Vec<u8>>> {
+    match read_end(path)? {
+        Some(bytes) => Trailer::parse(&bytes),
+        None => Ok(None),
+    }
+}
+
+/// The last `TRAILER_BYTES` of the file at `path` (`None`: it has fewer).
+///
+/// # Errors
+/// If the file cannot be read.
+pub(crate) fn read_end(path: &str) -> Result<Option<Vec<u8>>, TableError> {
+    let read = || {
         let f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
         if len < TRAILER_BYTES {
@@ -409,10 +440,7 @@ pub fn read_trailer(path: &str) -> Result<Option<Trailer>, TableError> {
         (&f).read_exact(&mut buf)?;
         Ok(Some(buf))
     };
-    match read().map_err(io_error(path))? {
-        Some(buf) => Trailer::parse(&buf),
-        None => Ok(None),
-    }
+    read().map_err(io_error(path))
 }
 
 /// Write `trailer` into the last 4 KiB of an existing table file, then read
@@ -426,36 +454,8 @@ pub fn read_trailer(path: &str) -> Result<Option<Trailer>, TableError> {
 /// Nobody may truncate the file or access its trailer during this call. On
 /// hugetlbfs this function writes through a temporary shared mapping.
 pub unsafe fn write_trailer(path: &str, trailer: &Trailer) -> Result<(), TableError> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(io_error(path))?;
-    let len = f.metadata().map_err(io_error(path))?.len();
-    if trailer
-        .data_bytes
-        .checked_add(TRAILER_BYTES)
-        .is_none_or(|needed| len < needed)
-    {
-        return Err(TableError::NoRoom {
-            path: path.to_string(),
-            bytes: len,
-            data_bytes: trailer.data_bytes,
-        });
-    }
-    let bytes = trailer.to_bytes();
-    let write = || -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
-        if is_hugetlbfs(path) {
-            // SAFETY: nobody else accesses the trailer (the caller's
-            // contract), and it is past the data (checked above).
-            return unsafe { write_end_mapped(&f, len, &bytes) };
-        }
-        (&f).seek(SeekFrom::Start(len - TRAILER_BYTES))?;
-        (&f).write_all(&bytes)?;
-        f.sync_data()
-    };
-    write().map_err(io_error(path))?;
+    // SAFETY: the caller's contract.
+    unsafe { write_end(path, trailer.data_bytes, &trailer.to_bytes()) }?;
     match read_trailer(path)? {
         Some(t) if t == *trailer => Ok(()),
         read => Err(TableError::ReadBack {
@@ -464,6 +464,49 @@ pub unsafe fn write_trailer(path: &str, trailer: &Trailer) -> Result<(), TableEr
             wrote: Box::new(*trailer),
         }),
     }
+}
+
+/// Write a trailer (`TRAILER_BYTES`) at the end of a table file that begins
+/// with `data_bytes` of data.
+///
+/// # Errors
+/// If there is no room for it after the data, or it cannot be written.
+///
+/// # Safety
+/// As `write_trailer`.
+pub(crate) unsafe fn write_end(
+    path: &str,
+    data_bytes: u64,
+    trailer: &[u8],
+) -> Result<(), TableError> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io_error(path))?;
+    let len = f.metadata().map_err(io_error(path))?.len();
+    if data_bytes
+        .checked_add(TRAILER_BYTES)
+        .is_none_or(|needed| len < needed)
+    {
+        return Err(TableError::NoRoom {
+            path: path.to_string(),
+            bytes: len,
+            data_bytes,
+        });
+    }
+    let write = || -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if is_hugetlbfs(path) {
+            // SAFETY: nobody else accesses the trailer (the caller's
+            // contract), and it is past the data (checked above).
+            return unsafe { write_end_mapped(&f, len, trailer) };
+        }
+        (&f).seek(SeekFrom::Start(len - TRAILER_BYTES))?;
+        (&f).write_all(trailer)?;
+        f.sync_data()
+    };
+    write().map_err(io_error(path))
 }
 
 /// Write `bytes` (at most `TRAILER_BYTES`) at the end of `f`, a file of `len`
