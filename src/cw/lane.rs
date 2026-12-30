@@ -10,8 +10,8 @@
 
 use super::batch::{faces, Asked, Batch, Bounds, Lookup, GROUP};
 use super::{
-    allowed_after, choose_side, last_turn, solution, turn, turn_other, turned, twin_of_inverse,
-    Again, Last, NO_TURN,
+    allowed_after, barred_after, choose_side, last_turn, solution, turn, turn_other, turned,
+    twin_of_inverse, Again, Last, NO_TURN,
 };
 use crate::metric::Metric;
 use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
@@ -33,7 +33,10 @@ const SPLIT_REMAINING: u8 = 8;
 struct Node {
     /// The cube and its twin.
     cubes: [Cube; 2],
-    /// Faces (a bit each) whose turns the bounds allow, not searched yet.
+    /// Faces (a bit each) whose turns the bounds allow, and those of them not
+    /// searched yet: none before all bounds are read, as `barred_after` and
+    /// so another lane (`split`) needs all that passed.
+    passed: u8,
     open: u8,
     /// Moves left to the target.
     remaining: u8,
@@ -55,6 +58,7 @@ impl Node {
     fn new() -> Node {
         Node {
             cubes: [Cube::solved(); 2],
+            passed: 0,
             open: 0,
             remaining: 0,
             side: 0,
@@ -73,6 +77,7 @@ impl Node {
         let (side, faces) = choose_side(last, bounds, again, remaining);
         #[expect(clippy::cast_possible_truncation, reason = "0 or 1")]
         let side = side as u8;
+        self.passed = 0;
         self.open = 0;
         self.remaining = remaining;
         self.side = side;
@@ -361,7 +366,8 @@ impl Lane {
         self.outcome.stat += self.asked.turns * weight(left);
         if self.on_other_side {
             node.other_bounds = node.other_bounds.and(bounds);
-            node.open |= allowed;
+            node.passed |= allowed;
+            node.open = node.passed;
             self.open_nodes |= u64::from(node.open != 0) << depth;
             return false;
         }
@@ -375,10 +381,11 @@ impl Lane {
         } else {
             Bounds::NONE
         };
-        node.open = allowed & u8::from(again) << (face & 7);
-        self.open_nodes |= u64::from(node.open != 0) << depth;
-        let others = allowed ^ node.open;
+        node.passed = allowed & u8::from(again) << (face & 7);
+        let others = allowed ^ node.passed;
         if others == 0 {
+            node.open = node.passed;
+            self.open_nodes |= u64::from(node.open != 0) << depth;
             return false;
         }
         let cube = node.cubes[usize::from(node.side & 1) ^ 1];
@@ -429,7 +436,8 @@ impl Lane {
                 }
                 continue;
             }
-            let last = by_side(side, turned(node.last[side], face), node.last[1 - side]);
+            let moved = turned(node.last[side], face) | barred_after(face, node.passed);
+            let last = by_side(side, moved, node.last[1 - side]);
             let turns = child.enter(bounds, last, again, remaining);
             let cube = child.cubes[usize::from(child.side & 1)];
             self.depth = depth + 1;
@@ -453,5 +461,53 @@ impl Lane {
             sides[side].push(face);
         }
         solution(&sides[0], &sides[1])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cubie::{CubieCube, Rng};
+    use crate::pool::Lane as _;
+
+    /// A lane split after each visit: a piece holds all faces that passed at
+    /// its node, as they decide what is barred below.
+    #[test]
+    fn pieces_hold_all_faces_that_passed() {
+        let corners = crate::tables::Cocsep::generate_metric(Metric::Cw).unwrap();
+        let table = crate::tables::H48Table::zeroed(0, 14);
+        let solver = Solver::with_metric(&corners, &table, Metric::Cw).unwrap();
+        let mut rng = Rng(3);
+        let mut batch = Batch::default();
+        let mut made_again = 0;
+        for _ in 0..50 {
+            let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
+            let mut lane = Lane::new();
+            lane.start(&solver, Lane::sides(cube), &[], 15, None);
+            for _ in 0..400 {
+                Lane::read_lookups(&mut batch, &solver);
+                let visit = lane.visit(&solver, &mut batch);
+                Lane::make_lookups(&mut batch, &solver);
+                if !matches!(visit, Visit::Pending) {
+                    break;
+                }
+                let Some(node) = lane.split().and_then(|piece| piece.nodes.last().copied()) else {
+                    continue;
+                };
+                let (side, left) = (usize::from(node.side), node.remaining - 1);
+                let (_, asked) = choose_side(node.last, node.bounds, node.again, node.remaining);
+                let passed = faces(asked)
+                    .filter(|&face| {
+                        solver.lower_bound(turn(node.cubes[side], face)) <= left
+                            && solver.lower_bound(turn_other(node.cubes[1 - side], face)) <= left
+                    })
+                    .fold(0, |set, face| set | 1 << face);
+                assert_eq!(node.passed, passed);
+                assert_eq!(node.open & !node.passed, 0);
+                let again = node.again.side == node.side && passed >> node.again.face & 1 == 1;
+                made_again += u32::from(again);
+            }
+        }
+        assert!(made_again > 100, "{made_again}");
     }
 }

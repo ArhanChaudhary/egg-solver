@@ -15,7 +15,8 @@
 //!   After a turn of a face on one side, the other side's cube is preceded by
 //!   a clockwise turn of the opposite face.
 //! * A move is not undone by one move but by three: a child may be further
-//!   from solved than its parent, and no child prunes its siblings.
+//!   from solved than its parent, and one that is too far from solved rules
+//!   out little else (`barred_after`).
 //!
 //! What stays: a half turn keeps the table coset of the side that is not
 //! moved. So two turns of a face in a row leave that side's bound as it was
@@ -74,15 +75,17 @@ const OTHER_SIDE: [Move; 8] = [
 ];
 
 /// The turns a side ends with: `NO_TURN`, or `4 * face + count` for `count`
-/// (1 to 3) turns of `face` in a row.
+/// (1 to 3) turns of `face` in a row, and `BARRED` if the other face of its
+/// axis may not follow (`barred_after`).
 type Last = u8;
 const NO_TURN: Last = 4 * NO_FACE;
+const BARRED: Last = 32;
 
 /// `Last` after one more turn, of `face`.
 #[inline(always)]
 const fn turned(last: Last, face: usize) -> Last {
-    if (last >> 2) as usize == face {
-        last + 1
+    if (last >> 2 & 7) as usize == face {
+        (last & !BARRED) + 1
     } else {
         #[expect(clippy::cast_possible_truncation, reason = "a face")]
         let first = 4 * face as u8 + 1;
@@ -90,20 +93,34 @@ const fn turned(last: Last, face: usize) -> Last {
     }
 }
 
+/// `BARRED` after a turn of `face`, one of those that the bounds let turn at
+/// a node (`passed`), if it is the first face of its axis and the second one
+/// did not pass. (`U D` is `D U`: a cube too far from solved after `D` is so
+/// after `U D` too, with one move less.) This holds after more turns of
+/// `face`, and whatever the other side turns.
+#[inline(always)]
+const fn barred_after(face: usize, passed: u8) -> Last {
+    // (For a second face: itself, which passed.)
+    (!passed >> (face & 7 | 1) & 1) * BARRED
+}
+
 /// The faces (a bit each) that may turn after a `Last`, and their number in
 /// the high byte: not a face a fourth time in a row, and after the second
 /// face of an axis (D, L, B) not the first one, as the two orders are the
 /// same.
-static ALLOWED_AFTER: [u16; 32] = {
-    let mut allowed = [0x3Fu16; 32];
+static ALLOWED_AFTER: [u16; 64] = {
+    let mut allowed = [0x3Fu16; 64];
     let mut last = 0;
-    while last < 32 {
-        let (face, count) = (last / 4, last % 4);
+    while last < 64 {
+        let (face, count) = (last / 4 % 8, last % 4);
         if face < FACES && count == 3 {
             allowed[last] &= !(1 << face);
         }
         if face < FACES && face % 2 == 1 {
             allowed[last] &= !(1 << (face - 1));
+        }
+        if face < FACES && last >= BARRED as usize {
+            allowed[last] &= !(1 << (face | 1));
         }
         #[expect(clippy::cast_possible_truncation, reason = "at most 6")]
         let n = allowed[last].count_ones() as u16;
@@ -116,7 +133,7 @@ static ALLOWED_AFTER: [u16; 32] = {
 /// The faces that may turn after a `Last`, a bit each.
 #[inline(always)]
 fn allowed_after(last: Last) -> u8 {
-    ALLOWED_AFTER[usize::from(last & 31)].to_le_bytes()[0]
+    ALLOWED_AFTER[usize::from(last & 63)].to_le_bytes()[0]
 }
 
 /// `cube` after a clockwise turn of `face`.
@@ -162,7 +179,7 @@ impl Again {
 /// (In whole words and without branches: the choice is unpredictable.)
 #[inline(always)]
 fn choose_side(last: [Last; 2], bounds: [u8; 2], again: Again, remaining: u8) -> (usize, u8) {
-    let [cube, twin] = last.map(|last| u32::from(ALLOWED_AFTER[usize::from(last & 31)]));
+    let [cube, twin] = last.map(|last| u32::from(ALLOWED_AFTER[usize::from(last & 63)]));
     let bit = 16 * u32::from(again.side & 1) + u32::from(again.face & 7);
     let mut allowed = cube | twin << 16;
     let ruled_out = allowed >> bit & u32::from(again.bound >= remaining);
@@ -242,11 +259,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn second_faces_are_barred_after_the_first() {
+        for (face, passed, barred) in [
+            (0, 0b11_1101, true),
+            (0, 0b00_0011, false),
+            (1, 0b11_1110, false),
+            (4, 0b01_0000, true),
+            (5, 0b10_0000, false),
+        ] {
+            let bar = barred_after(face, passed);
+            assert_eq!(bar, if barred { BARRED } else { 0 }, "{face}");
+            for count in 1..4 {
+                let last = 4 * u8::try_from(face).unwrap() + count;
+                let ruled_out = allowed_after(last) & !allowed_after(last + bar);
+                assert_eq!(ruled_out, if barred { 2 << face } else { 0 });
+                if count < 3 {
+                    assert_eq!(turned(last + bar, face), last + 1);
+                }
+            }
+        }
+    }
+
     /// `choose_side` against its definition.
     #[test]
     fn side_with_fewer_turns_or_larger_bound() {
         let lasts: Vec<Last> = (0..FACES)
             .flat_map(|face| (1..4).map(move |count| 4 * u8::try_from(face).unwrap() + count))
+            .flat_map(|last| [last, last + BARRED])
             .chain([NO_TURN])
             .collect();
         let mut rng = Rng(8);
