@@ -64,6 +64,12 @@ pub(crate) trait Lane: Sized {
     const JOB_LEN: usize;
     /// A part of a lane's search for another lane.
     type Piece: Send;
+    /// Lanes visited one after the other, whose lookups are made together
+    /// after that (`make_lookups`) and read together before the next visits
+    /// (`read_lookups`), each in a loop without branches.
+    const GROUP: usize;
+    /// The lookups of a group. (`()`: lanes that make their own.)
+    type Batch: Default;
 
     fn new() -> Self;
 
@@ -91,8 +97,14 @@ pub(crate) trait Lane: Sized {
         bounds: Option<[u8; 2]>,
     );
 
+    /// Read the lookups that a group made in its last round.
+    fn read_lookups(batch: &mut Self::Batch, solver: &Solver);
+
     /// Search on to the next lookups.
-    fn visit(&mut self, solver: &Solver) -> Visit;
+    fn visit(&mut self, solver: &Solver, batch: &mut Self::Batch) -> Visit;
+
+    /// Make the lookups that the lanes of a group asked for.
+    fn make_lookups(batch: &mut Self::Batch, solver: &Solver);
 
     fn outcome(&mut self) -> &mut Outcome;
 
@@ -290,6 +302,9 @@ impl<L: Lane> Shared<L> {
                     lane: L::new(),
                 })
                 .collect(),
+            batches: (0..lanes.max(1).div_ceil(L::GROUP))
+                .map(|_| L::Batch::default())
+                .collect(),
             busy: 0,
             current: None,
             claimed: 0..0,
@@ -350,6 +365,8 @@ struct Worker<'w, 'a, 'o, L: Lane> {
     source: Source<'w>,
     output: Output<'o>,
     lanes: Vec<Slot<L>>,
+    /// One per `Lane::GROUP` lanes.
+    batches: Vec<L::Batch>,
     /// Lanes on a job.
     busy: usize,
     /// The iteration that this thread is on, and its jobs claimed here and
@@ -391,20 +408,25 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
             self.drop_ended();
         }
         let mut idle = false;
-        for i in 0..self.lanes.len() {
-            let slot = &mut self.lanes[i];
-            if slot.task.is_none() {
-                idle = true;
-                continue;
-            }
-            match slot.lane.visit(self.solver) {
-                Visit::Pending => {}
-                Visit::Found => self.found(i),
-                Visit::Done => {
-                    self.finish(i);
-                    self.refill(i);
+        for group in 0..self.batches.len() {
+            let first = group * L::GROUP;
+            L::read_lookups(&mut self.batches[group], self.solver);
+            for i in first..self.lanes.len().min(first + L::GROUP) {
+                let slot = &mut self.lanes[i];
+                if slot.task.is_none() {
+                    idle = true;
+                    continue;
+                }
+                match slot.lane.visit(self.solver, &mut self.batches[group]) {
+                    Visit::Pending => {}
+                    Visit::Found => self.found(i),
+                    Visit::Done => {
+                        self.finish(i);
+                        self.refill(i);
+                    }
                 }
             }
+            L::make_lookups(&mut self.batches[group], self.solver);
         }
         if idle {
             self.fill();

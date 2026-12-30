@@ -137,6 +137,8 @@ fn last_of(job: &[u8]) -> Last {
 impl pool::Lane for Lane {
     const JOB_LEN: usize = 6;
     type Piece = Piece;
+    const GROUP: usize = 64;
+    type Batch = ();
 
     fn sides(cube: Cube) -> [Cube; 2] {
         [cube, twin_of_inverse(cube.inverse())]
@@ -201,9 +203,15 @@ impl pool::Lane for Lane {
         }
     }
 
+    #[inline(always)]
+    fn read_lookups((): &mut (), _: &Solver) {}
+
+    #[inline(always)]
+    fn make_lookups((): &mut (), _: &Solver) {}
+
     /// Search on to the next lookups.
     #[inline(always)]
-    fn visit(&mut self, solver: &Solver) -> Visit {
+    fn visit(&mut self, solver: &Solver, (): &mut ()) -> Visit {
         if self.at_root {
             if let Some(result) = self.enter_root(solver) {
                 return result;
