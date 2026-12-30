@@ -79,8 +79,8 @@
 //! comments at each optimization give its own measured gain.
 
 use super::{
-    job_key, max_target, moves_after, target_step, Job, Lane, Node, Phase, Step, KEY_DROPPED, MAXD,
-    MAX_JOB_LEN,
+    job_key, key_index, max_target, moves_after, sort_by_keys, target_step, Job, Lane, Node, Phase,
+    Step, KEY_SHIFT, MAXD, MAX_JOB_LEN,
 };
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
@@ -330,7 +330,7 @@ impl Bufs {
     /// The buffers of staged builds (`Pool::bufs`), touched (`touched`).
     fn sized() -> Bufs {
         Bufs {
-            out: touched(JOBS_CAP, EMPTY_JOB),
+            out: touched(JOBS_CAP, Job::root(0, 0)),
             keys: touched(MAX_JOBS, 0),
             keys_tmp: touched(MAX_JOBS, 0),
             key_buckets: touched(MAX_JOBS, 0),
@@ -354,7 +354,7 @@ impl Bufs {
     /// 48-thread pool took 0.73 ms instead of 0.42 ms more to start.
     fn own() -> Bufs {
         Bufs {
-            out: touched(JOBS_CAP, EMPTY_JOB),
+            out: touched(JOBS_CAP, Job::root(0, 0)),
             key_buckets: touched(MAX_JOBS, 0),
             ..Bufs::default()
         }
@@ -380,16 +380,6 @@ fn touched<T: Clone>(capacity: usize, value: T) -> Vec<T> {
     }
     v
 }
-
-/// A job slot's value before it is written.
-const EMPTY_JOB: Job = Job {
-    moves: [0; 4],
-    len: 0,
-    cost: 0,
-    normal_bound: 0,
-    inverse_bound: 0,
-    stat: 0.0,
-};
 
 /// Touched buffers made for each of the first threads of a pool when it
 /// starts (`Pool::run`), so that the first cubes find them in `Pool::spare`
@@ -639,7 +629,7 @@ unsafe impl Sync for CubeCtx {}
 impl Inner {
     /// An iteration's buffers at full size, touched (`touched`).
     fn touched() -> Inner {
-        let mut inner = Inner::new(touched(JOBS_CAP, EMPTY_JOB), 0);
+        let mut inner = Inner::new(touched(JOBS_CAP, Job::root(0, 0)), 0);
         inner.stats.reserve_exact(MAX_JOBS);
         if !cfg!(miri) {
             inner.stats.resize_with(MAX_JOBS, || AtomicU32::new(0));
@@ -1376,14 +1366,8 @@ impl<const QTM: bool, const ALL: bool> SharedLane<QTM, ALL> {
     fn new() -> Self {
         let mut lane = Lane::new();
         lane.shared = true;
-        lane.jobs.push(Job {
-            moves: [0; 4],
-            len: 0,
-            cost: 0,
-            normal_bound: 0,
-            inverse_bound: 0,
-            stat: 0.0,
-        });
+        // (The slot of its job.)
+        lane.jobs.push(Job::root(0, 0));
         SharedLane {
             lane,
             slot: NO_SLOT,
@@ -1921,42 +1905,14 @@ fn count_kept(prefix: &mut [u8; 4], len: usize, moves: usize, filter: &SymFilter
     count
 }
 
-/// Sort `jobs` for iteration `target` with `bufs` (an LSD radix sort
-/// of the keys of `sort_key`, then a gather); returns the number of
+/// Sort `jobs` for iteration `target` by `sort_key`; returns the number of
 /// feasible jobs.
-#[expect(clippy::cast_possible_truncation, reason = "11-bit digits")]
 fn sort_serial(jobs: &mut Vec<Job>, bufs: &mut Bufs, target: u8) -> usize {
-    let n = jobs.len();
-    let (keys, keys_tmp) = (&mut bufs.keys, &mut bufs.keys_tmp);
+    let keys = &mut bufs.keys;
     keys.clear();
-    keys.extend((0..n).map(|i| sort_key(jobs, &[], false, target, i)));
-    keys_tmp.clear();
-    keys_tmp.resize(n, 0);
-    // (The indices, in the low bits, are in order.)
-    for (shift, bits) in [(KEY_SHIFT + KEY_DROPPED, 11u32), (KEY_SHIFT + 22, 11)] {
-        let mask = (1u64 << bits) - 1;
-        let mut counts = [0u32; 2048];
-        for &key in keys.iter() {
-            counts[((key >> shift) & mask) as usize] += 1;
-        }
-        if counts.iter().any(|&count| count as usize == n) {
-            continue; // all keys share this digit
-        }
-        let mut sum = 0;
-        for count in &mut counts {
-            (*count, sum) = (sum, sum + *count);
-        }
-        for &key in keys.iter() {
-            let digit = ((key >> shift) & mask) as usize;
-            keys_tmp[counts[digit] as usize] = key;
-            counts[digit] += 1;
-        }
-        std::mem::swap(keys, keys_tmp);
-    }
-    bufs.out.clear();
-    bufs.out
-        .extend(keys.iter().map(|&key| jobs[key_index(key)]));
-    std::mem::swap(jobs, &mut bufs.out);
+    keys.extend((0..jobs.len()).map(|i| sort_key(jobs, &[], false, target, i)));
+    // SAFETY: a key per job, with its index.
+    unsafe { sort_by_keys(jobs, &mut bufs.out, keys, &mut bufs.keys_tmp) };
     keys.partition_point(|&key| key >> 63 == 0)
 }
 
@@ -2013,13 +1969,6 @@ fn sort_key(jobs: &[Job], stats: &[AtomicU32], from_atomics: bool, target: u8, i
     let infeasible = u32::from(job.normal_bound.max(job.inverse_bound)) + u32::from(job.cost)
         > u32::from(target);
     u64::from(infeasible) << 63 | u64::from(!job_key(job, stat)) << KEY_SHIFT | i as u64
-}
-
-const KEY_SHIFT: u32 = 31;
-
-#[inline(always)]
-fn key_index(k: u64) -> usize {
-    (k & ((1 << KEY_SHIFT) - 1)) as usize
 }
 
 /// Splitters of the buckets and buffers of a parallel sort; returns the
@@ -3853,11 +3802,7 @@ where
         };
         let filter = Self::filter_all(solver, root);
         let mut list = Collector::new(solver.metric(), &mode.options, filter);
-        let first_target = if QTM {
-            solver.first_target(root, bounds.0, bounds.1)
-        } else {
-            bounds.0.max(bounds.1).max(1)
-        };
+        let first_target = solver.first_target(root, bounds.0, bounds.1);
         list.start(first_target);
         if first_target > list.limit() {
             pool.active.fetch_sub(1, AcqRel);
@@ -3880,10 +3825,6 @@ where
     }
 
     /// Start a fresh cube in lane `li`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one cube's start, with the all-solutions cases in place"
-    )]
     fn fresh(&mut self, li: usize) -> bool {
         let pool = self.pool;
         let solver = self.solver;
@@ -3929,11 +3870,7 @@ where
             }
             let spare = pool.spare.lock().pop();
             let mut inner = spare.unwrap_or_else(Inner::touched);
-            inner.target = if QTM {
-                solver.first_target(root, bound, bound_inverse)
-            } else {
-                bound.max(bound_inverse).max(1)
-            };
+            inner.target = solver.first_target(root, bound, bound_inverse);
             inner.tag_base = u32::try_from(index % 64).unwrap_or(0) * 4;
             let ctx = Arc::new(CubeCtx {
                 index,
@@ -3967,14 +3904,7 @@ where
                 // SAFETY: nobody else knows the cube yet.
                 let inner = unsafe { &mut *ctx.inner.get() };
                 inner.jobs.clear();
-                inner.jobs.push(Job {
-                    moves: [0; 4],
-                    len: 0,
-                    cost: 0,
-                    normal_bound: bound,
-                    inverse_bound: bound_inverse,
-                    stat: 0.0,
-                });
+                inner.jobs.push(Job::root(bound, bound_inverse));
                 inner.stats.clear();
                 inner.build_started = started;
                 inner.extended = started;
