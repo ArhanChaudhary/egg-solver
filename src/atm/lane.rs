@@ -12,12 +12,11 @@ use super::moves::{
     apply, axis_moves, premove_inverse, ALL_MOVES, AXES, AXIS_MOVES, AXIS_OF, CLASSES, CLASS_MOVES,
     N_MOVES, PER_AXIS,
 };
-use super::{choose_side, last_move, solution, CLASS_MOVE, NORMAL, NO_AXIS};
+use super::{choose_side, last_move, solution, ALLOWED_AFTER, CLASS_MOVE, NORMAL, NO_AXIS};
+use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
 use crate::simd::Cube;
-use crate::solver::{Solver, Stats, MAX_TARGET};
-
-/// Moves of the longest jobs.
-pub(super) const MAX_JOB_LEN: usize = 3;
+use crate::solver::{Solver, MAX_TARGET};
+use crate::symstart::SymFilter;
 
 /// The deepest a lane's stack gets (a node with one move left is searched
 /// on the spot).
@@ -121,28 +120,16 @@ const NO_LOOKUP: Lookup = Lookup {
     asked: Asked::Nothing,
 };
 
-/// What a visit came to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Visit {
-    /// Lookups are pending.
-    Pending,
-    /// `Lane::solution` is a solution of the target's length. (Visiting the
-    /// lane again goes on with the search.)
-    Found,
-    /// The job is done.
-    Done,
-}
-
 /// A part of a lane's search for another lane: the path to a node, whose
 /// `open` moves are the part.
-pub(super) struct Piece {
+pub(crate) struct Piece {
     nodes: Vec<Node>,
     prefix: [u8; MAX_JOB_LEN],
     prefix_len: u8,
 }
 
 /// See the module docs.
-pub(super) struct Lane {
+pub(crate) struct Lane {
     /// One per axis (at the root of a job: one per side).
     lookups: [Lookup; AXES],
     depth: usize,
@@ -151,13 +138,8 @@ pub(super) struct Lane {
     /// The job's moves (on the cube).
     prefix: [u8; MAX_JOB_LEN],
     prefix_len: u8,
-    /// The bounds of the job's root, once looked up.
-    pub(super) root_bounds: Option<[u8; 2]>,
-    /// The job's statistic (`weight`).
-    pub(super) stat: u64,
-    pub(super) stats: Stats,
-    /// See `Visit::Found`.
-    pub(super) solution: Vec<u8>,
+    /// (The statistic: `weight`.)
+    outcome: Outcome,
     nodes: [Node; MAX_NODES],
 }
 
@@ -168,8 +150,28 @@ fn weight(value: u8) -> u64 {
     1 << (4 * (14 - u32::from(value.clamp(3, 14))))
 }
 
-impl Lane {
-    pub(super) fn new() -> Lane {
+impl pool::Lane for Lane {
+    const JOB_LEN: usize = 3;
+    type Piece = Piece;
+
+    fn sides(cube: Cube) -> [Cube; 2] {
+        [cube, cube.inverse()]
+    }
+
+    fn turn_other(cube: Cube, mv: u8) -> Cube {
+        premove_inverse(cube, mv.into())
+    }
+
+    fn moves_after(job: &[u8]) -> u64 {
+        let axis = job.last().map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
+        ALLOWED_AFTER[usize::from(axis)]
+    }
+
+    fn keep(filter: &SymFilter, job: &[u8]) -> bool {
+        filter.keep_axis_turns(job)
+    }
+
+    fn new() -> Lane {
         let solved = [Cube::solved(); 2];
         Lane {
             lookups: [NO_LOOKUP; AXES],
@@ -177,10 +179,7 @@ impl Lane {
             at_root: false,
             prefix: [0; MAX_JOB_LEN],
             prefix_len: 0,
-            root_bounds: None,
-            stat: 0,
-            stats: Stats::default(),
-            solution: Vec::new(),
+            outcome: Outcome::default(),
             nodes: [Node::new(solved, [0; 2], [NO_AXIS; 2], 1, 0); MAX_NODES],
         }
     }
@@ -188,7 +187,7 @@ impl Lane {
     /// Start the job `prefix` of the cube `root` (with its inverse) for
     /// solutions of `target` moves in all. `bounds`: those of the job's
     /// root, if known. (The job is searched from the next visit on.)
-    pub(super) fn start(
+    fn start(
         &mut self,
         solver: &Solver,
         root: [Cube; 2],
@@ -206,25 +205,25 @@ impl Lane {
         let last = prefix
             .last()
             .map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
-        self.stat = 0;
+        self.outcome.stat = 0;
         self.depth = 0;
         self.lookups = [NO_LOOKUP; AXES];
         let remaining = target.saturating_sub(self.prefix_len);
         let known = bounds.unwrap_or([0; 2]);
         self.nodes[0] = Node::new(cubes, known, [last, NO_AXIS], remaining, 0);
-        self.root_bounds = bounds;
+        self.outcome.root_bounds = bounds;
         self.at_root = bounds.is_none();
         if self.at_root {
             for (lookup, cube) in self.lookups.iter_mut().zip(cubes) {
                 *lookup = prefetched(solver, cube, Asked::Nothing);
             }
-            self.stats.lookups += 2;
+            self.outcome.stats.lookups += 2;
         }
     }
 
     /// Search on to the next lookups.
     #[inline(always)]
-    pub(super) fn visit(&mut self, solver: &Solver) -> Visit {
+    fn visit(&mut self, solver: &Solver) -> Visit {
         if self.at_root {
             if let Some(result) = self.enter_root(solver) {
                 return result;
@@ -243,13 +242,69 @@ impl Lane {
         }
     }
 
+    #[inline(always)]
+    fn outcome(&mut self) -> &mut Outcome {
+        &mut self.outcome
+    }
+
+    /// Split off part of the search for another lane: half of the open moves
+    /// of the first node of the path that has any, or all of them if the
+    /// path goes on below it.
+    fn split(&mut self) -> Option<Piece> {
+        if self.at_root {
+            return None;
+        }
+        let depth = self.depth;
+        let i = self.nodes[..=depth]
+            .iter()
+            .position(|node| node.open != 0)?;
+        let node = &mut self.nodes[i];
+        let busy = i < depth || node.todo != 0;
+        if node.remaining < SPLIT_REMAINING || (!busy && node.open.is_power_of_two()) {
+            return None;
+        }
+        let mut given = node.open;
+        for _ in 0..node.open.count_ones() / 2 {
+            given &= given - 1;
+        }
+        node.open &= !given;
+        let mut nodes = self.nodes[..=i].to_vec();
+        for node in &mut nodes {
+            (node.open, node.todo) = (0, 0);
+        }
+        if let Some(node) = nodes.last_mut() {
+            node.open = given;
+        }
+        Some(Piece {
+            nodes,
+            prefix: self.prefix,
+            prefix_len: self.prefix_len,
+        })
+    }
+
+    /// Go on with a piece of another lane.
+    fn start_piece(&mut self, piece: &Piece) {
+        for (to, node) in self.nodes.iter_mut().zip(&piece.nodes) {
+            *to = *node;
+        }
+        self.depth = piece.nodes.len().saturating_sub(1);
+        self.prefix = piece.prefix;
+        self.prefix_len = piece.prefix_len;
+        self.lookups = [NO_LOOKUP; AXES];
+        self.at_root = false;
+        self.outcome.root_bounds = None;
+        self.outcome.stat = 0;
+    }
+}
+
+impl Lane {
     /// The job's root is looked up. `Some` if the job ends there.
     fn enter_root(&mut self, solver: &Solver) -> Option<Visit> {
         self.at_root = false;
         let [normal, inverse, _] = self.lookups;
         let bounds = [normal, inverse].map(|x| solver.value(x.index, x.corner_bound));
         self.lookups = [NO_LOOKUP; AXES];
-        self.root_bounds = Some(bounds);
+        self.outcome.root_bounds = Some(bounds);
         let root = &mut self.nodes[0];
         if bounds[0].max(bounds[1]) > root.remaining || root.cubes[NORMAL].is_solved() {
             return Some(Visit::Done);
@@ -274,7 +329,7 @@ impl Lane {
                 continue;
             }
             let value = solver.value(lookup.index, lookup.corner_bound);
-            self.stat += weight(value);
+            self.outcome.stat += weight(value);
             if let Asked::Class(class) = lookup.asked {
                 node.classes &= !(1 << (CLASS_BITS * axis + usize::from(class & 3)));
             }
@@ -287,11 +342,11 @@ impl Lane {
                     node.todo &= !moves;
                     node.open |= moves;
                     node.moved_bounds[usize::from(mv)] = value;
-                    self.stats.nodes += 1;
+                    self.outcome.stats.nodes += 1;
                 }
                 _ => {
                     node.todo &= !moves;
-                    self.stats.nodes += u64::from(moves.count_ones());
+                    self.outcome.stats.nodes += u64::from(moves.count_ones());
                 }
             }
             node.note(axis, value);
@@ -325,7 +380,7 @@ impl Lane {
                 let mv = PER_AXIS * axis + CLASS_MOVE[usize::from(class & 3)];
                 prefetched(solver, premove_inverse(other, mv), Asked::Class(class))
             };
-            self.stats.lookups += 1;
+            self.outcome.stats.lookups += 1;
         }
         true
     }
@@ -373,7 +428,7 @@ impl Lane {
             }
             if remaining == 1 {
                 if let Some(end) = last_move(cubes[NORMAL], last) {
-                    self.solution = self.path(self.depth + 1, &[(side, mv), (NORMAL, end)]);
+                    self.outcome.solution = self.path(self.depth + 1, &[(side, mv), (NORMAL, end)]);
                     return Some(Visit::Found);
                 }
                 continue;
@@ -389,7 +444,7 @@ impl Lane {
     fn finish_path(&mut self, cube: Cube, last: [u8; 2]) -> Visit {
         match last_move(cube, last) {
             Some(end) => {
-                self.solution = self.path(1, &[(NORMAL, end)]);
+                self.outcome.solution = self.path(1, &[(NORMAL, end)]);
                 Visit::Found
             }
             None => Visit::Done,
@@ -413,55 +468,6 @@ impl Lane {
         }
         let [normal, inverse] = sides;
         solution(&normal, &inverse)
-    }
-
-    /// Split off part of the search for another lane: half of the open moves
-    /// of the first node of the path that has any, or all of them if the
-    /// path goes on below it.
-    pub(super) fn split(&mut self) -> Option<Piece> {
-        if self.at_root {
-            return None;
-        }
-        let depth = self.depth;
-        let i = self.nodes[..=depth]
-            .iter()
-            .position(|node| node.open != 0)?;
-        let node = &mut self.nodes[i];
-        let busy = i < depth || node.todo != 0;
-        if node.remaining < SPLIT_REMAINING || (!busy && node.open.is_power_of_two()) {
-            return None;
-        }
-        let mut given = node.open;
-        for _ in 0..node.open.count_ones() / 2 {
-            given &= given - 1;
-        }
-        node.open &= !given;
-        let mut nodes = self.nodes[..=i].to_vec();
-        for node in &mut nodes {
-            (node.open, node.todo) = (0, 0);
-        }
-        if let Some(node) = nodes.last_mut() {
-            node.open = given;
-        }
-        Some(Piece {
-            nodes,
-            prefix: self.prefix,
-            prefix_len: self.prefix_len,
-        })
-    }
-
-    /// Go on with a piece of another lane.
-    pub(super) fn start_piece(&mut self, piece: &Piece) {
-        for (to, node) in self.nodes.iter_mut().zip(&piece.nodes) {
-            *to = *node;
-        }
-        self.depth = piece.nodes.len().saturating_sub(1);
-        self.prefix = piece.prefix;
-        self.prefix_len = piece.prefix_len;
-        self.lookups = [NO_LOOKUP; AXES];
-        self.at_root = false;
-        self.root_bounds = None;
-        self.stat = 0;
     }
 }
 

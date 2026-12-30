@@ -1,5 +1,5 @@
-//! The threads of the ATM search: a set of cubes, whose jobs all threads
-//! share.
+//! The threads of the ATM search (`atm`): a set of cubes, whose jobs all
+//! threads share. The search itself is that of the lanes (`Lane`).
 //!
 //! A cube's search is a sequence of iterations, one per target length. An
 //! `Iteration` is a list of jobs (prefixes of the solution), claimed in
@@ -18,9 +18,6 @@
 //! listing their moves alone: a lane looks a job's root up when it starts
 //! it, so that this work is spread over the threads as well.
 
-use super::lane::{Lane, Piece, Visit, MAX_JOB_LEN};
-use super::moves::{premove_inverse, ALL_MOVES, AXIS_OF};
-use super::ALLOWED_AFTER;
 use crate::cubie::CubieCube;
 use crate::lanes::share::AllDone;
 use crate::simd::Cube;
@@ -32,6 +29,79 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+
+/// Room for the moves of a job.
+pub(crate) const MAX_JOB_LEN: usize = 6;
+
+/// What a lane's search of a job has come to.
+#[derive(Default)]
+pub(crate) struct Outcome {
+    /// The bounds of the job's root, once looked up.
+    pub(crate) root_bounds: Option<[u8; 2]>,
+    /// The job's statistic: larger, the closer to solved its nodes got.
+    pub(crate) stat: u64,
+    pub(crate) stats: Stats,
+    /// See `Visit::Found`.
+    pub(crate) solution: Vec<u8>,
+}
+
+/// What a visit to a lane came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Visit {
+    /// Lookups are pending.
+    Pending,
+    /// `Outcome::solution` is a solution of the target's length. (Visiting
+    /// the lane again goes on with the search.)
+    Found,
+    /// The job is done.
+    Done,
+}
+
+/// One lane of an interleaved search: the depth-first search of a job, a
+/// visit at a time.
+pub(crate) trait Lane: Sized {
+    /// Moves of the longest jobs (at most `MAX_JOB_LEN`).
+    const JOB_LEN: usize;
+    /// A part of a lane's search for another lane.
+    type Piece: Send;
+
+    fn new() -> Self;
+
+    /// The two sides of the search of `cube`, which are equally far from
+    /// solved.
+    fn sides(cube: Cube) -> [Cube; 2];
+
+    /// The second side after move `mv` on the first.
+    fn turn_other(cube: Cube, mv: u8) -> Cube;
+
+    /// The moves (a bit each) that may follow those of `job`.
+    fn moves_after(job: &[u8]) -> u64;
+
+    /// Whether `filter` keeps `job`.
+    fn keep(filter: &SymFilter, job: &[u8]) -> bool;
+
+    /// Start the job `prefix` of the cube `root` (both sides) for solutions
+    /// of `target` moves in all. `bounds`: those of the job's root, if known.
+    fn start(
+        &mut self,
+        solver: &Solver,
+        root: [Cube; 2],
+        prefix: &[u8],
+        target: u8,
+        bounds: Option<[u8; 2]>,
+    );
+
+    /// Search on to the next lookups.
+    fn visit(&mut self, solver: &Solver) -> Visit;
+
+    fn outcome(&mut self) -> &mut Outcome;
+
+    /// Split off part of the search for another lane, if it is worth it.
+    fn split(&mut self) -> Option<Self::Piece>;
+
+    /// Go on with a piece of another lane.
+    fn start_piece(&mut self, piece: &Self::Piece);
+}
 
 /// Most jobs claimed at once.
 const MAX_CHUNK: usize = 64;
@@ -49,7 +119,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy)]
 struct Job {
     moves: [u8; MAX_JOB_LEN],
-    /// Lower bounds of its root and the root's inverse: from the tables if
+    /// Lower bounds of the two sides of its root: from the tables if
     /// `looked_up`, else what its parent's say.
     bounds: [u8; 2],
     looked_up: bool,
@@ -112,7 +182,7 @@ impl Iteration {
 struct CubeSearch {
     index: usize,
     started: Instant,
-    /// The cube and its inverse.
+    /// The two sides of its search (`Lane::sides`).
     cubes: [Cube; 2],
     filter: SymFilter,
     /// The search has ended: lanes drop their jobs of it.
@@ -126,7 +196,7 @@ struct CubeSearch {
 }
 
 /// What the threads share.
-pub(crate) struct Shared {
+pub(crate) struct Shared<L: Lane> {
     threads: usize,
     max_active: usize,
     /// There are no more cubes to start.
@@ -141,15 +211,15 @@ pub(crate) struct Shared {
     ended: CachePadded<AtomicU64>,
     /// Threads waiting for work, and the pieces given to them.
     hungry: CachePadded<AtomicUsize>,
-    pieces: CachePadded<Mutex<Vec<Task>>>,
+    pieces: CachePadded<Mutex<Vec<Task<L>>>>,
     n_pieces: AtomicUsize,
 }
 
 /// A piece of the search of a job.
-struct Task {
+struct Task<L: Lane> {
     iteration: Arc<Iteration>,
     job: usize,
-    piece: Piece,
+    piece: L::Piece,
 }
 
 /// Where a pool's cubes come from: `cubes(i)` for each `i` that `next`
@@ -182,8 +252,8 @@ pub(crate) struct Counts {
     pub(crate) idle_waits: u64,
 }
 
-impl Shared {
-    pub(crate) fn new(max_active: usize, threads: usize) -> Shared {
+impl<L: Lane> Shared<L> {
+    pub(crate) fn new(max_active: usize, threads: usize) -> Self {
         Shared {
             threads: threads.max(1),
             max_active: max_active.max(1),
@@ -217,7 +287,7 @@ impl Shared {
             lanes: (0..lanes.max(1))
                 .map(|_| Slot {
                     task: None,
-                    lane: Lane::new(),
+                    lane: L::new(),
                 })
                 .collect(),
             busy: 0,
@@ -268,18 +338,18 @@ impl Shared {
 }
 
 /// A lane, and the job it is on.
-struct Slot {
+struct Slot<L> {
     task: Option<(Arc<Iteration>, usize)>,
-    lane: Lane,
+    lane: L,
 }
 
 /// A thread of a pool.
-struct Worker<'w, 'a, 'o> {
-    shared: &'w Shared,
+struct Worker<'w, 'a, 'o, L: Lane> {
+    shared: &'w Shared<L>,
     solver: &'w Solver<'a>,
     source: Source<'w>,
     output: Output<'o>,
-    lanes: Vec<Slot>,
+    lanes: Vec<Slot<L>>,
     /// Lanes on a job.
     busy: usize,
     /// The iteration that this thread is on, and its jobs claimed here and
@@ -294,7 +364,7 @@ struct Worker<'w, 'a, 'o> {
     counts: Counts,
 }
 
-impl Worker<'_, '_, '_> {
+impl<L: Lane> Worker<'_, '_, '_, L> {
     fn run(&mut self, stop: &AtomicBool) {
         loop {
             if stop.load(Relaxed) && self.stop() {
@@ -458,9 +528,9 @@ impl Worker<'_, '_, '_> {
 
     fn first_iteration(&self, index: usize, cube: Cube) -> Iteration {
         let started = Instant::now();
-        let cubes = [cube, cube.inverse()];
+        let cubes = L::sides(cube);
         let bounds = cubes.map(|cube| self.solver.lower_bound(cube));
-        let target = bounds[0].max(bounds[1]).max(1);
+        let target = self.solver.first_target(cube, bounds[0], bounds[1]);
         let mut filter = self.solver.sym_filter(cubes[0], cubes[1]);
         let collector = match &self.output {
             Output::One(_) => None,
@@ -488,7 +558,7 @@ impl Worker<'_, '_, '_> {
             bounds,
             looked_up: true,
         };
-        iteration(self.solver, Arc::new(search), target, vec![root], 0)
+        iteration::<L>(self.solver, Arc::new(search), target, vec![root], 0)
     }
 
     /// Lane `i` found a solution.
@@ -499,7 +569,7 @@ impl Worker<'_, '_, '_> {
             return;
         };
         let cube = &iteration.cube;
-        let moves = std::mem::take(&mut slot.lane.solution);
+        let moves = std::mem::take(&mut slot.lane.outcome().solution);
         let ends = if let Some(collector) = &cube.collector {
             !lock(collector).offer(&moves)
         } else {
@@ -548,12 +618,12 @@ impl Worker<'_, '_, '_> {
             return;
         };
         self.busy -= 1;
-        let lane = &mut slot.lane;
-        iteration.stats[job].fetch_add(lane.stat, Relaxed);
-        if let Some(bounds) = lane.root_bounds {
+        let outcome = slot.lane.outcome();
+        iteration.stats[job].fetch_add(outcome.stat, Relaxed);
+        if let Some(bounds) = outcome.root_bounds {
             iteration.bounds[job].store(pack_bounds(bounds), Relaxed);
         }
-        let stats = std::mem::take(&mut lane.stats);
+        let stats = std::mem::take(&mut outcome.stats);
         let cube = &iteration.cube;
         cube.nodes.fetch_add(stats.nodes, Relaxed);
         cube.lookups.fetch_add(stats.lookups, Relaxed);
@@ -578,14 +648,15 @@ impl Worker<'_, '_, '_> {
             return;
         }
         let cube = &iteration.cube;
+        let step = self.solver.target_step();
         let goes_on = !cube.ended.load(Acquire)
             && match &cube.collector {
-                Some(collector) => lock(collector).iteration_done(iteration.target, 1),
+                Some(collector) => lock(collector).iteration_done(iteration.target, step),
                 None => iteration.target < self.solver.max_target(),
             };
         if goes_on {
             self.counts.builds += 1;
-            let next = Arc::new(next_iteration(self.solver, iteration));
+            let next = Arc::new(next_iteration::<L>(self.solver, iteration));
             self.shared.publish(Some(iteration), &next);
             if next.feasible == 0 {
                 // (No job of this length: an empty iteration ends at once.)
@@ -627,7 +698,7 @@ impl Worker<'_, '_, '_> {
     }
 
     /// Part of the search of one of this thread's lanes.
-    fn split(&mut self) -> Option<Task> {
+    fn split(&mut self) -> Option<Task<L>> {
         self.lanes.iter_mut().find_map(|slot| {
             let (iteration, job) = slot.task.as_ref()?;
             let piece = slot.lane.split()?;
@@ -641,7 +712,7 @@ impl Worker<'_, '_, '_> {
         })
     }
 
-    fn start_piece(&mut self, i: usize, task: Task) {
+    fn start_piece(&mut self, i: usize, task: Task<L>) {
         let slot = &mut self.lanes[i];
         slot.lane.start_piece(&task.piece);
         slot.task = Some((task.iteration, task.job));
@@ -732,15 +803,15 @@ impl Worker<'_, '_, '_> {
 }
 
 /// The iteration of `cube` for `target`, on `jobs` (best first).
-fn iteration(
+fn iteration<L: Lane>(
     solver: &Solver,
     cube: Arc<CubeSearch>,
     target: u8,
     mut jobs: Vec<Job>,
     mut job_len: usize,
 ) -> Iteration {
-    while job_len < wanted_job_len(solver, target) {
-        jobs = extend(&cube, &jobs, job_len);
+    while job_len < wanted_job_len::<L>(solver, target) {
+        jobs = extend::<L>(&cube, &jobs, job_len);
         job_len += 1;
     }
     let remaining = usize::from(target).saturating_sub(job_len);
@@ -764,7 +835,7 @@ fn iteration(
 }
 
 /// The iteration after `last`, all of whose jobs are finished.
-fn next_iteration(solver: &Solver, last: &Iteration) -> Iteration {
+fn next_iteration<L: Lane>(solver: &Solver, last: &Iteration) -> Iteration {
     let ranks: Vec<u8> = (last.stats.iter())
         .map(|stat| rank(stat.load(Relaxed)))
         .collect();
@@ -787,10 +858,10 @@ fn next_iteration(solver: &Solver, last: &Iteration) -> Iteration {
             (sorted.bounds, sorted.looked_up) = (bounds, true);
         }
     }
-    iteration(
+    iteration::<L>(
         solver,
         last.cube.clone(),
-        last.target + 1,
+        last.target + solver.target_step(),
         jobs,
         last.job_len,
     )
@@ -805,17 +876,16 @@ fn rank(stat: u64) -> u8 {
 }
 
 /// The length of the jobs of an iteration: 1 more for each move that the
-/// target is above the largest bound of the tables, up to `MAX_JOB_LEN`.
-fn wanted_job_len(solver: &Solver, target: u8) -> usize {
-    usize::from(target.saturating_sub(solver.max_value)).min(MAX_JOB_LEN)
+/// target is above the largest bound of the tables, up to `Lane::JOB_LEN`.
+fn wanted_job_len<L: Lane>(solver: &Solver, target: u8) -> usize {
+    usize::from(target.saturating_sub(solver.max_value)).min(L::JOB_LEN)
 }
 
 /// `jobs`, of `len` moves each, by one more move, in the same order.
-fn extend(cube: &CubeSearch, jobs: &[Job], len: usize) -> Vec<Job> {
-    let mut longer = Vec::with_capacity(jobs.len() * ALL_MOVES.count_ones() as usize);
+fn extend<L: Lane>(cube: &CubeSearch, jobs: &[Job], len: usize) -> Vec<Job> {
+    let mut longer = Vec::with_capacity(jobs.len() * L::moves_after(&[]).count_ones() as usize);
     for job in jobs {
-        let last = job.moves[..len].last();
-        let mut moves = ALLOWED_AFTER[last.map_or(3, |&mv| usize::from(AXIS_OF[usize::from(mv)]))];
+        let mut moves = L::moves_after(&job.moves[..len]);
         while moves != 0 {
             #[expect(clippy::cast_possible_truncation, reason = "a move")]
             let mv = moves.trailing_zeros() as u8;
@@ -826,18 +896,18 @@ fn extend(cube: &CubeSearch, jobs: &[Job], len: usize) -> Vec<Job> {
                 ..*job
             };
             child.moves[len] = mv;
-            if cube.filter.keep_axis_turns(&child.moves[..=len]) {
+            if L::keep(&cube.filter, &child.moves[..=len]) {
                 longer.push(child);
             }
         }
     }
-    // (By the inverses: the classes are those of the cubes.)
+    // (By the second sides: the classes are those of the cubes.)
     cube.filter.dedup(
         &mut longer,
         |job| &job.moves[..=len],
         |job| {
             let moves = job.moves[..=len].iter();
-            moves.fold(cube.cubes[1], |cube, &mv| premove_inverse(cube, mv.into()))
+            moves.fold(cube.cubes[1], |cube, &mv| L::turn_other(cube, mv))
         },
     );
     longer

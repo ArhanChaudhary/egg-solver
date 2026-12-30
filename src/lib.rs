@@ -21,7 +21,8 @@
 //! * `lanes`: the fast search: many cubes per thread, interleaved so that
 //!   table loads overlap; `lanes::share` lets all threads work on a few
 //!   cubes.
-//! * `atm`: the searches in ATM, which `solver` and `lanes` start.
+//! * `atm`: the searches in ATM, which `solver` and `lanes` start (`pool`:
+//!   their threads).
 //! * `symstart`: for cubes with a symmetry, one job of each class of
 //!   equivalent job prefixes.
 //! * `solutions`: every distinct solution up to a length (all optimal
@@ -58,6 +59,7 @@ pub mod hot;
 pub mod lanes;
 pub mod metric;
 pub mod parallel;
+mod pool;
 pub mod prefetch;
 /// The cube type and the hot path's small tables: AVX2 on x86 (`simd.rs`),
 /// else the portable backend (NEON on aarch64, scalar elsewhere).

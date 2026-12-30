@@ -20,14 +20,13 @@
 //! Tables must hold ATM distances (`Metric::admits`): those of the other
 //! metrics are longer.
 //!
-//! `reference` is the plain recursive search, `lane` the interleaved one and
-//! `pool` its threads: `lanes::run_lanes`, `lanes::share` and
+//! `reference` is the plain recursive search, `lane` the interleaved one,
+//! whose threads are those of `pool`: `lanes::run_lanes`, `lanes::share` and
 //! `Solver::solve` lead here for a solver of ATM. Solutions are face turns,
 //! in canonical order (`metric::simplify`).
 
 pub(crate) mod lane;
 pub mod moves;
-pub(crate) mod pool;
 mod reference;
 
 use crate::cubie::inverse_move;

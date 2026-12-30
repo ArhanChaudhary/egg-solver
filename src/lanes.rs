@@ -2341,10 +2341,22 @@ pub fn run_lanes(
     }
 }
 
-/// `run_lanes` for a solver of ATM (`crate::atm`). There a thread's lanes
-/// share the jobs of a few cubes, as those of all threads do in
-/// `lanes::share`: it is a pool of this thread alone.
+/// `run_lanes` for a solver of ATM (`crate::atm`): `run_pool`.
 pub fn run_lanes_atm(
+    solver: &Solver,
+    cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+    next: &std::sync::atomic::AtomicUsize,
+    stop: &std::sync::atomic::AtomicBool,
+    n_lanes: usize,
+    done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+) {
+    run_pool::<crate::atm::lane::Lane>(solver, cubes, next, stop, n_lanes, done);
+}
+
+/// `run_lanes` with the lanes `L`. There a thread's lanes share the jobs of
+/// a few cubes, as those of all threads do in `lanes::share`: it is a pool
+/// of this thread alone.
+fn run_pool<L: crate::pool::Lane>(
     solver: &Solver,
     cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
     next: &std::sync::atomic::AtomicUsize,
@@ -2352,9 +2364,9 @@ pub fn run_lanes_atm(
     n_lanes: usize,
     mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
-    let source = crate::atm::pool::Source { cubes, next };
-    let output = crate::atm::pool::Output::One(&mut done);
-    crate::atm::pool::Shared::new(n_lanes, 1).run(solver, source, n_lanes, stop, output);
+    let source = crate::pool::Source { cubes, next };
+    let output = crate::pool::Output::One(&mut done);
+    crate::pool::Shared::<L>::new(n_lanes, 1).run(solver, source, n_lanes, stop, output);
 }
 
 /// `run_lanes` in QTM if `QTM`, else in HTM: for a solver of that metric

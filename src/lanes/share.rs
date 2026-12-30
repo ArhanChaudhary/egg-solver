@@ -50,8 +50,8 @@
 //! and a first pass's phases step by 2, and so does the step from an
 //! iteration that records leads to the split one that reads them.
 //!
-//! In ATM a pool has other workers, those of `crate::atm`: `Pool::run`,
-//! `solve_all` and `all_solutions` lead there.
+//! In ATM a pool has other workers, those of `crate::pool`:
+//! `Pool::run`, `solve_all` and `all_solutions` lead there.
 //!
 //! All solutions of each cube up to a length (`all_solutions`,
 //! `crate::solutions`) are a mode of the same pool: workers `Worker<_,
@@ -832,7 +832,7 @@ pub struct Pool<'a> {
     #[cfg(test)]
     pause_after_publish: bool,
     /// The state of a pool in ATM (its cubes are `cubes` and `next`).
-    atm: Box<crate::atm::pool::Shared>,
+    atm: Box<crate::pool::Shared<crate::atm::lane::Lane>>,
 }
 
 /// `CUBE_TRACE` bits: nodes, jobs, splits and donations per iteration (atomics
@@ -927,23 +927,25 @@ impl<'a> Pool<'a> {
             first_pass_span: FIRST_PASS_SPAN,
             #[cfg(test)]
             pause_after_publish: false,
-            atm: Box::new(crate::atm::pool::Shared::new(max_active, nthreads)),
+            atm: Box::new(crate::pool::Shared::new(max_active, nthreads)),
         }
     }
 
-    /// `run` in ATM (`crate::atm`), for one solution or for all of them.
-    fn run_atm(
+    /// `run` in ATM, whose state is `shared`, for one solution or for all of
+    /// them.
+    fn run_shared<L: crate::pool::Lane>(
         &self,
+        shared: &crate::pool::Shared<L>,
         solver: &Solver,
         nlanes: usize,
         stop: &AtomicBool,
-        output: crate::atm::pool::Output,
+        output: crate::pool::Output,
     ) -> Stats {
-        let source = crate::atm::pool::Source {
+        let source = crate::pool::Source {
             cubes: self.cubes,
             next: &self.next,
         };
-        let (work, counts) = self.atm.run(solver, source, nlanes, stop, output);
+        let (work, counts) = shared.run(solver, source, nlanes, stop, output);
         let mut counters = self.counters.lock();
         for (i, count) in [
             (C_ROUNDS, counts.rounds),
@@ -969,8 +971,8 @@ impl<'a> Pool<'a> {
             Metric::Htm => self.run_all_metric::<false>(solver, nlanes, stop, mode),
             Metric::Qtm => self.run_all_metric::<true>(solver, nlanes, stop, mode),
             Metric::Atm => {
-                let output = crate::atm::pool::Output::All(&mode.options, mode.done);
-                self.run_atm(solver, nlanes, stop, output);
+                let output = crate::pool::Output::All(&mode.options, mode.done);
+                self.run_shared(&self.atm, solver, nlanes, stop, output);
             }
         }
     }
@@ -1033,8 +1035,8 @@ impl<'a> Pool<'a> {
             Metric::Htm => self.run_metric::<false>(solver, nlanes, stop, done),
             Metric::Qtm => self.run_metric::<true>(solver, nlanes, stop, done),
             Metric::Atm => {
-                let output = crate::atm::pool::Output::One(&mut done);
-                self.run_atm(solver, nlanes, stop, output)
+                let output = crate::pool::Output::One(&mut done);
+                self.run_shared(&self.atm, solver, nlanes, stop, output)
             }
         }
     }
@@ -4453,15 +4455,14 @@ impl Pool<'_> {
         solver: &Solver,
         nlanes: usize,
         stop: &AtomicBool,
-        mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
+        done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
     ) {
         match solver.metric() {
             Metric::Htm => self.run_pinned_metric::<false>(solver, nlanes, stop, done),
             Metric::Qtm => self.run_pinned_metric::<true>(solver, nlanes, stop, done),
             // (Not pinned: that is for the other metrics' round loop.)
             Metric::Atm => {
-                let output = crate::atm::pool::Output::One(&mut done);
-                self.run_atm(solver, nlanes, stop, output);
+                self.run(solver, nlanes, stop, done);
             }
         }
     }
