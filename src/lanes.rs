@@ -44,13 +44,18 @@
 //! root branches on the normal side only where `make_node` would choose it
 //! (`normal_root`). `QTM` is a constant: its branches fold away in HTM.
 
-use crate::cubie::{inverse_move, CubieCube, Move};
-use crate::metric::{move_cost, Metric};
+mod jobs;
+pub mod share;
+mod stats;
+
+use crate::cubie::{inverse_move, CubieCube};
+use crate::metric::Metric;
 use crate::simd::{Cube, HOT_TABLES};
 use crate::solver::{useful_moves, Solver, Stats, ALL_MOVES, MAX_TARGET, MAX_TARGET_QTM};
 use crate::symstart::SymFilter;
-
-pub mod share;
+use jobs::{extend_jobs, job_cubes, moves_after, sort_jobs, Job, MAX_JOB_LEN};
+pub(crate) use stats::STAT_PAIRS;
+use stats::{codes_above, max_code, quantize18, sum18, with_job_mean};
 
 /// Stack depth limit (nodes per lane): searches go below 21 moves. (Not 27
 /// for QTM's 26: a longer `Lane` slows the HTM stream loop. A QTM job with
@@ -161,9 +166,6 @@ unsafe fn cost_of<const QTM: bool>(mv: usize) -> u8 {
     }
 }
 
-/// Job length at which jobs stop being extended (`Solver::job_len`).
-const MAX_JOB_LEN: usize = 4;
-
 /// The first part of a split iteration runs about this fraction of the
 /// root children: the ones with the best statistics.
 const FIRST_FRACTION: f64 = 0.2;
@@ -233,258 +235,6 @@ impl Node {
     }
 }
 
-/// A move prefix searched as a unit (see `solver::Job`); the cubes are
-/// recomputed from the lane's root when the job runs (`job_cubes`), which
-/// keeps a job at 12 bytes.
-#[derive(Clone, Copy)]
-struct Job {
-    moves: [u8; 4],
-    len: u8,
-    /// The moves' length in the search's metric (`len` in HTM).
-    cost: u8,
-    normal_bound: u8,
-    inverse_bound: u8,
-    stat: f32,
-}
-
-impl Job {
-    /// The job of no moves: a cube's whole search, with the bounds of the
-    /// cube and its inverse.
-    const fn root(normal_bound: u8, inverse_bound: u8) -> Job {
-        Job {
-            moves: [0; 4],
-            len: 0,
-            cost: 0,
-            normal_bound,
-            inverse_bound,
-            stat: 0.0,
-        }
-    }
-}
-
-/// A lookup of `extend_jobs`: the table entry, and which bytes of the
-/// new jobs get its value (the bound of a job, twice the same if it is not
-/// shared with a sibling).
-#[derive(Clone, Copy, Default)]
-struct PendingBound {
-    slots: [usize; 2],
-    index: u64,
-    corner_bound: u8,
-}
-
-impl PendingBound {
-    /// # Safety
-    /// The slots are bounds of initialized jobs from `jobs` on, which nothing
-    /// else refers to.
-    #[inline(always)]
-    unsafe fn resolve(self, solver: &Solver, jobs: *mut Job) {
-        let value = solver.value(self.index, self.corner_bound);
-        for slot in self.slots {
-            // SAFETY: the caller's contract.
-            unsafe { jobs.cast::<u8>().add(slot).write(value) };
-        }
-    }
-}
-
-/// Face weight compensating for D/L/B prefixes having fewer continuations.
-#[inline(always)]
-fn job_weight(job: &Job) -> f32 {
-    // (Branchless: the face parity is unpredictable. The last move's index
-    // is masked to the array, which leaves the 1 to 4 moves of a weighed job
-    // as they are: no bounds check per job of a sort.)
-    [47525.0, 58206.0][((job.moves[(job.len as usize).wrapping_sub(1) & 3] / 3) % 2) as usize]
-}
-
-/// The order of a job of statistic `stat` (instead of `job.stat`) in an
-/// iteration: jobs run by decreasing `stat * job_weight`, so by increasing
-/// `!job_key`. The bits of a non-negative float order like its value. The low
-/// `KEY_DROPPED` ones are all set, which leaves two digits to a radix sort:
-/// values within 1/4096 of each other can tie (the order is a heuristic).
-#[inline(always)]
-fn job_key(job: &Job, stat: f32) -> u32 {
-    (stat * job_weight(job)).to_bits() | ((1 << KEY_DROPPED) - 1)
-}
-
-const KEY_DROPPED: u32 = 11;
-
-/// A sort key holds the index of its job in the low `KEY_SHIFT` bits, and
-/// `!job_key` above them.
-const KEY_SHIFT: u32 = 31;
-
-/// The job of a sort key.
-#[inline(always)]
-fn key_index(key: u64) -> usize {
-    (key & ((1 << KEY_SHIFT) - 1)) as usize
-}
-
-/// Sort jobs by decreasing `job_key`, stably. (`out`: scratch.)
-fn sort_jobs(jobs: &mut Vec<Job>, out: &mut Vec<Job>) {
-    let mut keys: Vec<u64> = jobs
-        .iter()
-        .enumerate()
-        .map(|(i, job)| u64::from(!job_key(job, job.stat)) << KEY_SHIFT | i as u64)
-        .collect();
-    let mut scratch = vec![0; keys.len()];
-    // SAFETY: a key per job, with its index.
-    unsafe { sort_by_keys(jobs, out, &mut keys, &mut scratch) };
-}
-
-/// Sort `jobs` by `keys`, which are in the order of their job indices: a
-/// radix sort of the keys by the two digits above the bits that `job_key`
-/// drops, then a gather into `out`, which is swapped with `jobs`. (Much
-/// cheaper than a comparison sort of the ~43K jobs.)
-///
-/// # Safety
-/// The keys' job indices are below `jobs.len()`.
-unsafe fn sort_by_keys(
-    jobs: &mut Vec<Job>,
-    out: &mut Vec<Job>,
-    keys: &mut Vec<u64>,
-    scratch: &mut Vec<u64>,
-) {
-    const DIGIT: u32 = 11;
-    let n = keys.len();
-    scratch.resize(n, 0);
-    for shift in [KEY_SHIFT + KEY_DROPPED, KEY_SHIFT + KEY_DROPPED + DIGIT] {
-        let digit = |key: u64| (key >> shift & ((1 << DIGIT) - 1)) as usize;
-        let mut counts = [0u32; 1 << DIGIT];
-        for &key in &*keys {
-            counts[digit(key)] += 1;
-        }
-        if counts.iter().any(|&count| count as usize == n) {
-            continue; // all keys share this digit
-        }
-        let mut sum = 0;
-        for count in &mut counts {
-            (*count, sum) = (sum, sum + *count);
-        }
-        for &key in &*keys {
-            let position = &mut counts[digit(key)];
-            // SAFETY: the counts are of the keys' digits: each position is
-            // below `n = scratch.len()`.
-            unsafe { *scratch.get_unchecked_mut(*position as usize) = key };
-            *position += 1;
-        }
-        std::mem::swap(keys, scratch);
-    }
-    out.clear();
-    out.extend(keys.iter().map(|&key| {
-        // SAFETY: the caller's contract.
-        *unsafe { jobs.get_unchecked(key_index(key)) }
-    }));
-    std::mem::swap(jobs, out);
-}
-
-/// The children of `jobs` (each job extended by one move, in move order),
-/// with their bounds, in place of what `extended` holds. `cubes`: the cube of
-/// the jobs and its inverse. Children that `filter` drops are left out.
-fn extend_jobs<const QTM: bool>(
-    solver: &Solver,
-    cubes: (Cube, Cube),
-    filter: &SymFilter,
-    jobs: &[Job],
-    extended: &mut Vec<Job>,
-) {
-    // Bounds of the new jobs: lookups are prefetched and resolved LAG
-    // lookups later (`pending` is a ring). Only X children need an
-    // inverse lookup: X2 keeps the parent's inverse coset
-    // (`inverse_bound` is inherited by the copy) and X' shares the X
-    // sibling's (see `Node::other_bounds`).
-    const LAG: usize = 48;
-    const NORMAL: usize = std::mem::offset_of!(Job, normal_bound);
-    const INVERSE: usize = std::mem::offset_of!(Job, inverse_bound);
-    // Symmetric start (`symstart`): children equivalent to earlier ones
-    // are left out. (Then an X' child's X sibling may be left out: every
-    // child looks up its own inverse bound.)
-    let filtered = filter.is_active();
-    // From an X child to its X' sibling (faces are whole).
-    let to_twin = if filtered { 0 } else { 2 * size_of::<Job>() };
-    extended.clear();
-    extended.reserve(jobs.len() * 15);
-    let mut pending = [PendingBound::default(); 64];
-    let (mut head, mut tail) = (0, 0);
-    for job in jobs {
-        let (cube, inverse) = job_cubes(cubes, job);
-        let mut todo = moves_after(job);
-        // (A job to extend has at most 3 moves.)
-        let len = usize::from(job.len) & 3;
-        let mut position = extended.len();
-        extended.reserve(todo.count_ones() as usize);
-        let base = extended.as_mut_ptr();
-        while let Some(mv) = Move::lowest(todo) {
-            todo ^= todo.isolate_lowest_one();
-            // (Made in its place: a copy on the stack, written by the
-            // byte, would have to be read back whole.)
-            // SAFETY: there is room for a child per move of this parent.
-            let child = unsafe {
-                base.add(position).write(*job);
-                &mut *base.add(position)
-            };
-            child.moves[len] = mv as u8;
-            child.len = job.len + 1;
-            child.cost = job.cost + move_cost(QTM, mv as u8);
-            if filtered && !filter.keep(&child.moves[..=len]) {
-                continue;
-            }
-            let at = position * size_of::<Job>();
-            position += 1;
-            let (index, corner_bound) = solver.index(cube.apply_move(mv));
-            solver.prefetch(index);
-            pending[head % 64] = PendingBound {
-                slots: [at + NORMAL; 2],
-                index,
-                corner_bound,
-            };
-            head += 1;
-            if mv.index().is_multiple_of(3) || filtered {
-                let (index, corner_bound) = solver.index(inverse.premove_inverse(mv));
-                solver.prefetch(index);
-                pending[head % 64] = PendingBound {
-                    slots: [at + INVERSE, at + INVERSE + to_twin],
-                    index,
-                    corner_bound,
-                };
-                head += 1;
-            }
-            while head - tail > LAG {
-                // SAFETY: the slots are of jobs written above: an X'
-                // child comes two lookups after its X sibling's.
-                unsafe { pending[tail % 64].resolve(solver, base) };
-                tail += 1;
-            }
-        }
-        // SAFETY: the jobs up to `position` are written.
-        unsafe { extended.set_len(position) };
-    }
-    let base = extended.as_mut_ptr();
-    while tail < head {
-        // SAFETY: the slots are of jobs of `extended`.
-        unsafe { pending[tail % 64].resolve(solver, base) };
-        tail += 1;
-    }
-    if filtered {
-        filter.dedup(
-            extended,
-            |job| &job.moves[..usize::from(job.len)],
-            |job| job_cubes(cubes, job).0,
-        );
-    }
-}
-
-/// The cube and inverse `cubes` after a job's moves.
-#[inline(always)]
-fn job_cubes((mut cube, mut inverse): (Cube, Cube), job: &Job) -> (Cube, Cube) {
-    for i in 0..job.len as usize {
-        let mv = job.moves[i & 3] as usize;
-        // SAFETY: job moves are moves (below 18).
-        unsafe {
-            cube = cube.apply_move_unchecked(mv);
-            inverse = inverse.premove_inverse_unchecked(mv);
-        }
-    }
-    (cube, inverse)
-}
-
 /// Per-job state of the stream mode's child ordering (parallel to
 /// `Lane::jobs` once the jobs have their full length).
 #[derive(Clone, Copy)]
@@ -521,14 +271,6 @@ const NO_CHILD_ORDER: ChildOrder = ChildOrder {
     _pad: 0,
 };
 
-/// `ChildOrder::codes` of a run's root child whose statistic is 0, i.e.
-/// without a lookup in its subtree: X pruned by its other side (and its X'
-/// with it), or a half turn left out by a tight root. Per node, such
-/// children lead to a solution about as often as those with codes near this
-/// one (bounds 12 and 12, or 13 and 12, and no lookup below); with code 0
-/// they would run last.
-const UNSEEN_CODE: u8 = 48;
-
 /// The move of a run entry (`run_entry`) for all the job's children not run
 /// yet.
 const RUN_ALL: u32 = 31;
@@ -549,205 +291,6 @@ fn run_entry(key: u8, job: usize, mv: u32) -> u32 {
 fn run_entry_job(entry: u32) -> usize {
     (entry >> 5 & 0x7_FFFF) as usize
 }
-
-/// Monotone 8-bit code of a non-negative statistic: 4 steps per octave
-/// (exponent and top two mantissa bits of the f32), 0 below 1.
-#[inline(always)]
-fn quantize(stat: f32) -> u8 {
-    // (Saturating at both ends: exponents below 127 and codes above 255.)
-    u8::try_from((stat.to_bits() >> 21).saturating_sub(127 * 4)).unwrap_or(u8::MAX)
-}
-
-/// The `ChildOrder::codes` of the statistics of a root's children:
-/// `quantize`, or `UNSEEN_CODE` for the children in `children` with code 0,
-/// plus one step (saturating) for moves on faces 1, 3 and 5: those children
-/// have 12 children instead of 15 (see `job_weight`). (Code 0 means
-/// statistic 0: every lookup adds at least 2 * 8.)
-#[cfg(avx512)]
-#[inline(always)]
-#[expect(clippy::cast_ptr_alignment, reason = "unaligned store")]
-fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
-    let mut codes = [0u8; 18];
-    unsafe {
-        use std::arch::x86_64::{
-            __m128i, _mm512_castps_si512, _mm512_cvtusepi32_epi8, _mm512_loadu_ps,
-            _mm512_max_epi32, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_srli_epi32,
-            _mm512_sub_epi32, _mm_add_epi8, _mm_mask_adds_epu8, _mm_mask_mov_epi8, _mm_set1_epi8,
-            _mm_setr_epi8, _mm_storeu_si128, _mm_test_epi8_mask,
-        };
-        let values = _mm512_loadu_ps(stats.as_ptr());
-        let code = _mm512_sub_epi32(
-            _mm512_srli_epi32(_mm512_castps_si512(values), 21),
-            _mm512_set1_epi32(127 * 4),
-        );
-        let code = _mm512_cvtusepi32_epi8(_mm512_max_epi32(code, _mm512_setzero_si512()));
-        let odd_faces = _mm_setr_epi8(0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1);
-        let seen = _mm_test_epi8_mask(code, code);
-        let code = _mm_mask_adds_epu8(code, seen, code, odd_faces);
-        let unseen = _mm_add_epi8(_mm_set1_epi8(UNSEEN_CODE.cast_signed()), odd_faces);
-        #[expect(clippy::cast_possible_truncation, reason = "moves 0..16")]
-        let children_low = children as u16;
-        let code = _mm_mask_mov_epi8(code, !seen & children_low, unseen);
-        _mm_storeu_si128(codes.as_mut_ptr().cast::<__m128i>(), code);
-    }
-    // (moves 16 and 17 are on face 5)
-    for mv in 16..18 {
-        let code = quantize(stats[mv]);
-        let code = if code == 0 && children >> mv & 1 != 0 {
-            UNSEEN_CODE
-        } else {
-            code
-        };
-        codes[mv] = code.saturating_add(u8::from(code != 0));
-    }
-    codes
-}
-
-/// `quantize18` without AVX-512 (the same codes).
-#[cfg(not(avx512))]
-#[inline(always)]
-fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
-    std::array::from_fn(|mv| {
-        let code = quantize(stats[mv]);
-        let code = if code == 0 && children >> mv & 1 != 0 {
-            UNSEEN_CODE
-        } else {
-            code
-        };
-        // One step more for moves on faces 1, 3 and 5.
-        if (mv / 3) % 2 == 1 {
-            code.saturating_add(u8::from(code != 0))
-        } else {
-            code
-        }
-    })
-}
-
-/// The sum of 18 statistics (a tree of additions: a sequential sum would
-/// wait for each one).
-#[cfg(avx512)]
-#[inline(always)]
-fn sum18(stats: &[f32; 18]) -> f32 {
-    unsafe {
-        use std::arch::x86_64::{_mm512_loadu_ps, _mm512_reduce_add_ps};
-        _mm512_reduce_add_ps(_mm512_loadu_ps(stats.as_ptr())) + (stats[16] + stats[17])
-    }
-}
-
-/// `sum18` without AVX-512: the additions of `_mm512_reduce_add_ps`
-/// (halves, then quarters, ...) in its order, so the same sum to the bit
-/// (job statistics order the search: node counts stay identical).
-#[cfg(not(avx512))]
-#[inline(always)]
-fn sum18(stats: &[f32; 18]) -> f32 {
-    let eighths: [f32; 8] = std::array::from_fn(|i| stats[i] + stats[i + 8]);
-    let quarters: [f32; 4] = std::array::from_fn(|i| eighths[i] + eighths[i + 4]);
-    (quarters[0] + quarters[2]) + (quarters[1] + quarters[3]) + (stats[16] + stats[17])
-}
-
-/// Bit mask of the moves m with `codes[m] > threshold` (moves 0..16 in one
-/// SSE compare, 16 and 17 apart).
-#[cfg(avx512)]
-#[inline(always)]
-#[expect(clippy::cast_ptr_alignment, reason = "unaligned load")]
-fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
-    unsafe {
-        use std::arch::x86_64::{__m128i, _mm_cmpgt_epu8_mask, _mm_loadu_si128, _mm_set1_epi8};
-        let low = _mm_loadu_si128(codes.as_ptr().cast::<__m128i>());
-        let mask = u32::from(_mm_cmpgt_epu8_mask(
-            low,
-            _mm_set1_epi8(threshold.cast_signed()),
-        ));
-        mask | u32::from(codes[16] > threshold) << 16 | u32::from(codes[17] > threshold) << 17
-    }
-}
-
-/// `codes_above` without AVX-512.
-#[cfg(not(avx512))]
-#[inline(always)]
-fn codes_above(codes: &[u8; 18], threshold: u8) -> u32 {
-    (0..18).fold(0, |mask, mv| mask | u32::from(codes[mv] > threshold) << mv)
-}
-
-/// The largest `codes[m]` over the moves m in `moves` (0 if none).
-#[cfg(avx512)]
-#[inline(always)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_ptr_alignment,
-    reason = "the low 16 moves; the low byte; unaligned load"
-)]
-fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
-    let low_max = unsafe {
-        use std::arch::x86_64::{
-            __m128i, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_maskz_mov_epi8, _mm_max_epu8,
-            _mm_srli_si128,
-        };
-        let low = _mm_maskz_mov_epi8(
-            moves as u16,
-            _mm_loadu_si128(codes.as_ptr().cast::<__m128i>()),
-        );
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 8));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 4));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 2));
-        let low = _mm_max_epu8(low, _mm_srli_si128(low, 1));
-        _mm_cvtsi128_si32(low) as u8
-    };
-    let code16 = if moves >> 16 & 1 != 0 { codes[16] } else { 0 };
-    let code17 = if moves >> 17 & 1 != 0 { codes[17] } else { 0 };
-    low_max.max(code16).max(code17)
-}
-
-/// `max_code` without AVX-512.
-#[cfg(not(avx512))]
-#[inline(always)]
-fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
-    (0..18)
-        .filter(|mv| moves >> mv & 1 != 0)
-        .map(|mv| codes[mv])
-        .max()
-        .unwrap_or(0)
-}
-
-/// Job statistic contribution of each lookup value h: 8^(16-h). (Steeper
-/// than cube48opt's 2^(12-h): fewer nodes.)
-const fn stat_terms() -> [f32; 64] {
-    let mut terms = [0f32; 64];
-    let mut value = 0;
-    while value < 64 {
-        let mut term = 1f32;
-        let mut i = value;
-        while i < 16 {
-            term *= 8.0;
-            i += 1;
-        }
-        let mut i = 16;
-        while i < value {
-            term /= 8.0;
-            i += 1;
-        }
-        terms[value] = term;
-        value += 1;
-    }
-    terms
-}
-#[cfg(test)]
-static STAT_TERMS: [f32; 64] = stat_terms();
-
-/// `STAT_TERMS[other] + STAT_TERMS[moved]` at index `other << 4 | moved`
-/// (the two bounds of a child, below 16; the same f32 sums as computed at
-/// run time): one lookup per child. Used as `HOT_TABLES.stat_pairs`.
-pub(crate) const STAT_PAIRS: [f32; 256] = {
-    let terms = stat_terms();
-    let mut pairs = [0f32; 256];
-    let mut i = 0;
-    while i < 256 {
-        pairs[i] = terms[i >> 4] + terms[i & 15];
-        i += 1;
-    }
-    pairs
-};
 
 /// Which lookup of the pending child a lane waits for. (Encoded so that the
 /// phase of a new lookup is the `other_first` flag of `advance`.)
@@ -2091,27 +1634,6 @@ unsafe fn learned_from<const QTM: bool>(mv: u8, value: u8) -> u8 {
     value.saturating_sub(unsafe { cost_of::<QTM>(usize::from(mv)) } - 1)
 }
 
-/// The statistics of a QTM root's `children`. Those without one of their own
-/// (half turns that a tight root left out; all of them after a run on the
-/// inverse side, whose statistics are of other moves) take the mean of the
-/// run's, `stat` being the sum: they rank with their job, whose best child
-/// they often are.
-#[expect(clippy::cast_precision_loss, reason = "at most 18")]
-#[inline(always)]
-fn with_job_mean(stats: &[f32; 18], stat: f32, children: u32, inverse_root: bool) -> [f32; 18] {
-    let seen = stats.iter().filter(|&&child| child > 0.0).count();
-    let mean = stat / seen.max(1) as f32;
-    std::array::from_fn(|mv| {
-        if children >> mv & 1 == 0 {
-            0.0
-        } else if inverse_root || stats[mv] == 0.0 {
-            mean
-        } else {
-            stats[mv]
-        }
-    })
-}
-
 /// Whether a full-length job root branches on the normal side: always in
 /// HTM (a split iteration's roots are not tight there, with values up to
 /// base + 3), in QTM where `make_node` would choose it (a tight normal
@@ -2162,21 +1684,6 @@ fn make_node(
         normal,
         mv,
         mv_normal,
-    }
-}
-
-/// The moves allowed at a job's root by its last move.
-#[inline(always)]
-fn moves_after(job: &Job) -> u32 {
-    if job.len == 0 {
-        ALL_MOVES
-    } else {
-        debug_assert!(job.len <= 4 && job.moves[job.len as usize - 1] < 18);
-        // SAFETY: a job has at most 4 moves, each below 18.
-        unsafe {
-            let last = *job.moves.get_unchecked(job.len as usize - 1);
-            *HOT_TABLES.allowed_after.get_unchecked(usize::from(last))
-        }
     }
 }
 
@@ -2403,7 +1910,11 @@ pub fn run_lanes_metric<const QTM: bool>(
 
 #[cfg(test)]
 mod tests {
+    use super::jobs::job_key;
+    use super::stats::{quantize, STAT_TERMS, UNSEEN_CODE};
     use super::*;
+    use crate::cubie::Move;
+    use crate::metric::move_cost;
     use crate::solver::{tight, ALLOWED_AFTER, QUARTER_TURNS};
 
     /// `qtm_keep` drops the siblings that the distances between moves allow

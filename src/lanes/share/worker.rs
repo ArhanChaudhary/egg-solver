@@ -11,7 +11,8 @@ use super::{
     C_BUILDS, C_FRESH, C_IDLE, C_JOBS, C_OPEN, C_REFILL, C_REFILL_FAIL, C_ROUNDS, C_SCANS,
     C_VISITS, FULL, KEEP, NCOUNT, NO_SLOT, TRACE_COUNTERS, TRACE_IDLE,
 };
-use crate::lanes::{max_target, moves_after, target_step, Job, Phase, Step};
+use crate::lanes::jobs::{moves_after, Job};
+use crate::lanes::{max_target, target_step, Phase, Step};
 use crate::simd::Cube;
 use crate::solutions::Collector;
 use crate::solver::{Solver, Stats, ALL_MOVES};

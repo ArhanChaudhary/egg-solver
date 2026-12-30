@@ -89,7 +89,8 @@ mod sync;
 mod trace;
 mod worker;
 
-use super::{Job, Lane, Node, MAXD};
+use super::jobs::Job;
+use super::{Lane, Node, MAXD};
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
 use crate::simd::Cube;
@@ -1150,8 +1151,8 @@ mod tests {
     use super::sort::{sort_key, sort_serial, sort_setup, sort_stage_done, sort_task};
     use super::*;
     use crate::cubie::Move;
-    use crate::lanes::moves_after;
-    use crate::lanes::quantize;
+    use crate::lanes::jobs::{moves_after, sort_jobs};
+    use crate::lanes::stats::quantize;
     use crate::solver::ALL_MOVES;
     use crate::tables::{Cocsep, H48Table};
     use std::sync::OnceLock;
@@ -2093,7 +2094,7 @@ mod tests {
                 })
                 .collect();
             let mut want = jobs.clone();
-            super::super::sort_jobs(&mut want, &mut Vec::new());
+            sort_jobs(&mut want, &mut Vec::new());
             // all feasible
             let mut serial = jobs.clone();
             assert_eq!(sort_serial(&mut serial, &mut Bufs::sized(), 255), n);

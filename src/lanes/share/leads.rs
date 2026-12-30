@@ -3,7 +3,8 @@
 
 use super::sort::{NBUCKETS, SAMPLE};
 use super::{Inner, SharedLane};
-use crate::lanes::{quantize, Job};
+use crate::lanes::jobs::Job;
+use crate::lanes::stats::quantize;
 use crate::solver::ALL_MOVES;
 use std::sync::atomic::Ordering::Relaxed;
 

@@ -5,7 +5,7 @@
 use super::build::{ST_BUCKETS, ST_KEYS, ST_SCATTER};
 use super::leads::{lead_bucket, lead_fields, lead_threshold, tight_job, LEAD_BUCKETS};
 use super::{Bufs, Inner, SortBy, TaskPtr};
-use crate::lanes::{job_key, key_index, moves_after, sort_by_keys, Job, KEY_SHIFT};
+use crate::lanes::jobs::{job_key, key_index, moves_after, sort_by_keys, Job, KEY_SHIFT};
 use crate::solver::ALL_MOVES;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
