@@ -43,7 +43,7 @@ fn split_moves(todo: u32, current_face: u8) -> Option<u32> {
     (give != 0).then_some(give)
 }
 
-impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
+impl<const QTM: bool, const ALL: bool> Worker<'_, '_, QTM, ALL> {
     pub(super) fn mailbox(&self) -> Option<&Mailbox> {
         self.pool.mail.get(self.id).map(|m| &**m)
     }

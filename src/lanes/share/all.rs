@@ -21,7 +21,7 @@ pub(super) enum AllStep {
     CubeDone,
 }
 
-impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
+impl<'w, const QTM: bool, const ALL: bool> Worker<'w, '_, QTM, ALL> {
     /// (All solutions.) The worker's mode; `None` for one solution.
     pub(super) fn mode(&self) -> Option<&'w AllMode<'w>> {
         match self.output {

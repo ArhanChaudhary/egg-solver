@@ -43,6 +43,10 @@
 //! depth, or above it, and a root child can be pruned), and a full-length
 //! root branches on the normal side only where `make_node` would choose it
 //! (`normal_root`). `QTM` is a constant: its branches fold away in HTM.
+//!
+//! This module has the lane and the stream mode; `jobs` and `stats` are what
+//! an iteration's order is made of, and `share` is the mode in which all
+//! threads work on a few cubes.
 
 mod jobs;
 pub mod share;

@@ -6,7 +6,7 @@ use super::trace::{tlog, trace_found};
 use super::{CubeCtx, Worker, C_PASS_SOLUTIONS};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
-impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
+impl<const QTM: bool, const ALL: bool> Worker<'_, '_, QTM, ALL> {
     /// Lane `i` found a solution (its job ends). In a first pass, it is
     /// reported if the phases below its own have all ended (it is optimal),
     /// else kept if it is the pass's shortest so far: the entries as long
