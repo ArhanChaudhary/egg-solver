@@ -9,6 +9,10 @@
 //! early, with what was found, after `--time-limit` seconds per cube or on
 //! Ctrl-C (exit status 130).
 //!
+//! `--generators LIST` solves with move sequences as the moves
+//! (`egg_solver::generators`), on a table for them or, if they reach few
+//! positions, without one.
+//!
 //! `solve --shm-load TABLE` loads a table into a shared memory segment that
 //! later runs attach at once (`--shm`; `docs/reference/USER_GUIDE.md` "Shared
 //! memory"), `solve --shm-remove TABLE` removes it.
@@ -390,7 +394,8 @@ struct Args {
     )]
     threads: usize,
     /// Interleaved lanes per thread [default: from `<TABLE>.tune` if `bench
-    /// tune` made one, else 24, or 16 with `--metric cw`].
+    /// tune` made one, else 24, or 16 with `--metric cw`; 8 with
+    /// `--generators`].
     #[arg(short, long, value_parser = cli::positive())]
     lanes: Option<usize>,
     /// Cubes in progress at once: 1 solves one cube at a time with all
@@ -406,8 +411,8 @@ struct Args {
     #[arg(long)]
     json: bool,
     /// Solve one scramble from arguments or stdin with all selected threads.
-    /// Requires an explicit --table. Time excludes table loading and any
-    /// optional --warmup solve.
+    /// Requires an explicit --table, or --generators that need none. Time
+    /// excludes table loading and any optional --warmup solve.
     #[arg(long, requires = "engine", conflicts_with_all = ["concurrency", "count"])]
     fast: bool,
     /// With --fast: the scramble (moves as arguments, or one quoted
@@ -428,7 +433,7 @@ struct Args {
     plus: Option<u8>,
     /// List every distinct solution of at most N moves (with --plus K: of at
     /// most K above optimal and at most N). At most 20 (with --metric qtm:
-    /// 26, with cw: 60).
+    /// 26, with cw: 60; with --generators: 250).
     #[arg(long, value_name = "N", group = "listing", display_order = 72)]
     max_length: Option<u8>,
     /// With the three options above: list at most M solutions per cube. If
@@ -535,7 +540,13 @@ With --json: {\"type\":\"solutions\",\"index\":..,\"count\":..,\"optimal\":..,
 \"solutions\":[{\"moves\":..,\"length\":..}],\"nodes\":..,\"lookups\":..,\"seconds\":..,
 \"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\"). With --fast: optimal,
 listed and (if so) truncated or stopped lines, then the solutions under a
-line per length.";
+line per length.
+
+With --generators, solutions are written in the generators, a count and a
+prime meaning repeats and the inverse: (U L)2' (F R B). JSON also has their
+face turns (\"turns\", after \"moves\" or \"solution\") and, in the total or
+the object of --fast, \"generators\". --fast also prints both, and table none
+(null in JSON) if the generators need none.";
 
 /// A line of `--json` output.
 #[derive(serde::Serialize)]

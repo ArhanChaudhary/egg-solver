@@ -126,6 +126,7 @@ impl Table {
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
     pub(crate) fn value(&self, (index, corners): (u64, u8)) -> u8 {
         let word = (index / 32) as usize;
+        debug_assert!(8 * word < self.memory.len());
         // SAFETY: an entry of the table, whose memory is only read once it is
         // made.
         let (codes, first) = unsafe {
