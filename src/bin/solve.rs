@@ -174,8 +174,7 @@ struct Args {
     )]
     threads: usize,
     /// Interleaved lanes per thread [default: from `<TABLE>.tune` if `bench
-    /// tune` made one, else 24, or 8 with
-    /// `--metric cw`].
+    /// tune` made one, else 24, or 16 with `--metric cw`].
     #[arg(short, long, value_parser = cli::positive())]
     lanes: Option<usize>,
     /// Cubes in progress at once: 1 solves one cube at a time with all

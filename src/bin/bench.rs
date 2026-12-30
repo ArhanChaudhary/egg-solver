@@ -388,7 +388,7 @@ struct RunArgs {
     threads: usize,
     /// Interleaved lanes per thread (0: the recursive single-cube solver)
     /// [default: with --share from `<TABLE>.tune` if `bench tune` made
-    /// one, else 24, or 8 with `--metric cw`; without, a default for the
+    /// one, else 24, or 16 with `--metric cw`; without, a default for the
     /// table's size].
     #[arg(short, long)]
     lanes: Option<usize>,
