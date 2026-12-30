@@ -55,7 +55,7 @@ use crate::cubie::Move;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
 use crate::simd::Cube;
-use crate::solver::{ALLOWED_AFTER, QUARTER_TURNS};
+use crate::solver::{ALLOWED_AFTER, ALL_MOVES, QUARTER_TURNS};
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
     packed_sym_to_rep, Cocsep, TableError,
@@ -107,19 +107,30 @@ impl Settings {
     }
 }
 
+/// How the BFS prefix is built.
+struct PrefixShape<'s, S, M> {
+    depth: u8,
+    /// The steps of the BFS.
+    steps: &'s [S],
+    /// The passes walk sequences of these.
+    moves: &'s [M],
+    /// A step from depth `d` leads to depth `d + 1 - reach` or more, and a
+    /// first move of a path to one of the last `reach` levels or beyond.
+    reach: u8,
+}
+
 /// Entries of h11 cosets, as a sorted vector per depth.
 struct Prefix {
     levels: Vec<Vec<u64>>,
     /// Per entry of the last level (a root of the passes), the moves that
-    /// leave the last two levels: the first moves of its paths (bits by
-    /// `Move` index, in ATM by `atm::moves`). None if a smaller entry stands
-    /// for the same coset.
+    /// leave the prefix: the first moves of its paths (bits by `Move` index,
+    /// in ATM by `atm::moves`). None if a smaller entry stands for the same
+    /// coset.
     root_moves: Vec<u64>,
 }
 
-/// `Prefix::root_moves` of `roots` among `moves`, `last_two` being the
-/// entries of the last two levels (the depths a root's child can have, when
-/// not one deeper).
+/// `Prefix::root_moves` of `roots` among `moves`, `near` being the entries
+/// of the last levels (the depths a root's child can have in the prefix).
 /// Reports a progress unit per root.
 // A hashbrown set instead of our own open-addressing one: a lookup that
 // misses is mostly answered by its control bytes, 1/8 of the slots' size
@@ -128,7 +139,7 @@ fn root_moves<S: Step>(
     corners: &Cocsep,
     moves: &[S],
     roots: &[u64],
-    last_two: &HashSet<u64>,
+    near: &HashSet<u64>,
     threads: usize,
 ) -> Result<Vec<u64>, WorkerPanicked> {
     let masks: Vec<AtomicU64> = roots.iter().map(|_| AtomicU64::new(0)).collect();
@@ -149,7 +160,7 @@ fn root_moves<S: Step>(
             }
             let leaving = (0..)
                 .zip(moves)
-                .filter(|(_, m)| !last_two.contains(&entry(corners, m.apply(c))))
+                .filter(|(_, m)| !near.contains(&entry(corners, m.apply(c))))
                 .fold(0, |leaving, (i, _)| leaving | 1 << i);
             mask.store(leaving, Relaxed);
         }
@@ -243,16 +254,19 @@ fn merge_new(
 }
 
 impl Prefix {
-    /// BFS on h11 entries up to `depth` (`depth + 1` levels) by the moves
-    /// `steps`; the passes then walk sequences of `moves`.
+    /// BFS on h11 entries up to `shape.depth` (that many levels and one).
     fn build<S: Step, M: Step>(
         corners: &Cocsep,
-        depth: u8,
-        steps: &[S],
-        moves: &[M],
+        shape: &PrefixShape<S, M>,
         threads: usize,
         verbose: bool,
     ) -> Result<Prefix, WorkerPanicked> {
+        let &PrefixShape {
+            depth,
+            steps,
+            moves,
+            reach,
+        } = shape;
         let mut start = Vec::new();
         for_each_entry(corners, Cube::solved(), |e| start.push(e));
         start.sort_unstable();
@@ -287,9 +301,9 @@ impl Prefix {
                 out.dedup();
                 out
             })?;
-            // Neighbours of depth d - 1 are at depth d - 2, d - 1 or d.
+            // Neighbours of depth d - 1 are at depth d - reach to d.
             let older = |e: &u64| {
-                let lower = usize::from(d.saturating_sub(2));
+                let lower = usize::from(d.saturating_sub(reach));
                 levels
                     .iter()
                     .skip(lower)
@@ -309,19 +323,21 @@ impl Prefix {
             }
             levels.push(next);
         }
-        let last_two_levels = levels.iter().skip(levels.len().saturating_sub(2));
-        let size = last_two_levels.clone().map(Vec::len).sum();
+        let near_levels = levels
+            .iter()
+            .skip(levels.len().saturating_sub(reach.into()));
+        let size = near_levels.clone().map(Vec::len).sum();
         let roots = levels.last().map_or(&[][..], Vec::as_slice);
-        let mut last_two = HashSet::with_capacity(size);
+        let mut near = HashSet::with_capacity(size);
         // (A step of its own for a progress bar: seconds in a browser.)
         super::progress::start(format_args!("prefix index"), (size + roots.len()) as u64);
-        for level in last_two_levels {
+        for level in near_levels {
             for chunk in level.chunks(65_536) {
-                last_two.extend(chunk.iter().copied());
+                near.extend(chunk.iter().copied());
                 super::progress::advance(chunk.len() as u64);
             }
         }
-        let root_moves = root_moves(corners, moves, roots, &last_two, threads)?;
+        let root_moves = root_moves(corners, moves, roots, &near, threads)?;
         Ok(Prefix { levels, root_moves })
     }
 }
@@ -426,6 +442,34 @@ fn prefetch_write(words: &[AtomicU64], w: usize) {
     crate::prefetch::write(words.as_ptr().wrapping_add(w));
 }
 
+/// The costs of the face turns that a pass walks.
+trait Costs {
+    /// The moves that turn `mv` takes.
+    fn of(mv: u8) -> u8;
+    /// The turns that take one move.
+    const ONE: u32;
+}
+
+/// `Costs` in HTM and in QTM.
+struct Htm;
+struct Qtm;
+
+impl Costs for Htm {
+    #[inline(always)]
+    fn of(_: u8) -> u8 {
+        1
+    }
+    const ONE: u32 = ALL_MOVES;
+}
+
+impl Costs for Qtm {
+    #[inline(always)]
+    fn of(mv: u8) -> u8 {
+        move_cost(true, mv)
+    }
+    const ONE: u32 = QUARTER_TURNS;
+}
+
 /// Generator state shared by the threads.
 struct Run<'p, 'a> {
     corners: &'p Cocsep,
@@ -470,14 +514,13 @@ impl Run<'_, '_> {
     }
 
     /// Depth-first walk over canonical sequences of `remaining` more moves
-    /// from `c` (`allowed`: the moves allowed next); marks the leaves. (In
-    /// QTM a half turn is two moves.)
-    fn walk<const QTM: bool>(&self, c: Cube, allowed: u32, remaining: u8, marker: &mut Marker) {
+    /// from `c` (`allowed`: the turns allowed next); marks the leaves.
+    fn walk<C: Costs>(&self, c: Cube, allowed: u32, remaining: u8, marker: &mut Marker) {
         let mut moves = allowed;
         while let Some(m) = Move::lowest(moves) {
             moves ^= moves.isolate_lowest_one();
             #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
-            let cost = move_cost(QTM, m.index() as u8);
+            let cost = C::of(m.index() as u8);
             if cost > remaining {
                 continue;
             }
@@ -485,10 +528,8 @@ impl Run<'_, '_> {
             let allowed = ALLOWED_AFTER[m.index() / 3];
             match remaining - cost {
                 0 => self.mark_leaf(child, marker),
-                // (The moves that take one.)
-                1 if QTM => self.mark_leaves(child, allowed & QUARTER_TURNS, marker),
-                1 => self.mark_leaves(child, allowed, marker),
-                left => self.walk::<QTM>(child, allowed, left, marker),
+                1 => self.mark_leaves(child, allowed & C::ONE, marker),
+                left => self.walk::<C>(child, allowed, left, marker),
             }
         }
     }
@@ -576,8 +617,8 @@ impl Run<'_, '_> {
                         #[expect(clippy::cast_possible_truncation, reason = "18 face turns")]
                         let faces = moves as u32;
                         match self.settings.metric {
-                            Metric::Htm => self.walk::<false>(c, faces, remaining, &mut marker),
-                            Metric::Qtm => self.walk::<true>(c, faces, remaining, &mut marker),
+                            Metric::Htm => self.walk::<Htm>(c, faces, remaining, &mut marker),
+                            Metric::Qtm => self.walk::<Qtm>(c, faces, remaining, &mut marker),
                             Metric::Atm => self.walk_axes(c, moves, remaining, &mut marker),
                         }
                     }
@@ -625,13 +666,23 @@ impl<'c> Generator<'c> {
             )));
         }
         let t0 = Instant::now();
-        let (depth, all) = (prefix_depth, &Move::ALL);
+        // (Undoing a step takes a step.)
+        let by = |steps| PrefixShape {
+            depth: prefix_depth,
+            steps,
+            moves: &Move::ALL,
+            reach: 2,
+        };
+        let axes = PrefixShape {
+            depth: prefix_depth,
+            steps: &AXIS_MOVES,
+            moves: &AXIS_MOVES,
+            reach: 2,
+        };
         let prefix = match metric {
-            Metric::Htm => Prefix::build(corners, depth, all, all, threads, verbose),
-            Metric::Qtm => Prefix::build(corners, depth, &QUARTER_MOVES, all, threads, verbose),
-            Metric::Atm => {
-                Prefix::build(corners, depth, &AXIS_MOVES, &AXIS_MOVES, threads, verbose)
-            }
+            Metric::Htm => Prefix::build(corners, &by(&Move::ALL[..]), threads, verbose),
+            Metric::Qtm => Prefix::build(corners, &by(&QUARTER_MOVES), threads, verbose),
+            Metric::Atm => Prefix::build(corners, &axes, threads, verbose),
         }?;
         if verbose {
             super::progress::line(format_args!(
