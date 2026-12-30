@@ -268,12 +268,6 @@ fn peak_rss_gib() -> Option<f64> {
     Some(gib)
 }
 
-fn gib(bytes: u64) -> f64 {
-    #[expect(clippy::cast_precision_loss, reason = "a report")]
-    let g = bytes as f64 / f64::from(1u32 << 30);
-    g
-}
-
 /// The progress bar of a long step, on stderr if it is a terminal (never in
 /// logs or pipes).
 fn progress_bar(message: String, total: u64) -> Option<indicatif::ProgressBar> {
@@ -430,7 +424,7 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let label = format!("{}{}", metric.label(), codes.label());
     progress::line(format_args!(
         "[gen] h{k} base {base}{label}: {:.2} GiB, {threads} threads{}",
-        gib(h48_bytes(k)),
+        cli::gib(h48_bytes(k)),
         if parts > 1 {
             format!(", {parts} parts")
         } else {
@@ -766,7 +760,7 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
             base: got.base,
             metric: got.metric,
             distribution,
-            checksum: got.checksum.map(hex).unwrap_or_default(),
+            checksum: got.checksum.map_or_else(String::new, hex),
             trailer_distribution: want.distribution,
             trailer_checksum: want.checksum.map(hex),
             ok,
@@ -821,16 +815,11 @@ fn preflight_generate(
         outputs.push((name.as_str(), path.as_str(), h48_bytes(*dk)));
     }
     let hint = "free space, or choose another OUT or a smaller k";
-    let rooms = preflight::files(&outputs, hint)?;
-    let in_memory = |i: usize| {
-        rooms[i]
-            .as_ref()
-            .is_none_or(|room| room.huge_page.is_none())
-    };
+    let on_hugetlbfs = preflight::files(&outputs, hint)?;
     let tables: u64 = if bfs {
-        (0..outputs.len())
-            .filter(|&i| in_memory(i))
-            .map(|i| outputs[i].2)
+        std::iter::zip(&outputs, on_hugetlbfs)
+            .filter(|(_, on_hugetlbfs)| !on_hugetlbfs)
+            .map(|((_, _, bytes), _)| bytes)
             .sum()
     } else {
         let rows = h48_rows(k);

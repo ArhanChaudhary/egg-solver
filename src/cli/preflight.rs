@@ -2,59 +2,30 @@
 //! instead of failing when its deep into a run"): that the file system of a
 //! table file to be written has room for it (on hugetlbfs: free huge pages),
 //! and that there is memory for what a run allocates. A run that cannot
-//! finish then fails at once, with exit status 2 and the numbers. `check` is
-//! the decision; the rest measures (`statvfs` on unix; hugetlbfs,
-//! `MemAvailable` and cgroup v2 memory limits on Linux; nothing is checked
-//! elsewhere).
+//! finish then fails at once, with exit status 2 and the numbers. (Measured
+//! with `statvfs` on unix; hugetlbfs, `MemAvailable` and cgroup v2 memory
+//! limits on Linux; nothing is checked elsewhere.)
 
-use super::BadInput;
-
-/// Bytes in GiB, for messages.
-#[expect(clippy::cast_precision_loss, reason = "a report")]
-fn gib(bytes: u64) -> f64 {
-    bytes as f64 / f64::from(1u32 << 30)
-}
+use super::{gib, BadInput};
 
 /// The margin on top of a file: 1% and 64 MiB (file system metadata, and
 /// the trailer's room after rounding).
-#[must_use]
-pub fn file_margin(bytes: u64) -> u64 {
+fn file_margin(bytes: u64) -> u64 {
     bytes / 100 + (64 << 20)
 }
 
 /// The margin on top of a run's memory: 256 MiB (thread stacks, buffers).
-pub const MEMORY_MARGIN: u64 = 256 << 20;
+const MEMORY_MARGIN: u64 = 256 << 20;
 
 /// What a generator needs besides its tables: the cocsep table, the
 /// depth-first prefix levels and hash set (~200 MB), buffers.
 pub const GENERATOR_OVERHEAD: u64 = 300 << 20;
 
-/// The numbers of a failed `check`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Short {
-    pub needed: u64,
-    pub margin: u64,
-    pub available: u64,
-}
-
-/// The decision of every check: whether `needed` bytes and `margin` more fit
-/// in `available`.
-///
-/// # Errors
-/// The numbers, if they do not.
-pub fn check(needed: u64, margin: u64, available: u64) -> Result<(), Short> {
-    if needed
+/// Whether `needed` bytes and `margin` more fit in `available`.
+fn fits(needed: u64, margin: u64, available: u64) -> bool {
+    needed
         .checked_add(margin)
         .is_some_and(|want| want <= available)
-    {
-        Ok(())
-    } else {
-        Err(Short {
-            needed,
-            margin,
-            available,
-        })
-    }
 }
 
 /// `EGG_SOLVER_PREFLIGHT_LIMIT` (bytes; for tests, undocumented): every
@@ -67,7 +38,6 @@ fn limit(available: u64) -> u64 {
 }
 
 /// The room on the file system where a file goes.
-#[derive(Clone, Debug)]
 pub struct Room {
     /// The file's folder (for messages).
     pub folder: String,
@@ -78,8 +48,6 @@ pub struct Room {
     pub available: u64,
     /// The page size, on hugetlbfs.
     pub huge_page: Option<u64>,
-    /// tmpfs (/dev/shm): its files take memory too.
-    pub tmpfs: bool,
 }
 
 /// The folder of `path` ("." for a bare name).
@@ -115,8 +83,11 @@ pub fn room(path: &str) -> anyhow::Result<Option<Room>> {
         clippy::cast_lossless,
         reason = "the field types vary by target"
     )]
-    let mut available = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
-    let (huge_page, tmpfs) = file_system(&c_folder, &mut available);
+    let free = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+    let (huge_page, available) = match huge_pages(&c_folder) {
+        Some((page, free)) => (Some(page), free),
+        None => (None, free),
+    };
     // (An existing file is truncated or reused: its blocks count.)
     let existing = std::fs::metadata(path).map_or(0, |m| m.blocks().saturating_mul(512));
     Ok(Some(Room {
@@ -124,7 +95,6 @@ pub fn room(path: &str) -> anyhow::Result<Option<Room>> {
         device: dir.dev(),
         available: limit(available.saturating_add(existing)),
         huge_page,
-        tmpfs,
     }))
 }
 
@@ -137,24 +107,23 @@ pub fn room(_: &str) -> anyhow::Result<Option<Room>> {
     Ok(None)
 }
 
-/// The huge page size of a hugetlbfs folder (and `available` set to its free
-/// pages, within the mount's quota if it has one), and whether it is tmpfs.
+/// If `folder` is on hugetlbfs: its page size, and the bytes of its free
+/// pages (within the mount's quota if it has one).
 #[cfg(target_os = "linux")]
-fn file_system(folder: &std::ffi::CStr, available: &mut u64) -> (Option<u64>, bool) {
+fn huge_pages(folder: &std::ffi::CStr) -> Option<(u64, u64)> {
     const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
     // SAFETY: a NUL-terminated path and a valid out-pointer.
     let st = unsafe {
         let mut st: libc::statfs = std::mem::zeroed();
         if libc::statfs(folder.as_ptr(), &raw mut st) != 0 {
-            return (None, false);
+            return None;
         }
         st
     };
     #[allow(clippy::unnecessary_cast, reason = "f_type's type varies by target")]
     let kind = st.f_type as i64;
     if kind != HUGETLBFS_MAGIC {
-        return (None, kind == TMPFS_MAGIC);
+        return None;
     }
     // (f_bsize is signed.)
     let page = u64::try_from(st.f_bsize).unwrap_or(0);
@@ -176,22 +145,20 @@ fn file_system(folder: &std::ffi::CStr, available: &mut u64) -> (Option<u64>, bo
     if quota_pages > 0 {
         pages = pages.min(quota_free);
     }
-    *available = pages.saturating_mul(page);
-    (Some(page), false)
+    Some((page, pages.saturating_mul(page)))
 }
 
-/// Other unix systems: no hugetlbfs, no tmpfs check.
+/// Other unix systems have no hugetlbfs.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn file_system(_: &std::ffi::CStr, _: &mut u64) -> (Option<u64>, bool) {
-    (None, false)
+fn huge_pages(_: &std::ffi::CStr) -> Option<(u64, u64)> {
+    None
 }
 
 /// Memory available (bytes), where known (Linux): `MemAvailable`, and no
 /// more than this process's cgroup limits leave (`memory.max` less
 /// `memory.current`, cgroup v2, at each level up to the root: a run over
 /// it is killed, e.g. under `systemd-run -p MemoryMax=`).
-#[must_use]
-pub fn memory_available() -> Option<u64> {
+fn memory_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -229,23 +196,24 @@ fn cgroup_room() -> Option<u64> {
 /// Check that the table files `outputs` (name for messages, path, data
 /// bytes) fit where they go: files on one file system together (hugetlbfs
 /// files are whole 1 GiB pages, as `tables::file::file_bytes` sizes them).
-/// Logs what was checked. Returns each output's room (`None`: not
-/// measured).
+/// Logs what was checked. Returns whether each output is on hugetlbfs
+/// (false: also where it cannot be measured).
 ///
 /// # Errors
 /// A `BadInput` with the numbers if they do not fit (or a folder is
 /// missing).
-pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<Option<Room>>> {
-    let mut each = Vec::new();
+pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<bool>> {
+    let mut on_hugetlbfs = Vec::new();
     let mut rooms: Vec<(Room, u64, Vec<&str>)> = Vec::new();
     for &(name, path, data_bytes) in outputs {
-        let measured = room(path)?;
-        each.push(measured.clone());
-        let Some(room) = measured else {
+        let room = room(path)?;
+        let hugetlbfs = room.as_ref().is_some_and(|room| room.huge_page.is_some());
+        on_hugetlbfs.push(hugetlbfs);
+        let Some(room) = room else {
             log::info!("preflight: {path}: room not measured on this system");
             continue;
         };
-        let bytes = crate::tables::file::file_bytes(data_bytes, room.huge_page.is_some());
+        let bytes = crate::tables::file::file_bytes(data_bytes, hugetlbfs);
         match rooms.iter_mut().find(|(r, _, _)| r.device == room.device) {
             Some((_, total, names)) => {
                 *total += bytes;
@@ -261,24 +229,20 @@ pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<Op
             None => ("free".to_string(), file_margin(*bytes)),
         };
         let place = &room.folder;
-        if let Err(short) = check(*bytes, margin, room.available) {
+        let (needed, more, available) = (gib(*bytes), gib(margin), gib(room.available));
+        if !fits(*bytes, margin, room.available) {
             return Err(BadInput(format!(
-                "{place} has {:.1} GiB {kind}, {what} needs {:.1} GiB (+ {:.1} GiB margin); {hint} \
-                 (--force skips this check)",
-                gib(short.available),
-                gib(short.needed),
-                gib(short.margin)
+                "{place} has {available:.1} GiB {kind}, {what} needs {needed:.1} GiB (+ {more:.1} \
+                 GiB margin); {hint} (--force skips this check)"
             ))
             .into());
         }
         log::info!(
-            "preflight: {place}: {:.1} GiB {kind}, {what} needs {:.1} GiB (+ {:.1} GiB): ok",
-            gib(room.available),
-            gib(*bytes),
-            gib(margin)
+            "preflight: {place}: {available:.1} GiB {kind}, {what} needs {needed:.1} GiB (+ \
+             {more:.1} GiB): ok"
         );
     }
-    Ok(each)
+    Ok(on_hugetlbfs)
 }
 
 /// Check that `needed` bytes of memory (and `MEMORY_MARGIN`) are available
@@ -291,45 +255,37 @@ pub fn memory(what: &str, needed: u64, hint: &str) -> anyhow::Result<()> {
         log::info!("preflight: memory not measured on this system");
         return Ok(());
     };
-    if let Err(short) = check(needed, MEMORY_MARGIN, available) {
+    let enough = fits(needed, MEMORY_MARGIN, available);
+    let (needed, more, available) = (gib(needed), gib(MEMORY_MARGIN), gib(available));
+    if !enough {
         return Err(BadInput(format!(
-            "{:.1} GiB of memory available (MemAvailable, within the cgroup's memory.max), \
-             {what} needs {:.1} GiB (+ {:.2} GiB margin); {hint}",
-            gib(short.available),
-            gib(short.needed),
-            gib(short.margin)
+            "{available:.1} GiB of memory available (MemAvailable, within the cgroup's \
+             memory.max), {what} needs {needed:.1} GiB (+ {more:.2} GiB margin); {hint}"
         ))
         .into());
     }
     log::info!(
-        "preflight: memory: {:.1} GiB available, {what} needs {:.1} GiB (+ {:.2} GiB): ok",
-        gib(available),
-        gib(needed),
-        gib(MEMORY_MARGIN)
+        "preflight: memory: {available:.1} GiB available, {what} needs {needed:.1} GiB (+ \
+         {more:.2} GiB): ok"
     );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check, file_margin, folder, Short};
+    use super::{file_margin, fits, folder};
 
     #[test]
     fn needs_and_margins() {
-        assert_eq!(check(100, 10, 110), Ok(()));
-        let short = Short {
-            needed: 100,
-            margin: 10,
-            available: 109,
-        };
-        assert_eq!(check(100, 10, 109), Err(short));
-        assert_eq!(check(0, 0, 0), Ok(()));
+        assert!(fits(100, 10, 110));
+        assert!(!fits(100, 10, 109));
+        assert!(fits(0, 0, 0));
         // No overflow at the extremes.
-        assert!(check(u64::MAX, 1, u64::MAX).is_err());
+        assert!(!fits(u64::MAX, 1, u64::MAX));
         // h11 (58 GiB) on a disk with 18.2 GiB free, and with 60 GiB.
         let h11 = 62_271_225_856 + 4096;
-        assert!(check(h11, file_margin(h11), 19_541_180_416).is_err());
-        assert!(check(h11, file_margin(h11), 64_424_509_440).is_ok());
+        assert!(!fits(h11, file_margin(h11), 19_541_180_416));
+        assert!(fits(h11, file_margin(h11), 64_424_509_440));
         // The margin is 1% and 64 MiB.
         assert_eq!(file_margin(0), 64 << 20);
         assert_eq!(file_margin(100 << 20), (1 << 20) + (64 << 20));

@@ -326,12 +326,12 @@ impl LoadArgs {
         for note in &report.notes {
             log::info!("table {path}: {note}");
         }
-        let len = usize::try_from(h48_bytes(table.meta.k)).unwrap_or(usize::MAX);
+        let bytes = h48_bytes(table.meta.k);
         log::info!(
             "table {path}: h{} base {}, {:.2} GiB, {:?}, loaded in {:.2}s",
             table.meta.k,
             table.meta.base,
-            gib(len),
+            gib(bytes),
             report.mode,
             start.elapsed().as_secs_f64()
         );
@@ -341,7 +341,10 @@ impl LoadArgs {
         if log::log_enabled!(log::Level::Info) {
             log::info!(
                 "table {path}: {}",
-                page_report(table.memory.ptr().addr(), len)
+                page_report(
+                    table.memory.ptr().addr(),
+                    usize::try_from(bytes).unwrap_or(usize::MAX)
+                )
             );
         }
         Ok((table, report))
@@ -377,7 +380,7 @@ impl LoadArgs {
             segment.id,
             table.meta.k,
             table.meta.base,
-            gib(usize::try_from(segment.bytes).unwrap_or(usize::MAX)),
+            gib(segment.bytes),
             shm::page_name(segment.page_bytes),
         );
         Ok(ExitCode::SUCCESS)
@@ -412,7 +415,7 @@ impl LoadArgs {
                     "removed segment {key:#010x} shmid {}: {}, {:.2} GiB{still}",
                     removed.id,
                     removed.held,
-                    gib(usize::try_from(removed.bytes).unwrap_or(usize::MAX))
+                    gib(removed.bytes)
                 );
             }
             None => println!("no segment {key:#010x} for {path}"),
@@ -437,7 +440,7 @@ fn log_segment(path: &str, segment: &Segment, notes: &[String], allowed: ShmPage
     log::info!(
         "table {path}: shared memory segment {key:#010x} (shmid {}), {:.2} GiB on {} pages: {how}",
         segment.id,
-        gib(usize::try_from(segment.bytes).unwrap_or(usize::MAX)),
+        gib(segment.bytes),
         shm::page_name(segment.page_bytes)
     );
     if segment.page_bytes == shm::NORMAL_PAGE && allowed.sizes().any(|page| page > shm::NORMAL_PAGE)
@@ -460,10 +463,9 @@ fn log_segment(path: &str, segment: &Segment, notes: &[String], allowed: ShmPage
 
 /// Bytes in GiB, for messages.
 #[must_use]
-pub fn gib(bytes: usize) -> f64 {
-    #[expect(clippy::cast_precision_loss, reason = "a report")]
-    let gib = bytes as f64 / f64::from(1u32 << 30);
-    gib
+#[expect(clippy::cast_precision_loss, reason = "a report")]
+pub fn gib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
 }
 
 /// The page sizes of the memory at `start..start + len` (from
@@ -511,7 +513,7 @@ fn page_report(start: usize, len: usize) -> String {
             let share = 100.0 * huge as f64 / resident.max(1) as f64;
             format!(
                 "{page} KiB pages, {share:.0}% of {:.2} GiB resident in transparent huge pages",
-                gib(usize::try_from(resident << 10).unwrap_or(usize::MAX))
+                gib(resident << 10)
             )
         }
     }
