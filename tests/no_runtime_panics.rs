@@ -104,11 +104,7 @@ fn code_only(text: &str) -> Vec<u8> {
             }
             blank(&mut out, i, j);
             i = j;
-        } else if (rest.starts_with(b"r\"") || rest.starts_with(b"r#") || rest.starts_with(b"br"))
-            && (i == 0 || !is_ident(s[i - 1]))
-            && raw_string_end(s, i).is_some()
-        {
-            let end = raw_string_end(s, i).unwrap();
+        } else if let Some(end) = raw_string_end(s, i) {
             blank(&mut out, i, end);
             i = end;
         } else if rest[0] == b'"' {
@@ -148,7 +144,13 @@ fn is_ident(b: u8) -> bool {
 /// The end of a raw string literal starting at `i` (`r"..."`, `r#"..."#`,
 /// `br"..."`), if there is one.
 fn raw_string_end(s: &[u8], i: usize) -> Option<usize> {
-    let mut j = i + if s[i] == b'b' { 2 } else { 1 };
+    let prefix = ["r", "br"]
+        .into_iter()
+        .find(|&r| s[i..].starts_with(r.as_bytes()))?;
+    if i > 0 && is_ident(s[i - 1]) {
+        return None;
+    }
+    let mut j = i + prefix.len();
     let hashes = s[j..].iter().take_while(|&&b| b == b'#').count();
     j += hashes;
     if s.get(j) != Some(&b'"') {
@@ -319,6 +321,26 @@ fn excluded_ranges(code: &[u8]) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// The panicking calls of `text` outside test and compile-time code, by
+/// pattern: line and pattern.
+fn runtime_panics(text: &str) -> Vec<(usize, &'static str)> {
+    let code = code_only(text);
+    let excluded = excluded_ranges(&code);
+    let mut found = Vec::new();
+    for pattern in FORBIDDEN {
+        let bytes = pattern.as_bytes();
+        for (at, window) in code.windows(bytes.len()).enumerate() {
+            let starts_word = bytes[0] == b'.' || at == 0 || !is_ident(code[at - 1]);
+            let is_excluded = || excluded.iter().any(|&(a, b)| (a..b).contains(&at));
+            if window == bytes && starts_word && !is_excluded() {
+                let line = code[..at].split(|&b| b == b'\n').count();
+                found.push((line, pattern));
+            }
+        }
+    }
+    found
+}
+
 #[test]
 fn shipped_code_has_no_intentional_panics() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -327,23 +349,9 @@ fn shipped_code_has_no_intentional_panics() {
     let mut found = Vec::new();
     for path in &files {
         let text = std::fs::read_to_string(path).unwrap();
-        let code = code_only(&text);
-        let excluded = excluded_ranges(&code);
-        for pattern in FORBIDDEN {
-            let bytes = pattern.as_bytes();
-            for (at, _) in code
-                .windows(bytes.len())
-                .enumerate()
-                .filter(|(_, w)| *w == bytes)
-            {
-                let starts_word = bytes[0] == b'.' || at == 0 || !is_ident(code[at - 1]);
-                let in_excluded = excluded.iter().any(|&(a, b)| (a..b).contains(&at));
-                if starts_word && !in_excluded {
-                    let line = code[..at].split(|&b| b == b'\n').count();
-                    let relative = path.strip_prefix(root).unwrap_or(path);
-                    found.push(format!("{}:{line}: {pattern}", relative.display()));
-                }
-            }
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        for (line, pattern) in runtime_panics(&text) {
+            found.push(format!("{}:{line}: {pattern}", relative.display()));
         }
     }
     assert!(
@@ -375,22 +383,9 @@ fn scanner_finds_runtime_panics_only() {
         fn shipped2(y: Option<u8>) -> u8 { debug_assert!(true); y.unwrap() }
         fn shipped3() { asm!("", x = const a::B, y = const a::C); panic!(); }
     "##;
-    let code = code_only(text);
-    let excluded = excluded_ranges(&code);
-    let mut hits = Vec::new();
-    for pattern in FORBIDDEN {
-        let bytes = pattern.as_bytes();
-        for (at, _) in code
-            .windows(bytes.len())
-            .enumerate()
-            .filter(|(_, w)| *w == bytes)
-        {
-            let starts_word = bytes[0] == b'.' || !is_ident(code[at - 1]);
-            if starts_word && !excluded.iter().any(|&(a, b)| (a..b).contains(&at)) {
-                hits.push(pattern);
-            }
-        }
-    }
+    let mut hits: Vec<&str> = (runtime_panics(text).into_iter())
+        .map(|(_, pattern)| pattern)
+        .collect();
     hits.sort_unstable();
     assert_eq!(hits, [".unwrap()", "assert_eq!", "panic!"]);
 }
