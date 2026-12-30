@@ -8,8 +8,7 @@
 //! visited round-robin; a visit first resolves the lookup issued on the
 //! previous visit, then advances the lane to its next lookup. With
 //! `DEFAULT_LANES` lanes each miss gets a whole round of slack while only
-//! ~one miss per lane is in flight. (Lanes: +57% at 48T over the recursive
-//! solver when added, opt/lanes.)
+//! ~one miss per lane is in flight.
 //!
 //! As in `solver`, a node moves one side (the normal cube or its inverse):
 //! a child's "moved side" got the move, its "other side" the matching
@@ -25,8 +24,7 @@
 //! soon as the bound is noted (instead of testing every child), and so is an
 //! X' child pruned by its X sibling's other-side value, and the remaining
 //! children (X: other side first; X2, X': moved side) are set up without
-//! branching on the move kind. (The three together: +13.6% at 48T when
-//! added, skip-sibling.)
+//! branching on the move kind.
 //!
 //! The search logic (masks, tight-bound tricks, side choice, sibling
 //! pruning, back-jumps, job ordering) mirrors `solver.rs` (read that first:
@@ -44,8 +42,7 @@
 //! `setup_job` (in QTM a job bound can be within one of the remaining
 //! depth, or above it, and a root child can be pruned), and a full-length
 //! root branches on the normal side only where `make_node` would choose it
-//! (`normal_root`). The HTM code is the same as without the parameter
-//! (`QTM` is a constant: its branches fold away).
+//! (`normal_root`). `QTM` is a constant: its branches fold away in HTM.
 
 use crate::cubie::{inverse_move, CubieCube, Move};
 use crate::metric::{move_cost, Metric};
@@ -56,8 +53,7 @@ use crate::symstart::SymFilter;
 pub mod share;
 
 /// Stack depth limit (nodes per lane): searches go below 21 moves. (Not 27
-/// for QTM's 26: that made `Lane` 128 bytes longer and moved the stream
-/// loop, -5% HTM stream throughput at 48T in one A/B. A QTM job with
+/// for QTM's 26: a longer `Lane` slows the HTM stream loop. A QTM job with
 /// `MAXD` or more moves left is skipped instead, see `setup_job`; with any
 /// valid table none is: a target of 26 has jobs of 4 moves.)
 const MAXD: usize = 26;
@@ -178,15 +174,14 @@ const MERGE_CODES: u8 = 4;
 
 /// Lanes per thread unless asked otherwise. Each lane keeps one table miss
 /// in flight; 24 is about the fewest that hide the miss latency, at 1 and at
-/// 48 threads. ~1.4 MB per lane. (24 vs 20 lanes: +3.3% at 48T, +9.7% at 1T
-/// when set, af1b296.)
+/// 48 threads. ~1.4 MB per lane.
 pub const DEFAULT_LANES: usize = 24;
 /// `DEFAULT_LANES` in CW (`tables::file::untuned_lanes`).
 pub const DEFAULT_LANES_CW: usize = 16;
 
 /// A search node on a lane's explicit stack (128 bytes: two cache lines).
 /// Its cubes and bounds are stored by role, moved and other side, not as
-/// normal and inverse (+0.5% when added, part of m4-micro's +7.7% at 48T).
+/// normal and inverse.
 #[derive(Clone, Copy)]
 #[repr(align(64))]
 struct Node {
@@ -199,8 +194,7 @@ struct Node {
     /// sibling's, written when X passes: H X = H X' because X2 is in H (the
     /// subgroup whose cosets the table indexes), and the other side's
     /// coordinate only depends on the coset H X^-1 b. (An X' whose X did not
-    /// pass is in `skip` and never generated. Sharing the X and X' lookup:
-    /// -29% lookups, +10% at 48T when added, twin-lookup.) Unused for X moves
+    /// pass is off `todo` and never generated.) Unused for X moves
     /// and above 17 (32 bytes: one vector store). At a job's root an X' value
     /// not yet known is 0xFF, which `finish_run` records.
     other_bounds: [u8; 32],
@@ -295,10 +289,9 @@ impl PendingBound {
 /// Face weight compensating for D/L/B prefixes having fewer continuations.
 #[inline(always)]
 fn job_weight(job: &Job) -> f32 {
-    // (branchless: the face parity is unpredictable, part of m2-jobs' +4.3%
-    // at 48T; the last move's index masked to the array, which leaves the 1
-    // to 4 moves of a weighed job as they are: no bounds check per job of a
-    // sort, part of m8's unsafe pass)
+    // (Branchless: the face parity is unpredictable. The last move's index
+    // is masked to the array, which leaves the 1 to 4 moves of a weighed job
+    // as they are: no bounds check per job of a sort.)
     [47525.0, 58206.0][((job.moves[(job.len as usize).wrapping_sub(1) & 3] / 3) % 2) as usize]
 }
 
@@ -396,16 +389,13 @@ fn extend_jobs<const QTM: bool>(
     // lookups later (`pending` is a ring). Only X children need an
     // inverse lookup: X2 keeps the parent's inverse coset
     // (`inverse_bound` is inherited by the copy) and X' shares the X
-    // sibling's (see `Node::other_bounds`). (Part of m2-jobs' +4.3% at
-    // 48T when added.)
+    // sibling's (see `Node::other_bounds`).
     const LAG: usize = 48;
     const NORMAL: usize = std::mem::offset_of!(Job, normal_bound);
     const INVERSE: usize = std::mem::offset_of!(Job, inverse_bound);
     // Symmetric start (`symstart`): children equivalent to earlier ones
-    // are left out (x-h48's symmetric test positions in stream mode, 8
-    // threads: -96.6% nodes, 28.9x solves/s). (With a filter, an X'
-    // child's X sibling may be left out: every child then looks up its
-    // own inverse bound.)
+    // are left out. (Then an X' child's X sibling may be left out: every
+    // child looks up its own inverse bound.)
     let filtered = filter.is_active();
     // From an X child to its X' sibling (faces are whole).
     let to_twin = if filtered { 0 } else { 2 * size_of::<Job>() };
@@ -516,8 +506,7 @@ struct ChildOrder {
 
 // The sizes that the comments on `Node`, `Job` and `ChildOrder` rely on
 // (two cache lines, 12 bytes, 32 bytes), checked at compile time so that a
-// new field cannot grow them unnoticed (perf-book "Type Sizes"). On x86-64,
-// where they were measured; no code is generated.
+// new field cannot grow them unnoticed.
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(
     size_of::<Node>() == 128 && size_of::<Job>() == 12 && size_of::<ChildOrder>() == 32,
@@ -537,7 +526,7 @@ const NO_CHILD_ORDER: ChildOrder = ChildOrder {
 /// with it), or a half turn left out by a tight root. Per node, such
 /// children lead to a solution about as often as those with codes near this
 /// one (bounds 12 and 12, or 13 and 12, and no lookup below); with code 0
-/// they ran last.
+/// they would run last.
 const UNSEEN_CODE: u8 = 48;
 
 /// The move of a run entry (`run_entry`) for all the job's children not run
@@ -571,10 +560,9 @@ fn quantize(stat: f32) -> u8 {
 
 /// The `ChildOrder::codes` of the statistics of a root's children:
 /// `quantize`, or `UNSEEN_CODE` for the children in `children` with code 0,
-/// plus one step (saturating) for moves on faces 1, 3 and 5. Those children
-/// have 12 children instead of 15 (as the face weight of `job_weight`;
-/// -0.6% nodes when added, part of c7). (Code 0 means statistic 0: every
-/// lookup adds at least 2 * 8.)
+/// plus one step (saturating) for moves on faces 1, 3 and 5: those children
+/// have 12 children instead of 15 (see `job_weight`). (Code 0 means
+/// statistic 0: every lookup adds at least 2 * 8.)
 #[cfg(avx512)]
 #[inline(always)]
 #[expect(clippy::cast_ptr_alignment, reason = "unaligned store")]
@@ -635,8 +623,8 @@ fn quantize18(stats: &[f32; 18], children: u32) -> [u8; 18] {
     })
 }
 
-/// The sum of 18 statistics (a tree of additions: off the latency of a
-/// sequential sum, which took 2% of the samples when added, c7).
+/// The sum of 18 statistics (a tree of additions: a sequential sum would
+/// wait for each one).
 #[cfg(avx512)]
 #[inline(always)]
 fn sum18(stats: &[f32; 18]) -> f32 {
@@ -722,9 +710,8 @@ fn max_code(codes: &[u8; 18], moves: u32) -> u8 {
         .unwrap_or(0)
 }
 
-/// Job statistic contribution of each lookup value h: 8^(16-h). Steeper
-/// than cube48opt's 2^(12-h) (-2.1% nodes, +2.8% at 48T when added,
-/// stat-weight).
+/// Job statistic contribution of each lookup value h: 8^(16-h). (Steeper
+/// than cube48opt's 2^(12-h): fewer nodes.)
 const fn stat_terms() -> [f32; 64] {
     let mut terms = [0f32; 64];
     let mut value = 0;
@@ -751,7 +738,6 @@ static STAT_TERMS: [f32; 64] = stat_terms();
 /// `STAT_TERMS[other] + STAT_TERMS[moved]` at index `other << 4 | moved`
 /// (the two bounds of a child, below 16; the same f32 sums as computed at
 /// run time): one lookup per child. Used as `HOT_TABLES.stat_pairs`.
-/// (Neutral when added, m4-micro.)
 pub(crate) const STAT_PAIRS: [f32; 256] = {
     let terms = stat_terms();
     let mut pairs = [0f32; 256];
@@ -764,8 +750,7 @@ pub(crate) const STAT_PAIRS: [f32; 256] = {
 };
 
 /// Which lookup of the pending child a lane waits for. (Encoded so that the
-/// phase of a new lookup is the `other_first` flag: +1.7% when added, part
-/// of m4-micro's +7.7% at 48T.)
+/// phase of a new lookup is the `other_first` flag of `advance`.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum Phase {
@@ -811,10 +796,9 @@ struct RunState {
 /// any table lookup and resume later; in QTM if `QTM`.
 ///
 /// `ALL` marks the lanes of a search for all solutions (`share`'s
-/// `Worker<_, true>`, see `crate::solutions`). Their code is this code:
-/// the parameter only gives them machine code of their own, so that the
-/// lanes of a search for one solution (`ALL` false, the default) compile
-/// as without that mode, whatever calls the others add.
+/// `Worker<_, true>`, see `crate::solutions`). It only gives them machine
+/// code of their own, so that their calls do not change how the lanes of a
+/// search for one solution compile.
 struct Lane<const QTM: bool = false, const ALL: bool = false> {
     /// The cube's index in the input.
     cube_index: usize,
@@ -829,8 +813,7 @@ struct Lane<const QTM: bool = false, const ALL: bool = false> {
     jobs_tmp: Vec<Job>,
     /// The next job to run (whole-job iterations).
     job_pos: usize,
-    /// Stream mode's run state (cold: kept out of the lane's hot lines; part
-    /// of c7, not measured separately).
+    /// Stream mode's run state (cold: kept out of the lane's hot lines).
     run_state: Box<RunState>,
     /// The iteration's solution length.
     target: u8,
@@ -944,9 +927,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         }
     }
 
-    /// Report a completed stream cube outside the lookup loop.
-    /// With the bench page placement: +0.83% 1T h8 throughput when added;
-    /// 48T was neutral (+0.19% median over five paired runs).
+    /// Report a completed stream cube (outside the lookup loop).
     #[cold]
     #[inline(never)]
     fn report_stream(
@@ -1004,8 +985,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// statistic across jobs (`build_first`), then each job's remaining
     /// children, by decreasing best statistic (`build_rest`). Other
     /// iterations run whole jobs by decreasing statistic, as `solver` does.
-    /// (This split ordering: -6..-8% nodes, +4.4% at 1T, +0.5% at 48T when
-    /// merged, c7-childsplit.)
     fn start_iteration(&mut self, solver: &Solver) -> bool {
         loop {
             // The stack depth stays below the target (relied on by the
@@ -1181,7 +1160,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// run yet, by decreasing best code of all its children (those run in
     /// this iteration's first part included: a job whose best child ran
     /// without a solution is still more promising than one whose best child
-    /// is weaker; -0.5% nodes against the best of those left, c8).
+    /// is weaker).
     fn build_rest(&mut self) {
         let n_jobs = self.run_state.child_orders.len();
         debug_assert_eq!(n_jobs, self.jobs.len());
@@ -1198,8 +1177,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let remaining =
                 moves_after(unsafe { self.jobs.get_unchecked(job) }) & !done_now(order, tag);
             if remaining != 0 {
-                // The job's best code of all its children, not only of those
-                // left (-0.5% nodes on 20K random and 33K depth-18 cubes, c8).
                 let key = max_code(&order.codes, ALL_MOVES);
                 counts[key as usize] += 1;
                 // SAFETY: at most one entry per job: `n_runs < n_jobs <=
@@ -1256,9 +1233,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let children = self.run_state.current_children;
             let tag = u32::from(self.target) << 24;
             // Children without statistics get `UNSEEN_CODE`: they run with
-            // the mid-ranked children instead of last (with the rest key of
-            // `build_rest`: -1.0% nodes on 20K random and 33K depth-18
-            // cubes, +0.6% at 48T, 1T within noise when added, c8).
+            // the mid-ranked children instead of last.
             let allowed = moves_after(unsafe { self.jobs.get_unchecked(job) });
             // (A QTM root on the inverse side, `normal_root`: its statistics
             // and twin values are of inverse-side moves.)
@@ -1278,8 +1253,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             };
             debug_assert!(QTM || root.normal);
             let order = if self.run_state.part == Part::WholeJobs {
-                // A whole run: the entry is all new (not read: it is not
-                // in the cache; reading it took 2-3% of the samples, c7).
+                // A whole run: the entry is all new (and not read: it is not
+                // in the cache).
                 ChildOrder {
                     codes,
                     twin_values,
@@ -1308,7 +1283,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// The run finished: record it and set up the next one (of the next
     /// iteration if this one is exhausted). Returns false if the lane gave
     /// the cube up (`start_iteration`). Out of line and cold, to keep the
-    /// search loop's registers (part of c7; not measured separately).
+    /// search loop's registers.
     #[cold]
     #[inline(never)]
     fn next_run(&mut self, solver: &Solver) -> bool {
@@ -1344,7 +1319,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             let entry = self.run_state.runs[self.run_state.run_pos];
             self.run_state.run_pos += 1;
             // The job vectors are too big for L2 and the lanes interleave
-            // their streams: fetch the next entry's job early (part of c7).
+            // their streams: fetch the next entry's job early.
             // SAFETY: `runs` is not empty here and the position is clamped
             // below its length; entries index `child_orders` and `jobs`.
             unsafe {
@@ -1461,8 +1436,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // SAFETY: `job_pos < jobs.len()`.
             let job = *unsafe { self.jobs.get_unchecked(self.job_pos) };
             // The job vector is too big for L2 and the lanes interleave
-            // their streams: fetch the next jobs' line early (part of
-            // m2-jobs' +4.3% at 48T when added).
+            // their streams: fetch the next jobs' line early.
             let ahead = (self.job_pos + 8).min(self.jobs.len() - 1);
             // SAFETY: `ahead < jobs.len()`, and with `full` `child_orders` has
             // an entry per job.
@@ -1507,9 +1481,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
                 && normal_root::<QTM>(normal_moves, inverse_moves, remaining_depth)
             {
                 // Full-length jobs branch on the normal side, which their
-                // statistics per child (`ChildOrder::codes`) refer to (part
-                // of c7); in QTM only where `make_node` would, as tight
-                // roots are common there (see `normal_root`).
+                // statistics per child (`ChildOrder::codes`) refer to; in
+                // QTM only where `make_node` would (see `normal_root`).
                 Node {
                     moved: cube,
                     other: inverse,
@@ -1604,7 +1577,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// The depth and the top node's `todo` and `remaining_depth` are kept in
     /// registers across the loop (and written through to the stack): the
     /// exhaustion and pop branches, mispredicted often, then do not also wait
-    /// for store forwarding (+2.7% at 48T, +1.8% at 1T when added, p5-sched).
+    /// for store forwarding.
     ///
     /// `learned`: 1 more than the bound that the last child of the top node
     /// gives it (`learned_from`), 0 if none. Above `remaining_depth + 1` it
@@ -1622,19 +1595,14 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         let mut depth = self.depth;
         // SAFETY (every `get_unchecked(depth)` of `stack` below): the depth
         // stays below the target, and `start_iteration` asserts that the
-        // target is below MAXD. (No bounds checks in the lane loop: +1.1% at
-        // 48T when added, m2-nobc. None left on the search loops' paths at
-        // all, with the unchecked move tables and the job and run paths:
-        // m8's unsafe pass, stream +1.5% at 1T and +0.4% at 48T alone on
-        // f07b109; with m8's share-loop commit on f2cf828, -3.3% instructions
-        // per node, stream +3.2% at 1T and +1.3% at 48T.)
+        // target is below MAXD. (The search loops' paths have no bounds
+        // checks: they cost measurable speed.)
         let (mut todo, mut remaining_depth) = {
             let top = unsafe { self.stack.get_unchecked(depth) };
             (top.todo, top.remaining_depth)
         };
         loop {
-            // (Back-jump: a bound above the moves left ends the node. Not
-            // measured separately here; see `Solver::search`.)
+            // (Back-jump: a bound above the moves left ends the node.)
             if learned > remaining_depth + 1 || todo == 0 {
                 let mv = unsafe { self.stack.get_unchecked(depth) }.mv;
                 if depth == 0 {
@@ -1677,8 +1645,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.stats.nodes += 1;
             let node = unsafe { self.stack.get_unchecked_mut(depth) };
             node.todo = todo;
-            // Kind by table, not a division (part of m7's µop stack: +1.5% at
-            // 1T averaged over code offsets, even at 48T).
+            // Kind by table, not a division.
             // SAFETY: `mv < 18`; the table holds kinds below 3 (a value-range
             // hint).
             let kind = unsafe {
@@ -1694,8 +1661,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // or `child_remaining > max_value`, where no lookup can prune.
             // (`!(1..=max_value).contains(&child_remaining)` is the same
             // test, but LLVM then allocates the loop's registers
-            // differently. The one test: +1.1% when added, part of
-            // m4-micro's +7.7% at 48T.)
+            // differently.)
             if child_remaining.wrapping_sub(1) >= max_value {
                 if self.rare_child(mv, child_remaining) {
                     return Step::Found;
@@ -1713,8 +1679,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             // target, which is below MAXD.
             unsafe { self.stack.get_unchecked_mut(depth + 1) }.mv = mv as u8;
             // Only the cube looked up first: most X children are pruned by
-            // it (part of m7's µop stack: +1.5% at 1T averaged over code
-            // offsets, even at 48T).
+            // it.
             // SAFETY: `mv < 18`, and `kind` is `mv % 3`.
             let looked_up = unsafe {
                 let top = self.stack.get_unchecked(depth);
@@ -1740,9 +1705,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             debug_assert!(other_first || other_bound <= child_remaining);
             // The pending child's fields are written before the index, so
             // that they are not live across it (the hot loop is short of
-            // registers); a child pruned by its corner bound reads them back
-            // (part of m7's µop stack: +1.5% at 1T averaged over code
-            // offsets, even at 48T).
+            // registers); a child pruned by its corner bound reads them back.
             self.pending_other_bound = other_bound;
             self.phase = if other_first {
                 Phase::WaitOther
@@ -1855,7 +1818,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     }
 
     /// The pending lookup's value. Loaded before the phase dispatch, whose
-    /// mispredicts then do not delay it (part of m3-hht's +3.5% at 48T).
+    /// mispredicts then do not delay it.
     #[inline(always)]
     fn pending_value(&self, solver: &Solver) -> u8 {
         solver.value(self.pending_index, self.pending_corner_bound)
@@ -1868,8 +1831,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     fn resolve_other(&mut self, other_bound: u8, solver: &Solver) -> Option<u8> {
         // SAFETY: see `advance`. (A hint, not `get_unchecked` at the two
         // indexes below: the facts also reach the inlined `note` and
-        // `note_pruned_x`; with `get_unchecked` here the share loop had 39 more
-        // instructions and 9 more stack operands, the stream loop 11 and 5.)
+        // `note_pruned_x`, which makes both loops shorter.)
         unsafe {
             std::hint::assert_unchecked(self.depth < MAXD && self.pending_move < 18);
         }
@@ -1879,8 +1841,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         if other_bound > child_remaining {
             return Some(self.note_pruned_x(mv, other_bound));
         }
-        // (The X' sibling's value is stored only once X passed: part of m6-micro's
-        // resolve patch, +4.6% at 48T, +0.9% at 1T.)
+        // (The X' sibling's value is stored only once X passed.)
         self.stack[self.depth].other_bounds[mv + 2] = other_bound;
         // (The moved cube only now that X passed: see `advance`.)
         // SAFETY: the pending move is a move (and hinted above).
@@ -1917,8 +1878,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
             self.stack.get_unchecked(self.depth).remaining_depth
                 - cost_of::<QTM>(usize::from(self.pending_move))
         };
-        // (Only a cube with bound 0 can be solved: part of m6-micro's resolve
-        // patch.)
+        // (Only a cube with bound 0 can be solved.)
         if moved_bound > child_remaining || (moved_bound == 0 && self.pending_cube.is_solved()) {
             let learned = self.note(usize::from(self.pending_move), moved_bound.max(other_bound));
             return self.advance(solver, learned);
@@ -1929,8 +1889,8 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
         self.push_advance(moved_bound, other_bound, solver)
     }
 
-    /// `advance` out of line, for rare paths (and a lane's first lookup; no
-    /// idle phase: part of p5-sched's +3.2% at 48T, +1.6% at 1T).
+    /// `advance` out of line, for rare paths and a lane's first lookup (a
+    /// new lane has no phase of its own).
     #[inline(never)]
     fn advance_after(&mut self, solver: &Solver, learned: u8) -> Step {
         self.advance(solver, learned)
@@ -1941,8 +1901,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     /// general loop of `advance`): a fresh node has learned nothing, and its
     /// first move is an X move (move masks are whole faces, less half turns),
     /// which looks up the other side first.
-    /// (Within noise alone; against the p5-sched stack without it: +0.9% at
-    /// 1T, +0.6% at 48T.)
     #[inline(always)]
     #[expect(clippy::cast_possible_truncation, reason = "moves are below 18")]
     fn push_advance(&mut self, moved_bound: u8, other_bound: u8, solver: &Solver) -> Step {
@@ -2011,8 +1969,7 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
 
     /// The pending child as a node (see `push_child`): `make_node` of the
     /// child's normal and inverse cubes, worked out in terms of the moved
-    /// and the other side (no branch or select on the node's side: +0.3% at
-    /// 1T, "neutral" per its merge, m6-micro).
+    /// and the other side (no branch or select on the node's side).
     #[inline(always)]
     fn child_node(&self, moved: Cube, other: Cube, moved_bound: u8, other_bound: u8) -> Node {
         // SAFETY: the depth is below MAXD (see `advance`).
@@ -2108,8 +2065,6 @@ impl<const QTM: bool, const ALL: bool> Lane<QTM, ALL> {
     fn reconstruct(&self) -> Vec<u8> {
         let job = &self.jobs[self.run_state.current_job];
         let path = &self.stack[1..=self.depth];
-        // (One allocation of the final length, no premove Vec: 3.0 fewer
-        // reallocations and 0.4 fewer allocations per cube in 1T share mode.)
         let mut moves = Vec::with_capacity(usize::from(job.len) + path.len() + 1);
         moves.extend_from_slice(&job.moves[..usize::from(job.len)]);
         let normal_moves = path.iter().filter(|node| node.mv_normal);
@@ -2158,8 +2113,8 @@ fn with_job_mean(stats: &[f32; 18], stat: f32, children: u32, inverse_root: bool
 }
 
 /// Whether a full-length job root branches on the normal side: always in
-/// HTM (c7, where a split iteration's roots are not tight with values up
-/// to base + 3), in QTM where `make_node` would choose it (a tight normal
+/// HTM (a split iteration's roots are not tight there, with values up to
+/// base + 3), in QTM where `make_node` would choose it (a tight normal
 /// bound leaves the inverse side 12 moves to the normal side's 15, and
 /// tight roots are common in QTM's last iterations).
 #[inline(always)]
@@ -2386,8 +2341,7 @@ pub fn run_lanes_metric<const QTM: bool>(
             done(lane.cube_index, solution, lane.stats, seconds);
         }
     };
-    // The active lanes are `lanes[..n_active]` (no per-visit activity test:
-    // +1.9% when added, part of m4-micro's +7.7% at 48T).
+    // The active lanes are `lanes[..n_active]` (no activity test per visit).
     let mut n_active = 0;
     for index in 0..lanes.len() {
         if refill(&mut lanes[index], 0, &mut done) {
@@ -2402,9 +2356,8 @@ pub fn run_lanes_metric<const QTM: bool>(
     }
     // Single-pass round-robin: each visit resolves the lookup the lane
     // issued one round earlier, then advances it to its next lookup. Every
-    // lane has one miss in flight with a whole round of slack. (+15.9% at
-    // 48T over the 3-phase lockstep when added, single-pass.)
-    // (Rounds are numbered from 1.)
+    // lane has one miss in flight with a whole round of slack. (Rounds are
+    // numbered from 1.)
     let mut round = 0u64;
     while n_active > 0 && !stop.load(Relaxed) {
         round += 1;
