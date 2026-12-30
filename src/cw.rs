@@ -161,14 +161,16 @@ impl Again {
 /// (In whole words and without branches: the choice is unpredictable.)
 #[inline(always)]
 fn choose_side(last: [Last; 2], bounds: [u8; 2], again: Again, remaining: u8) -> (usize, u8) {
-    let mut allowed = last.map(|last| ALLOWED_AFTER[usize::from(last & 31)]);
-    let after = &mut allowed[usize::from(again.side & 1)];
-    let ruled_out = *after >> (again.face & 7) & u16::from(again.bound >= remaining);
-    *after -= ruled_out << 8 | ruled_out << (again.face & 7);
+    let [cube, twin] = last.map(|last| u32::from(ALLOWED_AFTER[usize::from(last & 31)]));
+    let bit = 16 * u32::from(again.side & 1) + u32::from(again.face & 7);
+    let mut allowed = cube | twin << 16;
+    let ruled_out = allowed >> bit & u32::from(again.bound >= remaining);
+    allowed -= ruled_out << bit | ruled_out << (bit & 16) << 8;
     // By the number of faces, then by the other side's bound.
-    let order = |side: usize| allowed[side] & 0xFF00 | u16::from(bounds[1 - side]);
-    let side = usize::from(order(1) < order(0));
-    (side, allowed[side].to_le_bytes()[0])
+    let cube_order = allowed & 0xFF00 | u32::from(bounds[1]);
+    let twin_order = allowed >> 16 & 0xFF00 | u32::from(bounds[0]);
+    let side = usize::from(twin_order < cube_order);
+    (side, (allowed >> (16 * side)).to_le_bytes()[0])
 }
 
 /// The face whose turn solves `cube`, if one does.
