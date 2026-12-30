@@ -23,6 +23,7 @@
 //!   cubes.
 //! * `atm`: the searches in ATM, which `solver` and `lanes` start (`pool`:
 //!   their threads; `reference`: the frame of the plain one).
+//! * `cw`: the mirror image that keeps turns clockwise.
 //! * `symstart`: for cubes with a symmetry, one job of each class of
 //!   equivalent job prefixes.
 //! * `solutions`: every distinct solution up to a length (all optimal
@@ -53,6 +54,7 @@ pub mod atm;
 pub mod cli;
 pub mod coord;
 pub mod cubie;
+pub mod cw;
 pub mod env;
 pub mod gen;
 pub mod hot;

@@ -156,6 +156,13 @@ fn sym_edge_vectors(
     Ok([classes, perm, perm_eo])
 }
 
+/// The mirror that takes every face to the opposite one (`cw`).
+fn inversion(syms: &[cubie::Symmetry]) -> Option<usize> {
+    let opposite = |mv: u8| 3 * ((mv / 3) ^ 1) + 2 - mv % 3;
+    syms.iter()
+        .position(|sym| (0u8..18).map(opposite).eq(sym.move_map))
+}
+
 fn main() -> Result<(), Error> {
     println!("cargo:rerun-if-changed=src/cubie.rs");
     println!("cargo:rerun-if-changed=build.rs");
@@ -254,6 +261,8 @@ fn main() -> Result<(), Error> {
     writeln!(s, "];")?;
     let mirrors = list(syms.iter().map(|sym| sym.mirror));
     writeln!(s, "pub static SYM_MIRROR: [bool; 48] = [{mirrors}];")?;
+    let inversion = inversion(&syms).ok_or("no inversion")?;
+    writeln!(s, "pub const SYM_INVERSION: usize = {inversion};")?;
     let inverses = list(inverses);
     writeln!(s, "pub static SYM_INVERSES: [u8; 48] = [{inverses}];")?;
     writeln!(s, "pub static SYM_MOVE_MAP: [[u8; 18]; 48] = [")?;

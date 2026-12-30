@@ -56,7 +56,7 @@
 //! costs 95 conjugations (~0.3 µs), and nothing else happens unless the cube
 //! has a symmetry.
 
-use crate::simd::Cube;
+use crate::simd::{Cube, SYM_MIRROR};
 use std::collections::HashMap;
 
 /// Exact classes are computed for levels of at most this many jobs (after
@@ -73,6 +73,8 @@ pub struct SymFilter {
     symmetries: [u8; 47],
     /// The cube also has an antisymmetry: `dedup` runs.
     antisymmetric: bool,
+    /// The filter of a search with clockwise turns only (`clockwise`).
+    clockwise: bool,
 }
 
 impl SymFilter {
@@ -81,22 +83,41 @@ impl SymFilter {
         n_symmetries: 0,
         symmetries: [0; 47],
         antisymmetric: false,
+        clockwise: false,
     };
 
     /// The filter of `cube` (with inverse `inverse`).
     #[must_use]
     pub fn new(cube: Cube, inverse: Cube) -> SymFilter {
+        SymFilter::among(0..48, cube, inverse)
+    }
+
+    /// The filter of `cube` in a search with clockwise turns only (`cw`),
+    /// `twin` being its twin (the mirror image of its inverse): of the
+    /// symmetries only the rotations take clockwise turns to clockwise ones,
+    /// and what is as far from solved as the cube is its twin, not its
+    /// inverse. So an antisymmetry is here a rotation of the cube to its
+    /// twin.
+    #[must_use]
+    pub fn clockwise(cube: Cube, twin: Cube) -> SymFilter {
+        SymFilter {
+            clockwise: true,
+            ..SymFilter::among(rotations(), cube, twin)
+        }
+    }
+
+    /// The symmetries of `cube` among `syms`, and whether one of these takes
+    /// it to `other`.
+    fn among(syms: impl Iterator<Item = u8>, cube: Cube, other: Cube) -> SymFilter {
         let mut filter = SymFilter::NONE;
-        let mut antisymmetric = false;
-        for sym in 0..48u8 {
+        for sym in syms {
             let conjugate = cube.transform(usize::from(sym));
             if sym > 0 && conjugate.equals(cube) {
                 filter.symmetries[usize::from(filter.n_symmetries)] = sym;
                 filter.n_symmetries += 1;
             }
-            antisymmetric |= conjugate.equals(inverse);
+            filter.antisymmetric |= conjugate.equals(other);
         }
-        filter.antisymmetric = antisymmetric;
         filter
     }
 
@@ -204,6 +225,26 @@ impl SymFilter {
             })
     }
 
+    /// `keep` for a job of clockwise quarter turns (CW), those of opposite
+    /// faces in the order of `cw`: the first face's before the second's.
+    #[must_use]
+    pub fn keep_clockwise_turns(&self, moves: &[u8]) -> bool {
+        let conjugates = move_conjugates();
+        self.symmetries[..usize::from(self.n_symmetries)]
+            .iter()
+            .all(|&sym| {
+                let mut image = [0u8; crate::pool::MAX_JOB_LEN];
+                for (image_move, &mv) in image.iter_mut().zip(moves) {
+                    *image_move = conjugates[usize::from(sym)][usize::from(mv)];
+                }
+                let image = &mut image[..moves.len()];
+                for run in image.chunk_by_mut(|a, b| a / 6 == b / 6) {
+                    run.sort_unstable();
+                }
+                *image >= *moves
+            })
+    }
+
     /// Keep only the smallest job (by `moves`) of each class of equivalent
     /// positions (`position`) among `jobs`, a whole level (same length), in
     /// order. Does nothing unless the cube has a symmetry and an
@@ -217,7 +258,17 @@ impl SymFilter {
         if !self.dedups() || jobs.len() > DEDUP_MAX_JOBS {
             return;
         }
-        let keys: Vec<(u64, u128)> = jobs.iter().map(|job| class_key(position(job))).collect();
+        let keys: Vec<(u64, u128)> = jobs
+            .iter()
+            .map(|job| {
+                let cube = position(job);
+                if self.clockwise {
+                    rotation_class_key(cube)
+                } else {
+                    class_key(cube)
+                }
+            })
+            .collect();
         // The smallest job of each class.
         let mut smallest: HashMap<(u64, u128), usize> = HashMap::with_capacity(jobs.len());
         for (i, key) in keys.iter().enumerate() {
@@ -271,6 +322,26 @@ fn class_key(cube: Cube) -> (u64, u128) {
             ]
         })
         .fold((u64::MAX, u128::MAX), std::cmp::min)
+}
+
+/// `class_key` in a search with clockwise turns only (`cw`): of the
+/// rotations of `cube` and of its twin.
+fn rotation_class_key(cube: Cube) -> (u64, u128) {
+    let twin = crate::cw::twin_of_inverse(cube.inverse());
+    rotations()
+        .map(usize::from)
+        .flat_map(|sym| {
+            [
+                position_key(cube.transform(sym)),
+                position_key(twin.transform(sym)),
+            ]
+        })
+        .fold((u64::MAX, u128::MAX), std::cmp::min)
+}
+
+/// The symmetries that are rotations.
+fn rotations() -> impl Iterator<Item = u8> {
+    (0..48).filter(|&sym| !SYM_MIRROR[usize::from(sym)])
 }
 
 #[cfg(test)]
