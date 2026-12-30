@@ -10,8 +10,7 @@
 
 use crate::parallel::WorkerPanicked;
 use crate::tables::{
-    entry_low_bits, h48_bytes, h48_rows, Codes, H48Meta, H48Table, Memory, TableError,
-    WORDS_PER_ROW,
+    entry_low_bits, h48_rows, Codes, H48Meta, H48Table, TableError, WORDS_PER_ROW,
 };
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -89,8 +88,7 @@ pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, Tab
     // SAFETY: source words are only loaded, never mutated.
     let source_words = unsafe { source.memory.words()? };
     let (rows, factor) = collapse_shape(k, source.meta.k, source_words.len())?;
-    let memory =
-        Memory::anonymous(usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))?)?;
+    let memory = crate::table_memory(k)?;
     // SAFETY: fresh writable memory, read only after all workers finish.
     let words = unsafe { memory.words()? };
     par_rows(rows, threads, |row| {
@@ -101,12 +99,7 @@ pub fn derive(source: &H48Table, k: u32, threads: usize) -> Result<H48Table, Tab
     })?;
     Ok(H48Table {
         memory,
-        meta: H48Meta {
-            k,
-            base: source.meta.base,
-            metric: source.meta.metric,
-            codes: source.meta.codes,
-        },
+        meta: H48Meta { k, ..source.meta },
     })
 }
 

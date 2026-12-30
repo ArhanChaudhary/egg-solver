@@ -139,89 +139,65 @@ pub unsafe fn generate_metric(
         return Err(TableError::Generate("invalid generation metadata".into()));
     }
     let allocate = |k: u32, path: Option<&str>| -> Result<Memory, TableError> {
-        let len = h48_bytes(k);
-        let too_large = |_| TableError::TooLarge(k);
-        match path {
-            Some(path) => {
-                // (Room for the trailer after the data.)
-                let file_len = tables::file::file_bytes(len, tables::file::is_hugetlbfs(path));
-                let file_len = usize::try_from(file_len).map_err(too_large)?;
-                // SAFETY: the caller grants exclusive access to output files.
-                unsafe { Memory::map_file(path, file_len, true) }
-                    .map_err(tables::file::io_error(path))
-            }
-            None => Memory::anonymous(usize::try_from(len).map_err(too_large)?),
-        }
+        let Some(path) = path else {
+            return table_memory(k);
+        };
+        // (Room for the trailer after the data.)
+        let file_len = tables::file::file_bytes(h48_bytes(k), tables::file::is_hugetlbfs(path));
+        let file_len = usize::try_from(file_len).map_err(|_| TableError::TooLarge(k))?;
+        // SAFETY: the caller grants exclusive access to output files.
+        unsafe { Memory::map_file(path, file_len, true) }.map_err(tables::file::io_error(path))
+    };
+    let meta = |k: u32, base: u8| H48Meta {
+        k,
+        base,
+        metric,
+        codes: Codes::Min,
     };
     let memory = allocate(k, out)?;
     let derived_memory: Vec<Memory> = derived
         .iter()
         .map(|(dk, _, path)| allocate(*dk, path.as_deref()))
         .collect::<Result<_, _>>()?;
-    let derived_words = derived_memory
+    let derived_words = derived
         .iter()
+        .zip(&derived_memory)
         // SAFETY: fresh writable mappings, shared only through atomic words
         // until generation has joined every worker.
-        .map(|memory| unsafe { memory.words() })
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|((dk, dbase, _), memory)| Ok((meta(*dk, *dbase), unsafe { memory.words()? })))
+        .collect::<Result<_, TableError>>()?;
     let generator = gen::Generator {
         corners,
         k,
         base,
         threads,
-        derived: derived
-            .iter()
-            .zip(derived_words)
-            .map(|((dk, dbase, _), words)| {
-                (
-                    H48Meta {
-                        k: *dk,
-                        base: *dbase,
-                        metric,
-                        codes: Codes::Min,
-                    },
-                    words,
-                )
-            })
-            .collect(),
+        derived: derived_words,
         metric,
     };
     // SAFETY: fresh writable memory, not exposed to readers before this ends.
     let _counts = unsafe { generator.run(&memory)? };
-    let table = H48Table {
-        memory,
-        meta: H48Meta {
-            k,
-            base,
-            metric,
-            codes: Codes::Min,
-        },
+    // The table in `memory`, with its trailer written if it has a file.
+    let finish = |memory, meta, path: Option<&str>| -> Result<H48Table, TableError> {
+        let table = H48Table { memory, meta };
+        if let Some(path) = path {
+            // SAFETY: output storage is exclusively owned; no trailer view is live.
+            unsafe { tables::file::write_trailer(path, &table.trailer(threads)?) }?;
+        }
+        Ok(table)
     };
-    if let Some(path) = out {
-        // SAFETY: output storage is exclusively owned; no trailer view is live.
-        unsafe { tables::file::write_trailer(path, &table.trailer(threads)?) }?;
-    }
+    let table = finish(memory, meta(k, base), out)?;
     let derived_tables = derived
         .iter()
         .zip(derived_memory)
-        .map(|((dk, dbase, path), memory)| {
-            let table = H48Table {
-                memory,
-                meta: H48Meta {
-                    k: *dk,
-                    base: *dbase,
-                    metric,
-                    codes: Codes::Min,
-                },
-            };
-            if let Some(path) = path {
-                // SAFETY: output storage is exclusively owned; no trailer view is live.
-                unsafe { tables::file::write_trailer(path, &table.trailer(threads)?) }?;
-            }
-            Ok(table)
-        })
-        .collect::<Result<_, TableError>>()?;
+        .map(|((dk, dbase, path), memory)| finish(memory, meta(*dk, *dbase), path.as_deref()))
+        .collect::<Result<_, _>>()?;
     Ok((table, derived_tables))
+}
+
+/// Anonymous memory for a table hk.
+fn table_memory(k: u32) -> Result<Memory, TableError> {
+    let len = usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))?;
+    Memory::anonymous(len)
 }
 
 /// Generate HTM hk of any k (0..=11) in anonymous memory:
@@ -322,8 +298,7 @@ fn generate_by_dfs(
         codes,
     };
     let generator = gen::dfs::Generator::new(corners, settings)?;
-    let len = usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))?;
-    let memory = Memory::anonymous(len)?;
+    let memory = table_memory(k)?;
     let rows = 0..h48_rows(k);
     // SAFETY: our fresh writable mapping, read only after generation ends.
     let words = unsafe { memory.words()? };
@@ -392,38 +367,21 @@ mod safe_api_tests {
     #[test]
     fn safe_api_checks_table_memory_and_metadata() {
         assert!(Memory::anonymous(usize::MAX).is_err());
-        for meta in [
-            H48Meta {
-                k: 12,
-                base: 2,
-                metric: Metric::Htm,
-                codes: Codes::Min,
-            },
-            H48Meta {
-                k: 0,
-                base: 13,
-                metric: Metric::Htm,
-                codes: Codes::Min,
-            },
-            H48Meta {
-                k: 0,
-                base: 2,
-                metric: Metric::Htm,
-                codes: Codes::Min,
-            },
-        ] {
-            assert!(H48Table::from_memory(Memory::anonymous(4096).unwrap(), meta).is_err());
+        let meta = |k, base| H48Meta {
+            k,
+            base,
+            metric: Metric::Htm,
+            codes: Codes::Min,
+        };
+        for (k, base) in [(12, 2), (0, 13), (0, 2)] {
+            let memory = Memory::anonymous(4096).unwrap();
+            assert!(H48Table::from_memory(memory, meta(k, base)).is_err());
         }
         // An intentionally undersized internal fixture also exercises get's
         // allocation check. External code cannot construct this table.
         let table = H48Table {
             memory: Memory::anonymous(4096).unwrap(),
-            meta: H48Meta {
-                k: 0,
-                base: 2,
-                metric: Metric::Htm,
-                codes: Codes::Min,
-            },
+            meta: meta(0, 2),
         };
         assert_eq!(table.get(0), Some((0, 0)));
         assert_eq!(table.get(16383), Some((0, 0)));
