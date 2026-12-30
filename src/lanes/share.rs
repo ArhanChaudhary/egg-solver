@@ -4292,6 +4292,73 @@ mod tests {
     use super::*;
     use crate::cubie::Move;
     use crate::tables::{Cocsep, H48Table};
+    use std::sync::OnceLock;
+
+    /// A tiny search: corner depths cut at 4 moves and an empty table of
+    /// base 2.
+    fn tiny_solver() -> Solver<'static> {
+        static TABLES: OnceLock<(Cocsep, H48Table)> = OnceLock::new();
+        let (corners, table) =
+            TABLES.get_or_init(|| (Cocsep::truncated(4), H48Table::zeroed(0, 2)));
+        Solver::new(corners, table)
+    }
+
+    /// `count` scrambles of random moves (`length(i)` for the i-th).
+    fn scrambles(seed: u64, count: usize, length: impl Fn(usize) -> usize) -> Vec<CubieCube> {
+        let mut rng = crate::cubie::Rng(seed);
+        let mut scramble = |i| {
+            let moves: Vec<u8> = (0..length(i))
+                .map(|_| u8::try_from(rng.below(18)).unwrap())
+                .collect();
+            CubieCube::SOLVED.apply_moves(&moves).unwrap()
+        };
+        (0..count).map(&mut scramble).collect()
+    }
+
+    /// Call `work` on `threads` threads. A panic sets `stop` (else the other
+    /// threads could wait for its jobs forever and the test would hang).
+    fn on_pool_threads(threads: usize, stop: &AtomicBool, work: impl Fn() + Sync) {
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let work = std::panic::AssertUnwindSafe(&work);
+                    if let Err(panic) = std::panic::catch_unwind(work) {
+                        stop.store(true, Relaxed);
+                        std::panic::resume_unwind(panic);
+                    }
+                });
+            }
+        });
+    }
+
+    /// List the solutions of `cubes` on a pool of (threads, lanes, cubes in
+    /// progress): the lists reported for each cube, and the pool's event
+    /// counters.
+    fn lists_with_pool(
+        solver: &Solver,
+        cubes: &[CubieCube],
+        (threads, nlanes, max_active): (usize, usize, usize),
+        options: Options,
+    ) -> (Vec<Vec<Solutions>>, [u64; NCOUNT]) {
+        let get = |i: usize| cubes.get(i).copied();
+        let reports = Mutex::new(vec![Vec::new(); cubes.len()]);
+        let done = |i: usize, list: Solutions, _: Stats, _: f64| {
+            reports.lock()[i].push(list);
+        };
+        let mode = AllMode {
+            options,
+            done: &done,
+            lists: Mutex::new(BTreeMap::new()),
+        };
+        let pool = Pool::new(&get, max_active, threads);
+        let stop = AtomicBool::new(false);
+        on_pool_threads(threads, &stop, || {
+            pool.run_all(solver, nlanes, &stop, &mode);
+        });
+        assert!(mode.lists.lock().is_empty(), "a list was not reported");
+        let counts = *pool.counters.lock();
+        (reports.into_inner(), counts)
+    }
 
     /// Solve `cubes` with a pool of `threads` threads of `nlanes` lanes and at
     /// most `max_active` cubes in progress; checks each cube is reported once.
@@ -4322,24 +4389,12 @@ mod tests {
         settings(&mut pool);
         let solutions = Mutex::new(vec![None; cubes.len()]);
         let stop = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    // A panic stops the other threads (else they could wait
-                    // for its jobs forever and the test would hang).
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        pool.run(solver, nlanes, &stop, |i, solution, _, _| {
-                            let mut all = solutions.lock();
-                            assert!(all[i].is_none(), "cube {i} reported twice");
-                            all[i] = Some(solution);
-                        });
-                    }));
-                    if let Err(e) = result {
-                        stop.store(true, Relaxed);
-                        std::panic::resume_unwind(e);
-                    }
-                });
-            }
+        on_pool_threads(threads, &stop, || {
+            pool.run(solver, nlanes, &stop, |i, solution, _, _| {
+                let mut all = solutions.lock();
+                assert!(all[i].is_none(), "cube {i} reported twice");
+                all[i] = Some(solution);
+            });
         });
         let solutions = solutions.into_inner();
         let solutions = solutions
@@ -4358,9 +4413,7 @@ mod tests {
     /// published is still handled by its creator (which must have joined it).
     #[test]
     fn share_fresh_cube_solved_by_others_at_once() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let cubes: Vec<CubieCube> = (0..6)
             .map(|m| CubieCube::SOLVED.apply_move(Move::ALL[3 * m]))
             .collect();
@@ -4377,9 +4430,7 @@ mod tests {
     /// worker can finish its jobs and rebuild the next iteration.
     #[test]
     fn share_trace_publication_with_immediate_workers() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let cubes = [
             CubieCube::SOLVED
                 .apply_moves(&[0, 6, 12, 3, 9, 15])
@@ -4410,19 +4461,9 @@ mod tests {
     fn share_protocol_with_tiny_search() {
         // Corner depths cut at 4 and base 2: lookups at remaining depth <= 6,
         // where local splits (4) and donations (5) happen; jobs from target 6.
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
-        let mut rng = crate::cubie::Rng(77);
+        let solver = tiny_solver();
         let count = if cfg!(miri) { 5 } else { 64 };
-        let cubes: Vec<CubieCube> = (0..count)
-            .map(|i| {
-                let moves: Vec<u8> = (0..i % 7)
-                    .map(|_| u8::try_from(rng.below(18)).unwrap())
-                    .collect();
-                CubieCube::SOLVED.apply_moves(&moves).unwrap()
-            })
-            .collect();
+        let cubes = scrambles(77, count, |i| i % 7);
         let optimal: Vec<usize> = cubes
             .iter()
             .map(|c| solver.solve(c).0.unwrap().len())
@@ -4464,19 +4505,9 @@ mod tests {
     /// job ends); a thread that finds `stop` set returns none.
     #[test]
     fn share_run_returns_the_work_of_its_lanes() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
-        let mut rng = crate::cubie::Rng(78);
+        let solver = tiny_solver();
         let count = if cfg!(miri) { 5 } else { 48 };
-        let cubes: Vec<CubieCube> = (0..count)
-            .map(|i| {
-                let moves: Vec<u8> = (0..i % 7)
-                    .map(|_| u8::try_from(rng.below(18)).unwrap())
-                    .collect();
-                CubieCube::SOLVED.apply_moves(&moves).unwrap()
-            })
-            .collect();
+        let cubes = scrambles(78, count, |i| i % 7);
         let get = |i: usize| cubes.get(i).copied();
         let configs: &[(usize, usize, usize)] = if cfg!(miri) {
             &[(2, 2, usize::MAX)]
@@ -4524,19 +4555,9 @@ mod tests {
     /// while solutions were being recorded.
     #[test]
     fn share_all_solutions_with_tiny_search() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
-        let mut rng = crate::cubie::Rng(78);
+        let solver = tiny_solver();
         let (count, longest, plus) = if cfg!(miri) { (4, 3, 1) } else { (30, 5, 2) };
-        let cubes: Vec<CubieCube> = (0..count)
-            .map(|i| {
-                let moves: Vec<u8> = (0..i % longest)
-                    .map(|_| u8::try_from(rng.below(18)).unwrap())
-                    .collect();
-                CubieCube::SOLVED.apply_moves(&moves).unwrap()
-            })
-            .collect();
+        let cubes = scrambles(78, count, |i| i % longest);
         let options = Options::plus(plus);
         let want: Vec<Solutions> = cubes
             .iter()
@@ -4558,43 +4579,15 @@ mod tests {
         };
         let mut counts = [0u64; NCOUNT];
         for &(threads, nlanes, max_active) in configs {
-            let get = |i: usize| cubes.get(i).copied();
-            let lists = Mutex::new(vec![None; cubes.len()]);
-            let done = |i: usize, list: Solutions, _: Stats, _: f64| {
-                let mut lists = lists.lock();
-                assert!(lists[i].is_none(), "cube {i} reported twice");
-                lists[i] = Some(list);
-            };
-            let mode = AllMode {
-                options,
-                done: &done,
-                lists: Mutex::new(BTreeMap::new()),
-            };
-            let pool = Pool::new(&get, max_active, threads);
-            let stop = AtomicBool::new(false);
-            std::thread::scope(|scope| {
-                for _ in 0..threads {
-                    scope.spawn(|| {
-                        // A panic stops the other threads (else they could
-                        // wait for its jobs forever).
-                        let run = || pool.run_all(&solver, nlanes, &stop, &mode);
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                        if let Err(e) = result {
-                            stop.store(true, Relaxed);
-                            std::panic::resume_unwind(e);
-                        }
-                    });
-                }
-            });
-            assert!(mode.lists.lock().is_empty(), "a list was not reported");
-            for (sum, count) in counts.iter_mut().zip(*pool.counters.lock()) {
+            let shape = (threads, nlanes, max_active);
+            let (reports, counted) = lists_with_pool(&solver, &cubes, shape, options);
+            for (sum, count) in counts.iter_mut().zip(counted) {
                 *sum += count;
             }
-            let lists = lists.into_inner();
-            for (i, (list, want)) in lists.iter().zip(&want).enumerate() {
+            for (i, (lists, want)) in reports.iter().zip(&want).enumerate() {
                 assert_eq!(
-                    list.as_ref(),
-                    Some(want),
+                    lists[..],
+                    *std::slice::from_ref(want),
                     "cube {i}: {threads} threads, {nlanes} lanes, {max_active} cubes"
                 );
             }
@@ -4613,16 +4606,8 @@ mod tests {
     /// moves runs on jobs, the ones below are split between lanes and
     /// threads). Under Miri: 4 scrambles of 0 to 2 moves, up to 3 moves.
     fn early_lists(solver: &Solver) -> (Vec<CubieCube>, Options<'static>, Vec<Solutions>) {
-        let mut rng = crate::cubie::Rng(79);
         let (count, longest, limit) = if cfg!(miri) { (4, 3, 3) } else { (8, 4, 6) };
-        let cubes: Vec<CubieCube> = (0..count)
-            .map(|i| {
-                let moves: Vec<u8> = (0..(i + 2) % longest)
-                    .map(|_| u8::try_from(rng.below(18)).unwrap())
-                    .collect();
-                CubieCube::SOLVED.apply_moves(&moves).unwrap()
-            })
-            .collect();
+        let cubes = scrambles(79, count, |i| (i + 2) % longest);
         let options = Options::max_length(limit);
         let whole: Vec<Solutions> = cubes
             .iter()
@@ -4709,9 +4694,7 @@ mod tests {
     #[test]
     fn share_lists_stop_at_the_time_limit() {
         use std::time::Duration;
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let (cubes, options, whole) = early_lists(&solver);
         let limits: &[Duration] = if cfg!(miri) {
             &[Duration::ZERO, Duration::from_millis(30)]
@@ -4725,35 +4708,8 @@ mod tests {
         for &limit in limits {
             let options = options.with_time_limit(limit);
             for &(threads, nlanes, max_active) in early_shapes() {
-                let get = |i: usize| cubes.get(i).copied();
-                let reports = Mutex::new(vec![Vec::new(); cubes.len()]);
-                let done = |i: usize, list: Solutions, _: Stats, _: f64| {
-                    reports.lock()[i].push(list);
-                };
-                let mode = AllMode {
-                    options,
-                    done: &done,
-                    lists: Mutex::new(BTreeMap::new()),
-                };
-                let pool = Pool::new(&get, max_active, threads);
-                let stop = AtomicBool::new(false);
-                std::thread::scope(|scope| {
-                    for _ in 0..threads {
-                        scope.spawn(|| {
-                            // A panic stops the other threads (else they
-                            // could wait for its jobs forever).
-                            let run = || pool.run_all(&solver, nlanes, &stop, &mode);
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                            if let Err(e) = result {
-                                stop.store(true, Relaxed);
-                                std::panic::resume_unwind(e);
-                            }
-                        });
-                    }
-                });
-                assert!(mode.lists.lock().is_empty(), "a list was not reported");
-                let reports = reports.into_inner();
+                let shape = (threads, nlanes, max_active);
+                let (reports, _) = lists_with_pool(&solver, &cubes, shape, options);
                 for (i, lists) in reports.iter().enumerate() {
                     let what = format!(
                         "limit {limit:?}, cube {i}: {threads} threads, {nlanes} lanes, \
@@ -4800,9 +4756,7 @@ mod tests {
             /// By another thread, once a cube was taken.
             Outside,
         }
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let (cubes, options, whole) = early_lists(&solver);
         let mut cancelled = 0;
         for when in [
@@ -4873,19 +4827,9 @@ mod tests {
     /// `Solver::solve`, also when the pass is shared by lanes and threads.
     #[test]
     fn share_first_pass_reports_the_shortest_solution() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
-        let mut rng = crate::cubie::Rng(91);
+        let solver = tiny_solver();
         let count = if cfg!(miri) { 3 } else { 40 };
-        let cubes: Vec<CubieCube> = (0..count)
-            .map(|i| {
-                let moves: Vec<u8> = (0..4 + i % 4)
-                    .map(|_| u8::try_from(rng.below(18)).unwrap())
-                    .collect();
-                CubieCube::SOLVED.apply_moves(&moves).unwrap()
-            })
-            .collect();
+        let cubes = scrambles(91, count, |i| 4 + i % 4);
         let optimal: Vec<usize> = cubes
             .iter()
             .map(|c| solver.solve(c).0.unwrap().len())
@@ -5008,6 +4952,15 @@ mod tests {
         });
     }
 
+    /// Sort the jobs of `inner` in stages.
+    fn sort_in_stages(inner: &mut Inner) {
+        let mut next = Some((ST_KEYS, sort_setup(inner)));
+        while let Some((stage, tasks)) = next {
+            run_sort_stage(inner, stage, tasks);
+            next = sort_stage_done(inner, stage);
+        }
+    }
+
     /// A split iteration's staged sort: each job's root children run once,
     /// in its first-part run (a lead of the cube above the threshold: its
     /// group) or its rest run; the first-part runs by decreasing lead
@@ -5057,15 +5010,7 @@ mod tests {
         inner.read_tag = tag;
         inner.b = Bufs::sized();
         inner.sort_by = SortBy::LastStatistics;
-        let mut tasks = sort_setup(&mut inner);
-        let mut stage = ST_KEYS;
-        loop {
-            run_sort_stage(&inner, stage, tasks);
-            match sort_stage_done(&mut inner, stage) {
-                Some((next_stage, next_tasks)) => (stage, tasks) = (next_stage, next_tasks),
-                None => break,
-            }
-        }
+        sort_in_stages(&mut inner);
         let threshold = inner.lead_threshold;
         assert!(threshold > 48 && threshold < 200, "{threshold}");
         let first = inner.runs.len() - n;
@@ -5170,15 +5115,12 @@ mod tests {
 
     /// Entries of a first pass dropped as useless (a solution as short was
     /// found) are counted down at once, also when they were the last
-    /// pending jobs of the thread's share of a cube not solved yet. (They
-    /// were left outstanding until the cube was reported, and a thread
-    /// leaving the pool before released them so: the debug check in
-    /// `Worker::release` failed.) Two workers driven by hand, in one thread.
+    /// pending jobs of the thread's share of a cube not solved yet. (Else a
+    /// thread leaving the pool early would release the cube with jobs not
+    /// counted down.) Two workers driven by hand, in one thread.
     #[test]
     fn first_pass_dropped_entries_are_counted_down() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let cube = first_pass_cube(&solver);
         let get = |i: usize| (i == 0).then_some(cube);
         // (Two threads, one cube: not few, so builds are serial.)
@@ -5237,9 +5179,7 @@ mod tests {
     /// is of no use. (It was reported, and could be reported first.)
     #[test]
     fn first_pass_reports_no_longer_solution_while_reporting_one() {
-        let corners = Cocsep::truncated(4);
-        let table = H48Table::zeroed(0, 2);
-        let solver = Solver::new(&corners, &table);
+        let solver = tiny_solver();
         let cube = first_pass_cube(&solver);
         let get = |i: usize| (i == 0).then_some(cube);
         let pool = Pool::new(&get, 1, 2);
@@ -5315,15 +5255,7 @@ mod tests {
             assert!(serial.iter().map(id).eq(want_t.iter().map(id)), "n = {n}");
             let mut inner = Inner::new(jobs, target);
             inner.b = Bufs::sized();
-            let mut tasks = sort_setup(&mut inner);
-            let mut stage = ST_KEYS;
-            loop {
-                run_sort_stage(&inner, stage, tasks);
-                match sort_stage_done(&mut inner, stage) {
-                    Some((next_stage, next_tasks)) => (stage, tasks) = (next_stage, next_tasks),
-                    None => break,
-                }
-            }
+            sort_in_stages(&mut inner);
             assert!(
                 inner.jobs.iter().map(id).eq(want_t.iter().map(id)),
                 "n = {n}"
