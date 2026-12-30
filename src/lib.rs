@@ -175,7 +175,7 @@ pub unsafe fn generate_metric(
         metric,
     };
     // SAFETY: fresh writable memory, not exposed to readers before this ends.
-    let _counts = unsafe { generator.run(&memory)? };
+    unsafe { generator.run(&memory) }?;
     // The table in `memory`, with its trailer written if it has a file.
     let finish = |memory, meta, path: Option<&str>| -> Result<H48Table, TableError> {
         let table = H48Table { memory, meta };

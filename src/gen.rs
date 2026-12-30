@@ -47,18 +47,19 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 /// A table generation: the table (`k`, `base`) and the derived tables to
-/// fill along.
-pub struct Generator<'a> {
-    pub corners: &'a Cocsep,
+/// fill along. (`generate_metric` checks the settings.)
+pub(crate) struct Generator<'a> {
+    pub(crate) corners: &'a Cocsep,
     /// 0 or 11 (a true coordinate: every neighbor of an entry is known).
-    pub k: u32,
-    pub base: u8,
-    pub threads: usize,
-    /// Derived tables (`k` < the main table's) and their memory (as words:
-    /// `Memory::words`).
-    pub derived: Vec<(H48Meta, &'a [AtomicU64])>,
+    pub(crate) k: u32,
+    /// At most `Metric::max_base`, as those of the derived tables.
+    pub(crate) base: u8,
+    pub(crate) threads: usize,
+    /// Derived tables (`k` at most the main table's) and their memory (as
+    /// words: `Memory::words`).
+    pub(crate) derived: Vec<(H48Meta, &'a [AtomicU64])>,
     /// The metric of the distances (the derived tables' too).
-    pub metric: Metric,
+    pub(crate) metric: Metric,
 }
 
 /// Entries whose neighbors a backward step looks up together.
@@ -121,7 +122,7 @@ fn clear(words: &[AtomicU64], threads: usize) -> Result<(), WorkerPanicked> {
 }
 
 /// A move of a BFS step.
-pub trait Step: Copy + Send + Sync + 'static {
+pub(crate) trait Step: Copy + Sync {
     /// `cube` followed by this move.
     fn apply(self, cube: Cube) -> Cube;
 }
@@ -134,8 +135,8 @@ impl Step for Move {
 }
 
 /// A turn of an axis (`atm::moves`), a step in ATM.
-#[derive(Clone, Copy, Debug)]
-pub struct AxisTurn(u8);
+#[derive(Clone, Copy)]
+pub(crate) struct AxisTurn(u8);
 
 impl Step for AxisTurn {
     #[inline(always)]
@@ -145,7 +146,7 @@ impl Step for AxisTurn {
 }
 
 /// The 45 turns of an axis, in the order of `atm::moves`.
-pub static AXIS_MOVES: [AxisTurn; axis::N_MOVES] = {
+pub(crate) static AXIS_MOVES: [AxisTurn; axis::N_MOVES] = {
     let mut moves = [AxisTurn(0); axis::N_MOVES];
     let mut mv = 0u8;
     while (mv as usize) < axis::N_MOVES {
@@ -156,7 +157,7 @@ pub static AXIS_MOVES: [AxisTurn; axis::N_MOVES] = {
 };
 
 /// The 12 quarter turns.
-pub const QUARTER_MOVES: [Move; 12] = [
+pub(crate) const QUARTER_MOVES: [Move; 12] = [
     Move::U,
     Move::U3,
     Move::D,
@@ -181,7 +182,7 @@ pub const fn has_bfs(k: u32, metric: Metric) -> bool {
 /// The 6 counterclockwise quarter turns. A cube that clockwise turns solve is
 /// reached from the solved one by their inverses, last one first: the steps
 /// of a CW table.
-pub const COUNTERCLOCKWISE_MOVES: [Move; 6] =
+pub(crate) const COUNTERCLOCKWISE_MOVES: [Move; 6] =
     [Move::U3, Move::D3, Move::R3, Move::L3, Move::F3, Move::B3];
 
 /// A cube of table entry `index`.
@@ -349,17 +350,16 @@ impl Generator<'_> {
         index_sym(cube, entry_sym_to_rep(entry), entry_class(entry), shape)
     }
 
-    /// Run the BFS, filling `memory` and the derived tables. Returns the
-    /// number of entries per depth.
+    /// Run the BFS, filling `memory` and the derived tables.
     ///
     /// # Safety
     /// `memory` must be writable, with no other access or immutable byte
     /// reference to its contents until generation finishes.
     ///
     /// # Errors
-    /// If `k` is not 0 or 11 (the BFS needs a true coordinate), a memory is
-    /// smaller than its table, or a thread panicked.
-    pub unsafe fn run(&self, memory: &Memory) -> Result<Vec<u64>, TableError> {
+    /// If the metric is CW, a memory is smaller than its table, or a thread
+    /// panicked.
+    pub(crate) unsafe fn run(&self, memory: &Memory) -> Result<(), TableError> {
         // SAFETY: the caller's contract.
         unsafe {
             match self.metric {
@@ -373,22 +373,6 @@ impl Generator<'_> {
         }
     }
 
-    /// Whether there is a BFS for these settings, with bases that the
-    /// searches can use.
-    fn check(&self) -> Result<(), TableError> {
-        if !has_bfs(self.k, self.metric) {
-            return Err(TableError::Generate(format!(
-                "BFS only on true coordinates (h0, h11), not h{}",
-                self.k
-            )));
-        }
-        let max_base = self.metric.max_base();
-        if self.base > max_base || self.derived.iter().any(|(meta, _)| meta.base > max_base) {
-            return Err(TableError::Generate(format!("base above {max_base}")));
-        }
-        Ok(())
-    }
-
     /// `run` over the moves `steps`, `WIDTH` of them at once in a backward
     /// step.
     ///
@@ -398,8 +382,7 @@ impl Generator<'_> {
         &self,
         memory: &Memory,
         steps: &[S],
-    ) -> Result<Vec<u64>, TableError> {
-        self.check()?;
+    ) -> Result<(), TableError> {
         let n_words = table_words(self.k)?;
         // SAFETY: the caller grants writable memory without byte aliases.
         let words = unsafe { memory.words()? };
@@ -434,7 +417,6 @@ impl Generator<'_> {
             }
         }
         let entries: u64 = h48_rows(self.k) * 495;
-        let mut counts = vec![start.len() as u64];
         let mut total = start.len() as u64;
         let mut frontier = total;
         progress::line(format_args!("[gen h{}] depth 0: {} entries", self.k, total));
@@ -475,7 +457,6 @@ impl Generator<'_> {
                 progress::advance(1);
             })?;
             let count = new_entries.load(Relaxed);
-            counts.push(count);
             total += count;
             frontier = count;
             progress::line(format_args!(
@@ -491,8 +472,7 @@ impl Generator<'_> {
             last + 1,
             entries - total
         ));
-        counts.push(entries - total);
-        Ok(counts)
+        Ok(())
     }
 
     /// Mark the unvisited neighbors of the frontier (code 1) entries in
