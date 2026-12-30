@@ -140,7 +140,7 @@ impl Node {
 }
 
 /// Lanes of a `Batch`.
-const GROUP: u8 = 8;
+const GROUP: u8 = 16;
 const LANES: usize = GROUP as usize;
 
 /// The lookups of a visit have a slot per axis (and one to spare).
