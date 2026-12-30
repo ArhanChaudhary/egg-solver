@@ -971,6 +971,26 @@ pub struct H48Meta {
     pub codes: Codes,
 }
 
+impl H48Meta {
+    /// Whether the searches can use such a table: they rely on the base
+    /// (`Metric::max_base`) and on the index layout of `k`.
+    fn is_usable(&self) -> bool {
+        let has_layout = match self.codes {
+            Codes::Min => self.k <= 11,
+            Codes::Dense => Codes::best(self.k, self.metric) == Codes::Dense,
+        };
+        has_layout && self.base <= self.metric.max_base()
+    }
+}
+
+/// `h48_bytes` as a length.
+///
+/// # Errors
+/// If it is larger than the address space.
+fn h48_len(k: u32) -> Result<usize, TableError> {
+    usize::try_from(h48_bytes(k)).map_err(|_| TableError::TooLarge(k))
+}
+
 /// An H48 table: 2-bit codes, 0 = "at most `base`" (then the group minimum
 /// and the corner depth give a bound), 1..=3 = `base + code` (3: at least).
 /// (With `Codes::Dense`: see `dense`.)
@@ -1017,7 +1037,7 @@ impl H48Table {
     /// # Errors
     /// Invalid metadata or insufficient memory for the declared table.
     pub fn from_memory(memory: Memory, meta: H48Meta) -> Result<Self, TableError> {
-        if checked_meta(meta.k, meta.base.into(), meta.metric, meta.codes).is_none() {
+        if !meta.is_usable() {
             return Err(TableError::BadMeta(format!(
                 "{} {} {}",
                 meta.k, meta.base, meta.metric
@@ -1086,9 +1106,9 @@ impl H48Table {
     pub fn distribution(&self) -> Result<[u64; 4], TableError> {
         // SAFETY: distribution only loads the words; it never mutates them.
         let words = unsafe { self.memory.words()? };
-        let len = usize::try_from(h48_bytes(self.meta.k) / 8)
-            .map_err(|_| TableError::TooLarge(self.meta.k))?;
-        let words = words.get(..len).ok_or(TableError::TooLarge(self.meta.k))?;
+        let words = words
+            .get(..h48_len(self.meta.k)? / 8)
+            .ok_or(TableError::TooLarge(self.meta.k))?;
         Ok(distribution(words, self.meta.codes, crate::thread_count())?)
     }
 }
@@ -1169,22 +1189,6 @@ pub fn meta_path(path: &str) -> String {
     }
 }
 
-/// `k` and `base` if usable: the searches rely on the base
-/// (`Metric::max_base`) and on the index layout of `k`.
-fn checked_meta(k: u32, base: u32, metric: Metric, codes: Codes) -> Option<H48Meta> {
-    let base = u8::try_from(base).ok()?;
-    let usable = match codes {
-        Codes::Min => k <= 11,
-        Codes::Dense => Codes::best(k, metric) == Codes::Dense,
-    };
-    (usable && base <= metric.max_base()).then_some(H48Meta {
-        k,
-        base,
-        metric,
-        codes,
-    })
-}
-
 /// Read a table's `k`, `base` and metric: from the file's trailer (`file`),
 /// else from its sidecar meta file (`meta_path`: `k base`, or `k base qtm`
 /// for a QTM table, `k base atm` for an ATM one, `k base cw` for a CW one).
@@ -1194,29 +1198,37 @@ fn checked_meta(k: u32, base: u32, metric: Metric, codes: Codes) -> Option<H48Me
 /// most `Metric::max_base`, or the trailer's data size is not that of `k`.
 pub fn read_meta(path: &str) -> Result<H48Meta, TableError> {
     if let Some(trailer) = file::read_trailer(path)? {
-        return match trailer.meta() {
-            Some(meta) if trailer.data_bytes == h48_bytes(meta.k) => Ok(meta),
-            _ => Err(TableError::BadTrailer {
-                path: path.to_string(),
-                trailer,
-            }),
-        };
+        return trailer.sized_meta().ok_or(TableError::BadTrailer {
+            path: path.to_string(),
+            trailer,
+        });
     }
-    let text = std::fs::read_to_string(meta_path(path)).map_err(|source| TableError::NoMeta {
-        path: path.to_string(),
-        meta_path: meta_path(path),
-        source,
-    })?;
-    let invalid = || TableError::BadMeta(text.clone());
+    let meta_path = meta_path(path);
+    match std::fs::read_to_string(&meta_path) {
+        Ok(text) => parse_meta(&text).ok_or(TableError::BadMeta(text)),
+        Err(source) => Err(TableError::NoMeta {
+            path: path.to_string(),
+            meta_path,
+            source,
+        }),
+    }
+}
+
+/// The table that the text of a meta file describes, if a search can use it.
+fn parse_meta(text: &str) -> Option<H48Meta> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let (numbers, metric) = match words[..] {
-        [k, base] => ([k, base], Metric::Htm),
-        // (Readers before QTM refuse a third word: not a number.)
-        [k, base, metric] => ([k, base], Metric::parse(metric).ok_or_else(invalid)?),
-        _ => return Err(invalid()),
+    let (k, base, metric) = match words[..] {
+        [k, base] => (k, base, Metric::Htm),
+        [k, base, metric] => (k, base, Metric::parse(metric)?),
+        _ => return None,
     };
-    let [k, base] = numbers.map(|x| x.parse::<u32>().map_err(|_| invalid()));
-    checked_meta(k?, base?, metric, Codes::Min).ok_or_else(invalid)
+    let meta = H48Meta {
+        k: k.parse().ok()?,
+        base: base.parse().ok()?,
+        metric,
+        codes: Codes::Min,
+    };
+    meta.is_usable().then_some(meta)
 }
 
 /// How `H48Table::open_reporting` loaded a table.
@@ -1279,7 +1291,7 @@ impl H48Table {
         options: &file::LoadOptions,
     ) -> Result<(H48Table, LoadReport), TableError> {
         let meta = read_meta(path)?;
-        let len = usize::try_from(h48_bytes(meta.k)).map_err(|_| TableError::TooLarge(meta.k))?;
+        let len = h48_len(meta.k)?;
         // A file of another `k` (a stale or wrong meta) would give wrong,
         // possibly too high, bounds: its size must match (plus a trailer;
         // hugetlbfs files are rounded up to whole 1 GiB pages).
@@ -1306,23 +1318,15 @@ impl H48Table {
                 return Ok((H48Table { memory, meta }, report));
             }
         }
-        let io_error = file::io_error(path);
-        if report.mode == file::LoadMode::Map {
+        let memory = if report.mode == file::LoadMode::Map {
             // SAFETY: the caller promises an immutable, untruncated file.
-            let memory =
-                unsafe { Memory::map_read_only(path, len, options.prefault) }.map_err(io_error)?;
-            return Ok((H48Table { memory, meta }, report));
-        }
-        let memory = Memory::anonymous(len)?;
-        let table_file = std::fs::File::open(path).map_err(io_error)?;
-        #[cfg(unix)]
-        read_parallel(&table_file, &memory, len).map_err(file::io_error(path))?;
-        #[cfg(not(unix))]
-        {
-            // SAFETY: `len` bytes of our own memory.
-            let buf = unsafe { std::slice::from_raw_parts_mut(memory.ptr(), len) };
-            std::io::Read::read_exact(&mut &table_file, buf).map_err(file::io_error(path))?;
-        }
+            unsafe { Memory::map_read_only(path, len, options.prefault) }.map_err(io_error)?
+        } else {
+            let memory = Memory::anonymous(len)?;
+            let table_file = std::fs::File::open(path).map_err(io_error)?;
+            read_parallel(&table_file, &memory, len).map_err(io_error)?;
+            memory
+        };
         Ok((H48Table { memory, meta }, report))
     }
 
@@ -1341,31 +1345,14 @@ impl H48Table {
         threads: usize,
     ) -> Result<H48Table, TableError> {
         let file_len = memory.len() as u64;
-        let trailer_start = file_len
-            .checked_sub(file::TRAILER_BYTES)
+        let (before, trailer) = memory
+            .bytes()?
+            .split_last_chunk::<{ file::TRAILER_LEN }>()
             .ok_or(TableError::NotATableFile(file_len))?;
-        // Use bounded chunks for checksums and trailer reads.
-        let piece = |start: u64, len: u64| -> &[u8] {
-            // (Offsets within the memory, whose length is a `usize`, are
-            // `usize`s too; out of range, the piece is empty.)
-            match (usize::try_from(start), usize::try_from(len)) {
-                (Ok(start), Ok(len))
-                    if start
-                        .checked_add(len)
-                        .is_some_and(|end| end <= memory.len()) =>
-                {
-                    // SAFETY: within the memory (checked), which is ours and
-                    // not written meanwhile.
-                    unsafe { std::slice::from_raw_parts(memory.ptr().add(start), len) }
-                }
-                _ => &[],
-            }
-        };
-        let trailer = file::Trailer::parse(piece(trailer_start, file::TRAILER_BYTES))?
-            .ok_or(TableError::NoTrailer)?;
+        let trailer_start = before.len() as u64;
+        let trailer = file::Trailer::parse(trailer)?.ok_or(TableError::NoTrailer)?;
         let meta = trailer
-            .meta()
-            .filter(|meta| trailer.data_bytes == h48_bytes(meta.k))
+            .sized_meta()
             .ok_or(TableError::UnusableTrailer(trailer))?;
         // (As in `open_with`; hugetlbfs files have up to a page of slack.)
         let data_len = trailer.data_bytes;
@@ -1376,24 +1363,14 @@ impl H48Table {
                 needed: data_len,
             });
         }
+        let table = H48Table { memory, meta };
         if let (true, Some(want)) = (verify, trailer.checksum) {
-            // (Pieces of whole checksum chunks: the same chunk hashes as one
-            // slice of all the data.)
-            let piece_len = (file::CHECKSUM_CHUNK << 10) as u64;
-            let mut hashes = Vec::new();
-            for i in 0..data_len.div_ceil(piece_len) {
-                let start = i * piece_len;
-                hashes.extend(file::chunk_hashes(
-                    piece(start, piece_len.min(data_len - start)),
-                    threads,
-                )?);
-            }
-            let got = file::combine_hashes(data_len, &hashes);
+            let got = file::checksum(table.data()?, threads)?;
             if got != want {
                 return Err(TableError::Checksum { got, want });
             }
         }
-        Ok(H48Table { memory, meta })
+        Ok(table)
     }
 
     /// An all-zero table (every bound is then the corner depth), for unit
@@ -1435,11 +1412,9 @@ impl H48Table {
     /// # Errors
     /// If the table is larger than its memory or a slice can be.
     pub fn data(&self) -> Result<&[u8], TableError> {
-        let too_large = TableError::TooLarge(self.meta.k);
-        let len = usize::try_from(h48_bytes(self.meta.k)).map_err(|_| too_large)?;
         self.memory
             .bytes()?
-            .get(..len)
+            .get(..h48_len(self.meta.k)?)
             .ok_or(TableError::TooLarge(self.meta.k))
     }
 
@@ -1474,6 +1449,19 @@ fn read_parallel(table_file: &std::fs::File, memory: &Memory, len: usize) -> std
         // once, by one thread.
         unsafe { read_range(table_file, memory, range) }
     })
+}
+
+/// `read_parallel` where there may be no threads: on this one.
+#[cfg(not(unix))]
+fn read_parallel(
+    mut table_file: &std::fs::File,
+    memory: &Memory,
+    len: usize,
+) -> std::io::Result<()> {
+    let len = len.min(memory.len());
+    // SAFETY: within the memory, which nothing else accesses meanwhile.
+    let buf = unsafe { std::slice::from_raw_parts_mut(memory.ptr(), len) };
+    std::io::Read::read_exact(&mut table_file, buf)
 }
 
 /// Read the bytes `range` of `table_file` into the same bytes of `memory`.

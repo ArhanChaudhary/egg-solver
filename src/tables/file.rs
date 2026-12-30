@@ -29,7 +29,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 /// Size of the trailer at the end of a table file.
 pub const TRAILER_BYTES: u64 = 4096;
 /// `TRAILER_BYTES` as a length.
-const TRAILER_LEN: usize = 4096;
+pub(super) const TRAILER_LEN: usize = 4096;
 const _: () = assert!(TRAILER_LEN as u64 == TRAILER_BYTES);
 const MAGIC: &str = "egg-solver h48 table v1\n";
 const LEGACY_MAGIC: &str = "cubeopt h48 table v1\n";
@@ -198,7 +198,7 @@ pub enum TableError {
 }
 
 /// `TableError::Io` of the file at `path`.
-pub(crate) fn io_error(path: &str) -> impl FnOnce(std::io::Error) -> TableError + '_ {
+pub(crate) fn io_error(path: &str) -> impl Fn(std::io::Error) -> TableError + Copy + '_ {
     move |source| TableError::Io {
         path: path.to_string(),
         source,
@@ -221,11 +221,38 @@ pub struct Trailer {
     pub codes: Codes,
 }
 
+/// The name of a table's layout in its trailer.
+fn layout(metric: Metric, codes: Codes) -> &'static str {
+    match (metric, codes) {
+        (Metric::Htm, _) => LAYOUT,
+        (Metric::Qtm, _) => LAYOUT_QTM,
+        (Metric::Atm, Codes::Min) => LAYOUT_ATM,
+        (Metric::Atm, Codes::Dense) => LAYOUT_ATM_DENSE,
+        (Metric::Cw, _) => LAYOUT_CW,
+    }
+}
+
 impl Trailer {
+    /// Which table it describes, usable or not.
+    pub(super) fn table(&self) -> H48Meta {
+        H48Meta {
+            k: self.k,
+            base: self.base,
+            metric: self.metric,
+            codes: self.codes,
+        }
+    }
+
     /// Which table it describes, if a search can use it.
     #[must_use]
     pub fn meta(&self) -> Option<H48Meta> {
-        super::checked_meta(self.k, self.base.into(), self.metric, self.codes)
+        Some(self.table()).filter(H48Meta::is_usable)
+    }
+
+    /// `meta`, if the data has the size of that table.
+    pub(super) fn sized_meta(&self) -> Option<H48Meta> {
+        self.meta()
+            .filter(|meta| self.data_bytes == super::h48_bytes(meta.k))
     }
 
     /// The trailer as stored: text lines padded with NUL bytes (the text is
@@ -235,14 +262,7 @@ impl Trailer {
         use std::fmt::Write as _;
         let mut text = String::with_capacity(TRAILER_LEN);
         text.push_str(MAGIC);
-        let layout = match (self.metric, self.codes) {
-            (Metric::Htm, _) => LAYOUT,
-            (Metric::Qtm, _) => LAYOUT_QTM,
-            (Metric::Atm, Codes::Min) => LAYOUT_ATM,
-            (Metric::Atm, Codes::Dense) => LAYOUT_ATM_DENSE,
-            (Metric::Cw, _) => LAYOUT_CW,
-        };
-        let _ = writeln!(text, "layout {layout}");
+        let _ = writeln!(text, "layout {}", layout(self.metric, self.codes));
         let _ = writeln!(text, "k {}", self.k);
         let _ = writeln!(text, "base {}", self.base);
         let _ = writeln!(text, "bytes {}", self.data_bytes);
@@ -579,6 +599,28 @@ impl Default for LoadOptions {
     }
 }
 
+/// The environment variable `var` as `parse` reads it, if it is set.
+///
+/// # Errors
+/// If `parse` refuses its value (`expected`: what it takes).
+fn setting<T>(
+    var: &'static str,
+    expected: &'static str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<Option<T>, TableError> {
+    let Ok(value) = crate::env::var(var) else {
+        return Ok(None);
+    };
+    match parse(&value) {
+        Some(parsed) => Ok(Some(parsed)),
+        None => Err(TableError::BadEnv {
+            var,
+            value,
+            expected,
+        }),
+    }
+}
+
 impl LoadOptions {
     /// Options from the environment: `EGG_SOLVER_LOAD` = `auto` | `map` |
     /// `copy` | `shm`, `EGG_SOLVER_PREFAULT` = `1` | `0`, `EGG_SOLVER_SHM_PAGES`
@@ -587,41 +629,31 @@ impl LoadOptions {
     /// # Errors
     /// If a variable is set to another value.
     pub fn from_env() -> Result<LoadOptions, TableError> {
-        let mut o = LoadOptions::default();
-        let bad = |var, value: String, expected| TableError::BadEnv {
-            var,
-            value,
-            expected,
-        };
-        if let Ok(v) = crate::env::var("EGG_SOLVER_LOAD") {
-            o.mode = match v.as_str() {
-                "auto" | "" => LoadMode::Auto,
-                "map" => LoadMode::Map,
-                "copy" => LoadMode::Copy,
-                "shm" => LoadMode::Shm,
-                _ => return Err(bad("EGG_SOLVER_LOAD", v, "auto, map, copy or shm")),
-            };
-        }
-        if let Ok(v) = crate::env::var("EGG_SOLVER_SHM_PAGES") {
-            o.shm_pages = match ShmPages::parse(&v) {
-                Some(pages) => pages,
-                None => return Err(bad("EGG_SOLVER_SHM_PAGES", v, "e.g. 1g,2m,4k")),
-            };
-        }
-        if let Ok(v) = crate::env::var("EGG_SOLVER_SHM_KEY") {
-            o.shm_key = match super::shm::parse_key(&v) {
-                Some(key) => Some(key),
-                None => return Err(bad("EGG_SOLVER_SHM_KEY", v, "e.g. 0x636f0709")),
-            };
-        }
-        if let Ok(v) = crate::env::var("EGG_SOLVER_PREFAULT") {
-            o.prefault = match v.as_str() {
-                "1" | "" => true,
-                "0" => false,
-                _ => return Err(bad("EGG_SOLVER_PREFAULT", v, "0 or 1")),
-            };
-        }
-        Ok(o)
+        let default = LoadOptions::default();
+        let mode = setting("EGG_SOLVER_LOAD", "auto, map, copy or shm", |v| match v {
+            "auto" | "" => Some(LoadMode::Auto),
+            "map" => Some(LoadMode::Map),
+            "copy" => Some(LoadMode::Copy),
+            "shm" => Some(LoadMode::Shm),
+            _ => None,
+        })?;
+        let shm_pages = setting("EGG_SOLVER_SHM_PAGES", "e.g. 1g,2m,4k", ShmPages::parse)?;
+        let shm_key = setting(
+            "EGG_SOLVER_SHM_KEY",
+            "e.g. 0x636f0709",
+            super::shm::parse_key,
+        )?;
+        let prefault = setting("EGG_SOLVER_PREFAULT", "0 or 1", |v| match v {
+            "1" | "" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        })?;
+        Ok(LoadOptions {
+            mode: mode.unwrap_or(default.mode),
+            prefault: prefault.unwrap_or(default.prefault),
+            shm_pages: shm_pages.unwrap_or(default.shm_pages),
+            shm_key,
+        })
     }
 
     /// The mode used for the file at `path` (resolves `Auto`, unless a
