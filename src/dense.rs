@@ -1,7 +1,7 @@
 //! The dense layout of ATM tables (`tables::Codes::Dense`): in the bytes of
 //! hk, 1.6 times as many entries, each the minimum over fewer cosets.
 //!
-//! ATM depths lie close together: in h7 of base 7, 94% of the entries are 9
+//! ATM depths lie close together: in h7 of base 7, 98% of the entries are 9
 //! or at least 10, and those two are what a search has to tell apart. So four
 //! entries, a cell each, share a field of five bits: four cell bits and a
 //! mode bit.
@@ -12,21 +12,39 @@
 //!
 //! So the sum of the two bits is the entry's code: 0 for "at most `base + 1`",
 //! where the minimum of the entries of the line with that cell number (4 bits)
-//! and the corner depth give a bound, else a bound of `base + 1 + code`.
+//! and the corner depth give a bound, else a bound of `base + 1 + code`. (The
+//! minimum is no bound for the other codes: it is of the entries of code 0
+//! alone, and 15 if there are none.)
 //!
 //! A line of 64 bytes has 99 fields and, in its last two bytes, four minima.
 //! A row, five lines, has a field for each of the 495 eslots. Rows are
 //! indexed by the corner class, a group of msplits and the eo bits, whose
 //! lowest two are the cell number.
 //!
-//! Which cosets share an entry: those whose msplits are of a group (ten
-//! msplits of the 70 up to k = 7). Cosets that differ in msplit alone are at
-//! more similar depths than those that differ in eo alone (of which hk merges
-//! 16 at k = 7), so that fewer entries have a near coset. Below k = 7 the low
-//! eo bits are dropped too, `7 - k` of them.
+//! Which cosets share an entry: those that a half turn of a slice leads to
+//! from one another, as far as possible. (`U2 D2` is a half turn of the
+//! E-slice and one of the whole cube, which changes no coset's depth: it
+//! swaps the edges `FR` and `BL`, and `FL` and `BR`, and leaves the corner
+//! class as it is.) They are one move apart, so that cosets near the solved
+//! one share an entry with others that are near. In h7, 65% of the entries
+//! are at least 10, against 45% if they merge msplits alike in three
+//! positions.
+//!
+//! * Of the two halves of a slice, the first is the one whose flips have a 0
+//!   where they differ first. If their flips are the same, it is the one with
+//!   the greater positions of the slices' pieces, or the other one: that
+//!   gives a bit of the flips, which the index does not have. Only if the
+//!   positions are the same too, the entry is shared with a coset of other
+//!   flips instead (never with that of all four changed: the superflip would
+//!   share the solved cube's).
+//! * So of a slice's four flips, three bits are left, and those of all
+//!   three slices are 8 bits, since the number of flips is even. The rest,
+//!   up to the size of h7, is msplits in groups. Larger tables have more
+//!   bits (fewer slices are treated so), smaller ones fewer groups, then
+//!   fewer bits.
 
 use crate::coord::{
-    edge_masks_sym, eo_under, split_index, ESLOT_CONST, N_MSPLIT, RANK8_CONST, SLOT_EMASK, UNRANK8,
+    among, edge_masks_sym, split_index, ESLOT_CONST, N_MSPLIT, RANK8_CONST, SLOT_EMASK, UNRANK8,
 };
 use crate::parallel::WorkerPanicked;
 use crate::simd::Cube;
@@ -74,14 +92,121 @@ static SLOTS: [u16; 4096] = {
 /// The numbers of msplit groups that the layouts of all k use.
 const GROUP_COUNTS: [usize; 4] = [7, 14, 28, 56];
 
+/// The slices, in the order of the edges.
+const SLICES: usize = 3;
+/// In `FLIPS`: the first bits of the slices to turn, and of those whose halves
+/// have the same flips.
+const TURNS: u32 = 13;
+const SAME: u32 = 10;
+
+/// By the number of slices (the last ones) that have their halves put in
+/// order: for the flips of all edges (12 bits), the eo bits of the index, the
+/// slices to turn (`halves`) and those whose halves have the same flips. (The
+/// edges of a slice are four bits, those of its second half after those of the
+/// first. If no slice is ordered, bit `SAME` is one of the eo bits.)
+///
+/// The bits of all slices take turns, the ones that tell most first, since
+/// small tables have only the lowest ones. The parity of all flips gives one
+/// bit of the first slice.
+static FLIPS: [[u16; 4096]; SLICES + 1] = {
+    let mut tables = [[0; 4096]; SLICES + 1];
+    let mut i = 0;
+    while i < tables.len() * 4096 {
+        let (ordered, flips) = (i / 4096, i % 4096);
+        let (mut index, mut bits) = (0, 0);
+        let mut place = 0;
+        while place < 4 * SLICES {
+            let (bit, slice) = (place / SLICES, place % SLICES);
+            let edges = flips >> (4 * slice) & 15;
+            let (turn, value, size, known) = if slice + ordered < SLICES {
+                (0, edges, 4, 0)
+            } else {
+                let (turn, value) = halves(edges);
+                (turn, value, 3, PARITY)
+            };
+            if bit == 0 && slice + ordered >= SLICES {
+                index |= turn << (TURNS as usize + slice);
+                index |= ((edges & 3 == edges >> 2) as usize) << (SAME as usize + slice);
+            }
+            if bit < size && (slice > 0 || bit != known) {
+                index |= (value >> bit & 1) << bits;
+                bits += 1;
+            }
+            place += 1;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "16 bits")]
+        let entry = index as u16;
+        tables[ordered][flips] = entry;
+        i += 1;
+    }
+    tables
+};
+
+/// The bit of the parity in the value of `halves`.
+const PARITY: usize = 1;
+
+/// Whether to turn a slice with these flips (two bits of each half), and what
+/// its flips are then, in three bits: the flip that the order leaves open,
+/// the parity, and whether the second edges of the halves differ. Four flips
+/// more change the open one (or turn the slice: a single move), so that a
+/// slice with all edges flipped is not taken for a solved one.
+///
+/// If the halves have the same flips, their positions decide too: the slice
+/// is to be turned if either this or `GREATER` says so, but not both.
+const fn halves(flips: usize) -> (usize, usize) {
+    let (first, second) = (flips & 3, flips >> 2);
+    let differ = first ^ second;
+    let (turn, open) = match differ {
+        0 | 2 => (first >> 1, first & 1),
+        _ if first & 1 == 1 => (1, second >> 1),
+        _ => (0, first >> 1),
+    };
+    let parity = (differ ^ differ >> 1) & 1;
+    (turn, open | parity << PARITY | (differ >> 1) << 2)
+}
+
+/// For a mask of positions: the slices whose first half is the greater one,
+/// the one with the first bit that only one half has, and from bit `UNLIKE`
+/// on the slices whose halves are not alike.
+static GREATER: [u8; 4096] = {
+    let mut table = [0; 4096];
+    let mut i = 0;
+    while i < 4096 * SLICES {
+        let (mask, slice) = (i / SLICES, i % SLICES);
+        let half = mask >> (4 * slice);
+        let differ = (half ^ half >> 2) & 3;
+        let first = differ.isolate_lowest_one();
+        table[mask] |= ((half & first != 0) as u8 | ((differ != 0) as u8) << UNLIKE) << slice;
+        i += 1;
+    }
+    table
+};
+const UNLIKE: u32 = 4;
+
+/// The first halves of the slices of a set, in each of the two masks of
+/// `Shape::index_of`.
+static FIRST_HALVES: [u32; 1 << SLICES] = {
+    let mut masks = [0; 1 << SLICES];
+    let mut slices = 0;
+    while slices < masks.len() {
+        let mut slice = 0;
+        while slice < SLICES {
+            if slices >> slice & 1 == 1 {
+                masks[slices] |= 0x0003_0003 << (4 * slice);
+            }
+            slice += 1;
+        }
+        slices += 1;
+    }
+    masks
+};
+
 /// The group of each msplit, by its mask of 8 bits, for each of
 /// `GROUP_COUNTS`.
 ///
 /// The msplits are ordered by which of positions 0 to 2 are of the S-slice
 /// (none like all of them), and cut into groups of equal size: ten each make
-/// up the seven classes of that. (On 32 corner classes in ATM, 46.1% of the
-/// entries of h7 are then at least 10, 45.5% to 46.0% with another three
-/// positions, 45.5% in the order of `coord::RANK8`.)
+/// up the seven classes of that.
 static MSPLIT_GROUPS: [[u8; 256]; 4] = {
     let mut tables = [[0; 256]; 4];
     let mut place = 0;
@@ -113,8 +238,11 @@ pub(crate) struct Shape {
     /// Indices per corner class and per msplit group.
     class_mul: u64,
     group_mul: u64,
-    /// The eo bits used, in `edge_masks_sym`'s eo part.
+    /// Of `FLIPS`, and its bits that are used.
+    flips: &'static [u16; 4096],
     eo_mask: u32,
+    /// The slices that have their halves put in order.
+    ordered: u32,
     /// Of `MSPLIT_GROUPS`.
     groups: &'static [u8; 256],
 }
@@ -124,13 +252,17 @@ impl Shape {
     pub(crate) fn new(k: u32) -> Shape {
         // 112 * 2^k entries per class and eslot: eo cells times groups.
         let k = k.min(MAX_K);
-        let eo_bits = (k + 4).min(11);
+        let eo_bits = (k + 4).min(8).max(k + 1);
         let i = (k + 4 - eo_bits) as usize;
+        let ordered = SLICES.min((MAX_K - k) as usize);
+        let all_slices = (1 << SLICES) - 1;
         let group_mul = (ROW_LINES << LINE_SHIFT) << (eo_bits - 2);
         Shape {
             class_mul: group_mul * GROUP_COUNTS[i] as u64,
             group_mul,
-            eo_mask: u32::MAX.unbounded_shr(32 - eo_bits) << (28 - eo_bits),
+            flips: &FLIPS[ordered],
+            eo_mask: (1 << eo_bits) - 1,
+            ordered: all_slices & !(all_slices >> ordered),
             groups: &MSPLIT_GROUPS[i],
         }
     }
@@ -146,31 +278,47 @@ impl Shape {
     pub(crate) fn index_of_key(&self, key: u64) -> u64 {
         let (class, edges) = split_index(key, 11);
         let field = |low: u32, mask: u64| usize::try_from(edges >> low & mask).unwrap_or(0);
-        let s_slice = UNRANK8.get(field(20, 0x7F)).copied().unwrap_or(0);
-        let e_slice = SLOT_EMASK[field(0, 0x1FF)];
-        // (Edge 0's flip, bit 16, is in no index.)
-        let eo_bits = ((edges >> 9 & 0x7FF) as u32) << 17;
-        self.index_of(
-            class,
-            (s_slice.into(), eo_bits, usize::from(e_slice ^ 0xFFF)),
-        )
+        let non_e = u32::from(SLOT_EMASK[field(0, 0x1FF)] ^ 0xFFF);
+        let among_non_e = UNRANK8.get(field(20, 0x7F)).copied().unwrap_or(0);
+        let positions = (0..12).filter(|i| non_e >> i & 1 == 1).enumerate();
+        let s_slice = positions
+            .filter(|&(i, _)| among_non_e >> i & 1 == 1)
+            .fold(0, |mask, (_, position)| mask | 1 << position);
+        // (The number of flips is even.)
+        let eo_bits = ((edges >> 9 & 0x7FF) as u32) << 1;
+        let eo_bits = eo_bits | eo_bits.count_ones() & 1;
+        self.index_of(class, (s_slice, eo_bits << 16, non_e))
     }
 
+    /// The index from the masks of `edge_masks_sym`.
     #[inline(always)]
-    fn index_of(&self, class: usize, edges: (usize, u32, usize)) -> u64 {
-        let (s_slice, eo_bits, non_e) = edges;
-        let eo = eo_under(eo_bits, self.eo_mask);
-        // SAFETY: masks of 12 and of 8 bits, in tables of all of them.
-        let (slot, group) = unsafe {
-            (
-                u64::from(*SLOTS.get_unchecked(non_e)),
-                u64::from(*self.groups.get_unchecked(s_slice)),
-            )
-        };
-        // (The msplit is known last: one multiply and one addition follow.)
-        let rest =
-            class as u64 * self.class_mul + (eo >> 2) * (ROW_LINES << LINE_SHIFT) + (slot | eo & 3);
-        group * self.group_mul + rest
+    fn index_of(&self, class: usize, (s_slice, eo_bits, non_e): (u32, u32, u32)) -> u64 {
+        // SAFETY: flips and masks of 12 bits, a set of slices (`FLIPS` has no
+        // more above `TURNS`, `ordered` is one), and a mask of 8 bits (8 edges
+        // are not of the E-slice), in tables of all of them.
+        unsafe {
+            let s_slice = s_slice & 0xFFF;
+            let flips = u32::from(*self.flips.get_unchecked((eo_bits >> 16 & 0xFFF) as usize));
+            // (The positions of the E-slice go before those of the S-slice.)
+            let e_greater = u32::from(*GREATER.get_unchecked(non_e as usize));
+            let s_greater = u32::from(*GREATER.get_unchecked(s_slice as usize));
+            let greater = e_greater | s_greater & !(e_greater >> UNLIKE);
+            let turns = flips >> TURNS ^ greater & flips >> SAME & self.ordered;
+            let turned = *FIRST_HALVES.get_unchecked(turns as usize);
+            let masks = s_slice | non_e << 16;
+            let differ = (masks ^ masks >> 2) & turned;
+            let masks = masks ^ (differ | differ << 2);
+            let non_e = masks >> 16;
+            let slot = u64::from(*SLOTS.get_unchecked(non_e as usize));
+            let group = u64::from(*self.groups.get_unchecked(among(masks, non_e)));
+            let eo = u64::from(flips & self.eo_mask);
+            // (The msplit is known last: one multiply and one addition
+            // follow.)
+            let rest = class as u64 * self.class_mul
+                + (eo >> 2) * (ROW_LINES << LINE_SHIFT)
+                + (slot | eo & 3);
+            group * self.group_mul + rest
+        }
     }
 }
 
@@ -268,11 +416,12 @@ pub fn distribution(words: &[AtomicU64], threads: usize) -> Result<[u64; 4], Wor
 mod tests {
     use super::*;
     use crate::atm::moves;
+    use crate::coord::cocsep;
     use crate::cubie::{CubieCube, Rng};
     use crate::gen::dfs::for_each_entry;
     use crate::metric::Metric;
     use crate::solver::Solver;
-    use crate::tables::{h48_bytes, Cocsep};
+    use crate::tables::{h48_bytes, packed_class, packed_sym_to_rep, Cocsep};
     use std::collections::{HashMap, HashSet};
 
     /// Every eslot has a field of its own, and every msplit a group; the
@@ -323,6 +472,59 @@ mod tests {
                 assert_eq!(index, of_cube);
             }
         }
+    }
+
+    /// With the edges of any slices flipped, the solved cube has another entry
+    /// than without: the superflip and its like are far from solved, but would
+    /// have no bound.
+    #[test]
+    fn flipped_slices_are_not_solved() {
+        let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
+        for k in 0..=MAX_K {
+            let shape = Shape::new(k);
+            let index_of = |slices: usize| {
+                let mut cube = CubieCube::SOLVED;
+                for (i, flip) in cube.edge_orient.iter_mut().enumerate() {
+                    *flip = u8::from(slices >> (i / 4) & 1 == 1);
+                }
+                let cube = Cube::from_cubie(&cube);
+                let packed = corners.packed(cocsep(cube));
+                shape.index(cube, packed_sym_to_rep(packed), packed_class(packed))
+            };
+            for slices in 1..1 << SLICES {
+                assert_ne!(index_of(slices), index_of(0), "h{k}, slices {slices:03b}");
+            }
+        }
+    }
+
+    /// Up to k = 7, a half turn of a slice leads to the same entry. (If the
+    /// corner class has symmetries, perhaps to that of another variant.)
+    #[test]
+    fn slice_turns_share_entries() {
+        let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
+        let mut rng = Rng(6);
+        let mut turns = 0;
+        for k in 0..=7 {
+            let shape = Shape::new(k);
+            let index_of = |cube| {
+                let packed = corners.packed(cocsep(cube));
+                shape.index(cube, packed_sym_to_rep(packed), packed_class(packed))
+            };
+            for _ in 0..500 {
+                let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
+                let class = packed_class(corners.packed(cocsep(cube)));
+                if corners.self_symmetries()[class] != 1 {
+                    continue;
+                }
+                for axis in 0..moves::AXES {
+                    // (The third move without a quarter turn: both faces.)
+                    let turn = moves::PER_AXIS * axis + 2 + 4 * 2 - 1;
+                    assert_eq!(index_of(moves::apply(cube, turn)), index_of(cube));
+                    turns += 1;
+                }
+            }
+        }
+        assert!(turns > 10_000, "{turns}");
     }
 
     /// Tables with a small base against brute force: the depth of every entry

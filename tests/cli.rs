@@ -1151,7 +1151,7 @@ fn atm_metric() {
     let dense = scratch_file("h0-atm-dense");
     ok(&run(gen, &[&["0", "auto", &dense], &atm[..]].concat(), ""));
     let bytes = std::fs::read(&dense).unwrap();
-    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm-dense\n"));
+    assert!(text(&bytes[data_len..]).contains("\nlayout h48-atm-dense-halves\n"));
     let checked = ok(&run(gen, &["check", &dense], ""));
     let head = format!("{dense}: h0 base {base} atm dense\n");
     assert!(checked.starts_with(&head), "{checked}");

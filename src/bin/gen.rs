@@ -11,7 +11,7 @@
 //!     them for h0 too, a check of one generator against the other).
 //!     `--metric qtm` makes a quarter-turn-metric table (for `solve
 //!     --metric qtm`; its trailer's layout is `h48-qtm`), `--metric atm` an
-//!     axial-turn-metric one (`h48-atm-dense`, for ATM solves alone; with
+//!     axial-turn-metric one (`h48-atm-dense-halves`, for ATM solves alone; with
 //!     `--codes min` `h48-atm`, by the generators of the others) and
 //!     `--metric cw` one for clockwise turns only (`h48-cw`, by depth-first
 //!     passes for every k). (`gen generate ...` is the same.)

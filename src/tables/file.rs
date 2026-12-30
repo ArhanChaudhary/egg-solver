@@ -7,7 +7,7 @@
 //! the code `distribution` and `checksum` of the data when known), padded
 //! with NUL bytes. Unknown keys are ignored, except that a `layout` other
 //! than `h48` (the index layout of `coord`), `h48-qtm`, `h48-atm`, `h48-cw` or
-//! `h48-atm-dense` is refused: a variant table (say with a parity bit in place
+//! `h48-atm-dense-halves` is refused: a variant table (say with a parity bit in place
 //! of an eo bit) must not be read as an h48 one. The three with a metric are
 //! the same layout with distances in that metric (`metric`): distinct
 //! layouts, so that readers without the metric refuse those tables (QTM
@@ -40,7 +40,7 @@ pub const LAYOUT_QTM: &str = "h48-qtm";
 pub const LAYOUT_ATM: &str = "h48-atm";
 pub const LAYOUT_CW: &str = "h48-cw";
 /// The layout of `dense`, with ATM distances.
-pub const LAYOUT_ATM_DENSE: &str = "h48-atm-dense";
+pub const LAYOUT_ATM_DENSE: &str = "h48-atm-dense-halves";
 
 /// Page size of hugetlbfs mounts used for tables (files there are whole pages).
 pub const HUGE_PAGE: u64 = 1 << 30;
