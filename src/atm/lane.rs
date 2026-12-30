@@ -23,7 +23,8 @@
 use super::moves::{
     premove_inverse, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, N_MOVES, PER_AXIS,
 };
-use super::{choose_side, last_move, moves, solution, ALLOWED_AFTER, CLASS_MOVE, NORMAL, NO_AXIS};
+use super::order::{self, State};
+use super::{choose_side, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
 use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
 use crate::simd::{Aligned32, Cube, AXIS_TURNS};
 use crate::solver::{Solver, MAX_TARGET};
@@ -94,19 +95,21 @@ struct Node {
     remaining: u8,
     /// The move that led here.
     mv: u8,
+    /// What may follow it (`order`).
+    state: State,
 }
 const _: () = assert!(size_of::<Node>() == 128);
 
-/// The moves allowed after a move on each axis (3: none yet) if the other
-/// side's bound is as large as the moves left (0: then without half turns) or
-/// not (1).
-static ALLOWED: [[u64; 2]; AXES + 1] = {
-    let mut table = [[0; 2]; AXES + 1];
-    let mut last = 0;
-    while last <= AXES {
-        table[last][0] = to_fields(ALLOWED_AFTER[last] & !moves::HALF_TURNS);
-        table[last][1] = to_fields(ALLOWED_AFTER[last]);
-        last += 1;
+/// The moves allowed in each state (`order`) if the other side's bound is as
+/// large as the moves left (0: then without half turns) or not (1).
+static ALLOWED: [[u64; 2]; 256] = {
+    let mut table = [[0; 2]; 256];
+    let mut state = 0;
+    while state < 256 {
+        #[expect(clippy::cast_possible_truncation, reason = "below 256")]
+        let allowed = order::allowed(state as State);
+        table[state] = [to_fields(allowed & !moves::HALF_TURNS), to_fields(allowed)];
+        state += 1;
     }
     table
 };
@@ -122,15 +125,17 @@ impl Node {
             step: 1,
             remaining: 0,
             mv: 0,
+            state: NO_AXIS,
         }
     }
 
-    /// Make this the node of `cubes`, which are set, after a move `mv` of
-    /// axis `last`. `other_bound`: that of the side that is not moved.
+    /// Make this the node of `cubes`, which are set, after a move `mv` that
+    /// led to `state`. `other_bound`: that of the side that is not moved.
     #[inline(always)]
-    fn enter(&mut self, last: usize, other_bound: u8, remaining: u8, mv: u8) {
+    fn enter(&mut self, state: State, other_bound: u8, remaining: u8, mv: u8) {
         let loose = usize::from(other_bound < remaining);
-        self.todo = ALLOWED[last & 3][loose];
+        self.todo = ALLOWED[usize::from(state)][loose];
+        self.state = state;
         self.open = 0;
         self.other_bound = other_bound;
         self.step = 1;
@@ -415,9 +420,9 @@ impl pool::Lane for Lane {
         premove_inverse(cube, mv.into())
     }
 
-    fn moves_after(job: &[u8]) -> u64 {
-        let axis = job.last().map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
-        ALLOWED_AFTER[usize::from(axis)]
+    fn moves_after(job: &[u8], once: bool) -> u64 {
+        let after = |state, &mv: &u8| order::after(state, mv, once);
+        order::allowed(job.iter().fold(NO_AXIS, after))
     }
 
     fn keep(filter: &SymFilter, job: &[u8]) -> bool {
@@ -613,20 +618,27 @@ impl Lane {
     /// Search the job's root, whose bounds are known, from now on. (Its cubes
     /// are the cube and its inverse until then.)
     fn enter_root(&mut self, bounds: [u8; 2]) {
+        let state = self.state();
         let root = &mut self.nodes[0];
-        let last = self.prefix[..usize::from(self.prefix_len)].last();
-        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
-        let (side, _) = choose_side([last, NO_AXIS], bounds, root.remaining);
+        let (side, _) = choose_side([order::last_axis(state), NO_AXIS], bounds, root.remaining);
         if side == NORMAL {
             root.cubes.swap(0, 1);
         }
-        root.enter(last.into(), bounds[side ^ 1], root.remaining, 0);
+        root.enter(state, bounds[side ^ 1], root.remaining, 0);
         if root.remaining <= 1 {
             // (`finish_root`.)
             root.todo = 0;
         }
         self.side = u8::from(side != NORMAL);
         self.phase = Phase::Search;
+    }
+
+    /// The state after the job's moves.
+    fn state(&self) -> State {
+        let moves = self.prefix[..usize::from(self.prefix_len)].iter();
+        moves.fold(NO_AXIS, |state, &mv| {
+            order::after(state, mv, self.outcome.once)
+        })
     }
 
     /// Take the values of the node's lookups in. The moves left to look up.
@@ -767,7 +779,8 @@ impl Lane {
                 }
                 continue;
             }
-            child.enter(axis, other_bound, node.remaining - 1, mv);
+            let state = order::after(node.state, mv, self.outcome.once);
+            child.enter(state, other_bound, node.remaining - 1, mv);
             self.depth = depth + 1;
             return Ok(child.todo);
         }
@@ -788,13 +801,12 @@ impl Lane {
     /// if it is the only one: the solution by it, if any.
     #[cold]
     fn finish_root(&mut self) -> Visit {
+        let last = order::last_axis(self.state());
         let root = &mut self.nodes[0];
         if root.remaining != 1 {
             return Visit::Done;
         }
         root.remaining = 0;
-        let last = self.prefix[..usize::from(self.prefix_len)].last();
-        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
         match last_move(root.cubes[usize::from(self.side ^ 1)], [last, NO_AXIS]) {
             Some(end) => {
                 self.outcome.solution = self.path(1, &[(NORMAL, end)]);

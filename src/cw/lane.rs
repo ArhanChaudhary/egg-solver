@@ -171,7 +171,7 @@ impl pool::Lane for Lane {
         turn_other(cube, usize::from(mv / 3))
     }
 
-    fn moves_after(job: &[u8]) -> u64 {
+    fn moves_after(job: &[u8], _: bool) -> u64 {
         faces(allowed_after(last_of(job))).fold(0, |moves, face| moves | 1 << (3 * face))
     }
 

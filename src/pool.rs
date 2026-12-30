@@ -43,6 +43,8 @@ pub(crate) struct Outcome {
     pub(crate) stats: Stats,
     /// See `Visit::Found`.
     pub(crate) solution: Vec<u8>,
+    /// `CubeSearch::once` of the cube.
+    pub(crate) once: bool,
 }
 
 /// What a visit to a lane came to.
@@ -80,8 +82,9 @@ pub(crate) trait Lane: Sized {
     /// The second side after move `mv` on the first.
     fn turn_other(cube: Cube, mv: u8) -> Cube;
 
-    /// The moves (a bit each) that may follow those of `job`.
-    fn moves_after(job: &[u8]) -> u64;
+    /// The moves (a bit each) that may follow those of `job`, if every path
+    /// is needed or only one to each position (`once`).
+    fn moves_after(job: &[u8], once: bool) -> u64;
 
     /// Whether `filter` keeps `job`.
     fn keep(filter: &SymFilter, job: &[u8]) -> bool;
@@ -205,6 +208,14 @@ struct CubeSearch {
     solution: Mutex<Option<(Vec<u8>, f64)>>,
     /// In a search for all solutions: those found.
     collector: Option<Mutex<Collector>>,
+}
+
+impl CubeSearch {
+    /// Whether one path to each position will do: any solution is as good as
+    /// another. (`filter` relies on the images of paths.)
+    fn once(&self) -> bool {
+        self.collector.is_none() && !self.filter.is_active()
+    }
 }
 
 /// What the threads share.
@@ -494,7 +505,9 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
             return false;
         };
         let prefix = iteration.jobs[job];
-        self.lanes[i].lane.start(
+        let lane = &mut self.lanes[i].lane;
+        lane.outcome().once = iteration.cube.once();
+        lane.start(
             self.solver,
             iteration.cube.cubes,
             &prefix.moves[..iteration.job_len],
@@ -760,6 +773,7 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
 
     fn start_piece(&mut self, i: usize, task: Task<L>) {
         let slot = &mut self.lanes[i];
+        slot.lane.outcome().once = task.iteration.cube.once();
         slot.lane.start_piece(&task.piece);
         slot.task = Some((task.iteration, task.job));
         self.busy += 1;
@@ -929,9 +943,10 @@ fn wanted_job_len<L: Lane>(solver: &Solver, target: u8) -> usize {
 
 /// `jobs`, of `len` moves each, by one more move, in the same order.
 fn extend<L: Lane>(cube: &CubeSearch, jobs: &[Job], len: usize) -> Vec<Job> {
-    let mut longer = Vec::with_capacity(jobs.len() * L::moves_after(&[]).count_ones() as usize);
+    let mut longer =
+        Vec::with_capacity(jobs.len() * L::moves_after(&[], false).count_ones() as usize);
     for job in jobs {
-        let mut moves = L::moves_after(&job.moves[..len]);
+        let mut moves = L::moves_after(&job.moves[..len], cube.once());
         while moves != 0 {
             #[expect(clippy::cast_possible_truncation, reason = "a move")]
             let mv = moves.trailing_zeros() as u8;
