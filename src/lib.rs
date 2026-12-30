@@ -59,6 +59,7 @@ pub mod cw;
 mod dense;
 pub mod env;
 pub mod gen;
+pub mod generators;
 pub mod hot;
 pub mod lanes;
 pub mod metric;
