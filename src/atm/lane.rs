@@ -404,6 +404,9 @@ pub(crate) struct Lane {
     lead_depth: usize,
     /// The depth from which on nodes are below a lead.
     below_leads: usize,
+    /// In a scout, the depth of the leads, which get one move more
+    /// (`usize::MAX`: no scout).
+    scout_depth: usize,
     /// (The statistic: `WEIGHTS`.)
     outcome: Outcome,
     nodes: [Node; MAX_NODES],
@@ -443,6 +446,7 @@ impl pool::Lane for Lane {
             prefix: Path::default(),
             lead_depth: usize::MAX,
             below_leads: usize::MAX,
+            scout_depth: usize::MAX,
             outcome: Outcome::default(),
             nodes: [Node::new([Cube::solved(); 2]); MAX_NODES],
         }
@@ -482,6 +486,13 @@ impl pool::Lane for Lane {
         self.go_to(root, lead.path, target);
         self.outcome.root_bounds = None;
         self.enter_root(lead.path.last_side(), lead.bound);
+    }
+
+    fn start_scout(&mut self, solver: &Solver, root: [Cube; 2], prefix: &[u8], target: u8) {
+        self.outcome.lead_remaining = Self::lead_remaining(solver, target);
+        self.start(solver, root, prefix, target, None);
+        self.scout_depth = std::mem::replace(&mut self.lead_depth, usize::MAX);
+        self.below_leads = usize::MAX;
     }
 
     #[inline(always)]
@@ -582,6 +593,7 @@ impl pool::Lane for Lane {
         self.phase = Phase::Search;
         self.side = piece.side;
         self.prefix = piece.prefix;
+        self.scout_depth = usize::MAX;
         // (A lead on the path is noted by the lane that went into it.)
         self.lead_depth = self.lead_depth_of(piece.nodes.first().map_or(0, |root| root.remaining));
         self.below_leads = self.lead_depth;
@@ -644,6 +656,7 @@ impl Lane {
         self.nodes[0].remaining = target.saturating_sub(path.len());
         self.lead_depth = self.lead_depth_of(self.nodes[0].remaining);
         self.below_leads = self.lead_depth;
+        self.scout_depth = usize::MAX;
         self.outcome.stat = 0;
     }
 
@@ -843,7 +856,8 @@ impl Lane {
             if other_bound == 0 && child.cubes[0].is_solved() {
                 continue;
             }
-            if node.remaining == 2 {
+            let remaining = node.remaining - 1 + u8::from(depth + 1 == self.scout_depth);
+            if remaining == 1 {
                 if let Some(solution) = self.solution_by_last(depth, mv) {
                     self.depth = depth;
                     self.outcome.solution = solution;
@@ -851,7 +865,7 @@ impl Lane {
                 }
                 continue;
             }
-            child.enter(axis, other_bound, node.remaining - 1, mv);
+            child.enter(axis, other_bound, remaining, mv);
             child.stat = self.outcome.stat;
             self.depth = depth + 1;
             return Ok(child.todo);
@@ -901,5 +915,57 @@ impl Lane {
         }
         let [normal, inverse] = sides;
         solution(&normal, &inverse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cubie::{CubieCube, Rng};
+    use crate::metric::Metric;
+    use crate::pool::Lane as _;
+    use crate::tables::{Cocsep, H48Table};
+
+    /// Scouts for cubes 8 moves away find solutions of 8 moves, and only
+    /// those, though not of every cube.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn scouts_find_solutions() {
+        let corners = Cocsep::generate_metric(Metric::Atm).unwrap().cut(5);
+        let mut table = H48Table::zeroed(0, 1);
+        table.meta.metric = Metric::Atm;
+        let solver = Solver::with_metric(&corners, &table, Metric::Atm).unwrap();
+        let mut rng = Rng(5);
+        let mut found = 0;
+        for _ in 0..8 {
+            let mut axis = 0;
+            let moves = (0..8).map(|_| {
+                axis = (axis + 1 + rng.below_u8(2)) % 3;
+                15 * axis + rng.below_u8(15)
+            });
+            let turns = moves::to_face_turns(&moves.collect::<Vec<u8>>());
+            let cube = CubieCube::SOLVED.apply_moves(&turns).unwrap();
+            let cube = Cube::from_cubie(&cube);
+            let (mut lane, mut batch) = (Lane::new(), Batch::default());
+            for mv in 0..45 {
+                lane.start_scout(&solver, [cube, cube.inverse()], &[mv], 7);
+                let end = loop {
+                    Lane::read_lookups(&mut batch, &solver);
+                    let visit = lane.visit(&solver, &mut batch);
+                    Lane::make_lookups(&mut batch, &solver);
+                    if !matches!(visit, Visit::Pending) {
+                        break visit;
+                    }
+                };
+                if matches!(end, Visit::Found) {
+                    let solution = &lane.outcome().solution;
+                    assert_eq!(Metric::Atm.length(solution), 8);
+                    let end = cube.to_cubie().apply_moves(solution);
+                    assert_eq!(end, Some(CubieCube::SOLVED));
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 0);
     }
 }

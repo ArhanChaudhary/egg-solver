@@ -16,11 +16,13 @@
 //!
 //! An iteration first searches the leads that the last one left: nodes deep in
 //! its jobs whose bounds let it go on there, best first. They are few, and
-//! hold many of the solutions. The jobs cover the whole iteration, leads
-//! included, so leads can be dropped at any time: they get a small share of
-//! its nodes (`LEAD_SHARE`). On cubes with weak bounds nearly all nodes are
-//! below leads, and there it has none (`FEW_BELOW`). (Nor in a search for all
-//! solutions.)
+//! hold many of the solutions. Beside its first jobs it looks for leads on the
+//! cube's second side, and searches them at once: its scouts are the last
+//! iteration's jobs from there, with one move more below a lead. The jobs cover
+//! the whole iteration, leads included, so leads and scouts can be dropped at
+//! any time: they get a small share of its nodes (`LEAD_SHARE`). On cubes with
+//! weak bounds nearly all nodes are below leads, and there it has neither
+//! (`FEW_BELOW`). (Nor in a search for all solutions.)
 //!
 //! Longer jobs of an iteration are made from the shorter ones of the last by
 //! listing their moves alone: a lane looks a job's root up when it starts
@@ -175,6 +177,11 @@ pub(crate) trait Lane: Sized {
     /// Start the search of `lead` for solutions of `target` moves in all.
     fn start_lead(&mut self, root: [Cube; 2], lead: &Lead, target: u8);
 
+    /// Start the job `prefix` of the cube `root` as an iteration for `target`
+    /// would search it, but with one move more below its leads: a search for
+    /// solutions of `target + 1` moves in those alone.
+    fn start_scout(&mut self, solver: &Solver, root: [Cube; 2], prefix: &[u8], target: u8);
+
     /// Read the lookups that a group made in its last round.
     fn read_lookups(batch: &mut Self::Batch, solver: &Solver);
 
@@ -205,11 +212,11 @@ const FEW_LANES: usize = 8;
 const LEAD_LISTS: usize = 64;
 const MAX_NOTED: usize = 1 << 14;
 
-/// Leads get at most 1 in `LEAD_SHARE` of the nodes that their iteration is
-/// expected to search.
+/// Leads and scouts get at most 1 in `LEAD_SHARE` of the nodes that their
+/// iteration is expected to search.
 const LEAD_SHARE: u64 = 20;
 /// There are none if the last iteration had more than 1 in `FEW_BELOW` of its
-/// nodes below them: about 1 in 20 is common, and with weak bounds nearly all.
+/// nodes below leads: about 1 in 20 is common, and with weak bounds nearly all.
 const FEW_BELOW: u64 = 4;
 /// The most that an iteration is expected to grow on the last one: about the
 /// moves of a node that turn no axis twice.
@@ -242,10 +249,13 @@ struct Iteration {
     jobs: Vec<Job>,
     feasible: usize,
     /// Searched before the jobs, best first.
-    /// (A task is a lead, or a job numbered from the number of leads on.)
+    /// (A task is a lead, a scout or a job: numbered in this order.)
     leads: Leads,
-    /// The nodes that the cube's leads may have had by the end of this
-    /// iteration.
+    /// Then, beside the jobs, the leads of the second side: this many jobs, to
+    /// be searched from there (`Lane::start_scout`).
+    scouts: usize,
+    /// The nodes that the cube's leads and scouts may have had by the end of
+    /// this iteration.
     lead_budget: u64,
     /// The nodes of all jobs of the cube before this iteration, and those of
     /// the last iteration's.
@@ -256,10 +266,10 @@ struct Iteration {
     /// bounds once looked up (`pack_bounds`).
     stats: Vec<AtomicU64>,
     bounds: Vec<AtomicU16>,
-    /// The next job, and the next lead, to claim.
+    /// The next job, and the next lead or scout, to claim.
     next: CachePadded<AtomicUsize>,
     next_lead: CachePadded<AtomicUsize>,
-    /// Jobs, leads claimed, and pieces not finished yet.
+    /// Jobs, leads and scouts claimed, and pieces not finished yet.
     left: CachePadded<AtomicUsize>,
 }
 
@@ -338,7 +348,12 @@ fn unpack_bounds(word: u16) -> Option<[u8; 2]> {
 impl Iteration {
     /// The number of the first task that is a job.
     fn first_job(&self) -> usize {
-        self.leads.len()
+        self.leads.len() + self.scouts
+    }
+
+    /// Whether a task is a job searched from the second side.
+    fn is_scout(&self, task: usize) -> bool {
+        (self.leads.len()..self.first_job()).contains(&task)
     }
 
     /// Jobs not claimed yet.
@@ -346,7 +361,8 @@ impl Iteration {
         self.feasible.saturating_sub(self.next.load(Relaxed))
     }
 
-    /// Whether leads are to be dropped: they had their share, or no job waits.
+    /// Whether leads and scouts are to be dropped: they had their share, or no
+    /// job waits.
     fn is_over_for_leads(&self) -> bool {
         self.unclaimed() == 0 || self.cube.lead_nodes.load(Relaxed) > self.lead_budget
     }
@@ -369,7 +385,7 @@ impl Iteration {
         number(first)..number(first + chunk)
     }
 
-    /// Claim leads for one of `threads` threads.
+    /// Claim leads and scouts for one of `threads` threads.
     fn claim_leads(&self, threads: usize) -> std::ops::Range<usize> {
         let end = self.first_job();
         let unclaimed = end.saturating_sub(self.next_lead.load(Relaxed));
@@ -408,7 +424,7 @@ struct CubeSearch {
     /// The search has ended: lanes drop their jobs of it.
     ended: AtomicBool,
     nodes: AtomicU64,
-    /// Those of leads.
+    /// Those of leads and scouts.
     lead_nodes: AtomicU64,
     lookups: AtomicU64,
     /// The solution, and when it was found (seconds from the start).
@@ -524,6 +540,7 @@ impl<L: Lane> Shared<L> {
                 .map(|_| L::Batch::default())
                 .collect(),
             busy: 0,
+            scouting: 0,
             current: None,
             claimed: 0..0,
             claimed_leads: 0..0,
@@ -614,10 +631,11 @@ struct Worker<'w, 'a, 'o, L: Lane> {
     lanes: Vec<Slot<L>>,
     /// One per `Lane::GROUP` lanes.
     batches: Vec<L::Batch>,
-    /// Lanes on a job.
+    /// Lanes on a task, and those on a scout.
     busy: usize,
-    /// The iteration that this thread is on, and its jobs and leads claimed
-    /// here and not started.
+    scouting: usize,
+    /// The iteration that this thread is on, and its jobs, and its leads and
+    /// scouts, claimed here and not started.
     current: Option<Arc<Iteration>>,
     claimed: std::ops::Range<usize>,
     claimed_leads: std::ops::Range<usize>,
@@ -726,6 +744,16 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         if let Some(lead) = iteration.leads.get(task) {
             lane.outcome().lead_remaining = 0;
             lane.start_lead(cubes, lead, target);
+        } else if iteration.is_scout(task) {
+            let job = iteration.jobs[task - iteration.leads.len()];
+            let [first, second] = cubes;
+            self.scouting += 1;
+            lane.start_scout(
+                self.solver,
+                [second, first],
+                &job.moves[..iteration.job_len],
+                target - 1,
+            );
         } else {
             lane.outcome().lead_remaining = noting;
             let job = iteration.jobs[task - iteration.first_job()];
@@ -779,12 +807,17 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         }
     }
 
-    /// A lead of `self.current`, if there is one. (What the threads share is
-    /// read for a new chunk only: every task comes this way.)
+    /// A lead or scout of `self.current`, if there is one. Scouts get at most
+    /// half of the lanes: they are worth less than leads, and for nothing if a
+    /// job has the solution. (What the threads share is read for a new chunk
+    /// only: every task comes this way.)
     fn claim_lead(&mut self) -> Option<usize> {
+        let current = self.current.as_ref()?;
         if self.claimed_leads.is_empty() {
-            let current = self.current.as_ref()?;
             self.claimed_leads = current.claim_leads(self.shared.threads);
+        }
+        if 2 * self.scouting >= self.lanes.len() && current.is_scout(self.claimed_leads.start) {
+            return None;
         }
         self.claimed_leads.next()
     }
@@ -882,11 +915,20 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
     #[cold]
     fn found(&mut self, i: usize) {
         let slot = &mut self.lanes[i];
-        let Some((iteration, _)) = &slot.task else {
+        let Some((iteration, task)) = &slot.task else {
             return;
         };
         let cube = &iteration.cube;
-        let moves = std::mem::take(&mut slot.lane.outcome().solution);
+        let mut moves = std::mem::take(&mut slot.lane.outcome().solution);
+        if iteration.is_scout(*task) {
+            // (A solution of the inverse.)
+            let turns: Vec<u8> = moves
+                .iter()
+                .rev()
+                .map(|&mv| crate::cubie::inverse_move(mv))
+                .collect();
+            moves = crate::metric::simplify(&turns);
+        }
         let ends = if let Some(collector) = &cube.collector {
             !lock(collector).offer(&moves)
         } else {
@@ -929,7 +971,8 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         }
     }
 
-    /// Drop the leads that are over, and sample where the jobs' lanes are.
+    /// Drop the leads and scouts that are over, and sample where the jobs'
+    /// lanes are.
     fn check_lanes(&mut self) {
         let current = self.current.as_ref();
         if !self.claimed_leads.is_empty() && current.is_some_and(|it| it.is_over_for_leads()) {
@@ -978,6 +1021,7 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
             return;
         };
         self.busy -= 1;
+        self.scouting -= usize::from(iteration.is_scout(task));
         let outcome = slot.lane.outcome();
         if let Some(job) = task.checked_sub(iteration.first_job()) {
             iteration.stats[job].fetch_add(outcome.stat, Relaxed);
@@ -1193,6 +1237,14 @@ fn iteration<L: Lane>(
         .partition(|job| usize::from(job.bounds[0].max(job.bounds[1])) <= remaining);
     let feasible = sorted.len();
     sorted.extend(rest);
+    // (For smaller targets the jobs are few themselves. With an antisymmetry
+    // both sides have the same leads.)
+    let worthwhile = target > solver.max_value + 3 && !cube.filter.antisymmetric();
+    let scouts = if leads.len() > 0 && worthwhile {
+        sorted.len()
+    } else {
+        0
+    };
     Iteration {
         cube,
         target,
@@ -1205,6 +1257,7 @@ fn iteration<L: Lane>(
         next_lead: CachePadded::new(AtomicUsize::new(0)),
         left: CachePadded::new(AtomicUsize::new(feasible)),
         leads,
+        scouts,
         lead_budget: 0,
         job_nodes: [0; 2],
         noted: (0..threads.max(1))
@@ -1334,7 +1387,7 @@ mod progress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cubie::{parse_moves, CubieCube};
+    use crate::cubie::{parse_moves, CubieCube, Rng};
     use crate::metric::Metric;
     use crate::tables::{Cocsep, H48Table};
 
@@ -1430,6 +1483,58 @@ mod tests {
         for ((length, nodes), (want, most)) in with.into_iter().zip(without) {
             assert_eq!(length, want);
             assert!(nodes <= most + most / 10, "{nodes} nodes, {most} without");
+        }
+    }
+
+    /// Cubes whose last iterations use leads and scouts, on bounds of at most
+    /// 5 moves: the lengths are the recursive solver's.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn leads_and_scouts_find_optimal_solutions() {
+        let corners = Cocsep::generate_metric(Metric::Atm).unwrap().cut(5);
+        let mut table = H48Table::zeroed(0, 1);
+        table.meta.metric = Metric::Atm;
+        let solver = Solver::with_metric(&corners, &table, Metric::Atm).unwrap();
+        let mut rng = Rng(3);
+        let cubes: Vec<CubieCube> = (0..2)
+            .map(|_| {
+                // (A turn of each axis but the last one's, nine times.)
+                let mut axis = 0;
+                let moves = (0..9).map(|_| {
+                    axis = (axis + 1 + rng.below_u8(2)) % 3;
+                    15 * axis + rng.below_u8(15)
+                });
+                let turns = crate::atm::moves::to_face_turns(&moves.collect::<Vec<u8>>());
+                CubieCube::SOLVED.apply_moves(&turns).unwrap()
+            })
+            .collect();
+        let recursive: Vec<usize> = cubes
+            .iter()
+            .map(|cube| Metric::Atm.length(&solver.solve(cube).0.unwrap()))
+            .collect();
+        assert!(recursive.contains(&9), "{recursive:?}");
+        // (Else they would be tested for nothing.)
+        let nodes = |use_leads| lengths_and_nodes(&solver, &cubes, use_leads);
+        assert_ne!(nodes(true), nodes(false));
+        let get = |i: usize| cubes.get(i).copied();
+        let stop = AtomicBool::new(false);
+        let solutions: Vec<_> = cubes.iter().map(|_| Mutex::new(None)).collect();
+        for (threads, lanes) in [(1, 1), (3, 5)] {
+            let pool = crate::lanes::share::Pool::new(&get, 1, threads);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        pool.run(&solver, lanes, &stop, |i, solution, _, _| {
+                            *lock(&solutions[i]) = solution;
+                        })
+                    });
+                }
+            });
+            for ((cube, solution), &length) in cubes.iter().zip(&solutions).zip(&recursive) {
+                let solution = lock(solution).take().unwrap();
+                assert_eq!(cube.apply_moves(&solution), Some(CubieCube::SOLVED));
+                assert_eq!(Metric::Atm.length(&solution), length);
+            }
         }
     }
 }

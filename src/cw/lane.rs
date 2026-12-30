@@ -232,6 +232,8 @@ impl pool::Lane for Lane {
 
     fn start_lead(&mut self, _: [Cube; 2], _: &Lead, _: u8) {}
 
+    fn start_scout(&mut self, _: &Solver, _: [Cube; 2], _: &[u8], _: u8) {}
+
     #[inline(always)]
     fn read_lookups(batch: &mut Batch, solver: &Solver) {
         batch.read(solver);
