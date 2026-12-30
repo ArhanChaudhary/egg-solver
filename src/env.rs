@@ -1,4 +1,5 @@
 //! Project settings, with the previous CUBEOPT_* names as fallback aliases.
+use std::env::VarError;
 use std::ffi::OsString;
 
 /// Modern setting names paired with their previous names.
@@ -33,17 +34,11 @@ pub fn name(modern: &'static str) -> &'static str {
 ///
 /// # Errors
 /// If the selected variable is absent or is not Unicode.
-pub fn var(modern: &str) -> Result<String, std::env::VarError> {
-    match std::env::var(modern) {
-        Err(std::env::VarError::NotPresent) => {
-            if let Some(suffix) = modern.strip_prefix("EGG_SOLVER_") {
-                std::env::var(format!("CUBEOPT_{suffix}"))
-            } else {
-                Err(std::env::VarError::NotPresent)
-            }
-        }
-        result => result,
-    }
+pub fn var(modern: &str) -> Result<String, VarError> {
+    var_os(modern)
+        .ok_or(VarError::NotPresent)?
+        .into_string()
+        .map_err(VarError::NotUnicode)
 }
 
 /// Read a possibly non-Unicode setting, with its legacy name as fallback.

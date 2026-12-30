@@ -78,7 +78,7 @@ impl V16 {
         self.map2(other, |a, b| a ^ b)
     }
 
-    /// `self & !o`.
+    /// `self & !other`.
     #[inline(always)]
     #[must_use]
     pub fn and_not(self, other: V16) -> V16 {
@@ -134,11 +134,11 @@ impl V16 {
     #[inline(always)]
     #[must_use]
     pub fn bit_mask<const BIT: u32>(self) -> u32 {
-        let mut m = 0;
-        for i in 0..16 {
-            m |= u32::from(self.0[i] >> BIT & 1) << i;
+        let mut mask = 0;
+        for (i, byte) in self.0.iter().enumerate() {
+            mask |= u32::from(byte >> BIT & 1) << i;
         }
-        m
+        mask
     }
 
     /// `(bit 7 of self, bit 6 of self, bit 4 of other)` of each byte, as three

@@ -270,8 +270,7 @@ fn corner_fields(cube: Cube) -> (u64, u64) {
             co_fields = std::arch::x86_64::_pext_u64(corners, tabs.co_pext_mask);
             tetrads = std::arch::x86_64::_pext_u64(corners, tabs.tetrad_pext_mask);
         }
-        // (The masks are memory operands: no 64-bit immediates to load;
-        // +1.7% when added, part of m4-micro's +7.7% at 48T.)
+        // (The masks are memory operands: no 64-bit immediates to load.)
         #[cfg(not(miri))]
         std::arch::asm!(
             "pext {co2}, {x}, qword ptr [{t} + {oc}]",
@@ -310,9 +309,8 @@ pub fn cocsep(cube: Cube) -> usize {
 
 /// Two parts of `3 * cocsep(cube)` (the byte offset of its packed entry),
 /// that of the orientations and that of the tetrads, from tables scaled by 3
-/// (no multiply on the index path; part of m6-micro's index patch: +0.7% at
-/// 1T, -0.4% at 48T). (Not summed: one can join the table's address
-/// meanwhile, and the load adds the other.)
+/// (no multiply on the index path). (Not summed: one can join the table's
+/// address meanwhile, and the load adds the other.)
 #[must_use]
 #[inline(always)]
 #[expect(
@@ -366,8 +364,7 @@ pub fn edge_key(cube: Cube) -> u64 {
 /// orientations of the conjugate are built: one shuffle classifies each
 /// piece `p` as `T[p]` (E/S flags, eo of T), xor adds the cube's eo and
 /// Tinv's (by source position: one three-way xor), and a second shuffle
-/// applies the position permutation `Tinv`. (Instead of a full
-/// conjugation: +5.5% at 48T when added, edge-conj.)
+/// applies the position permutation `Tinv`.
 #[must_use]
 #[inline(always)]
 pub fn edge_key_sym(cube: Cube, sym: usize) -> Option<u64> {
@@ -430,8 +427,7 @@ pub(crate) fn edge_masks_sym(cube: Cube, sym: usize) -> (u32, u32, u32) {
         let positions = crate::simd::load(&entry.perm);
         // Tinv's eo (by source position) is folded into the xor that adds
         // the cube's eo: one vpternlog, and no xor after the position
-        // shuffle (part of m7's µop stack: +1.5% at 1T averaged over code
-        // offsets, even at 48T).
+        // shuffle.
         let position_eo = crate::simd::load(&entry.perm_eo);
         // (Ready long before `entry`, whose symmetry comes from the corners.)
         let edges = _mm256_permute4x64_epi64::<0xEE>(cube.0);
@@ -450,8 +446,7 @@ pub(crate) fn edge_masks_sym(cube: Cube, sym: usize) -> (u32, u32, u32) {
 /// What `index_sym` needs of a table's `k`: the weights of a class and of
 /// an msplit value in the index, `70 << (k + 9)` and `1 << (k + 9)`, and the
 /// top `k` eo bits, `((1 << k) - 1) << (28 - k)`. (Memory operands of
-/// multiplies and a pext: no variable shift counts to keep in registers;
-/// part of m6-micro's index patch.)
+/// multiplies and a pext: no variable shift counts to keep in registers.)
 #[derive(Clone, Copy)]
 pub(crate) struct IndexShape {
     class_mul: u64,

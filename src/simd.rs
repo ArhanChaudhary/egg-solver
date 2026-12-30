@@ -11,7 +11,7 @@
 //! back into range.
 
 use crate::cubie::{CubieCube, Move};
-#[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+#[cfg(avx512)]
 use std::arch::x86_64::_mm256_mask_blend_epi8;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
@@ -48,10 +48,9 @@ include!(concat!(env!("OUT_DIR"), "/consts.rs"));
 
 /// The small lookup tables of the move/index hot path in one static, so that
 /// all their accesses share one base register (x86 has no RIP-relative
-/// indexed addressing: separate statics cost an `lea` each per use; part of
-/// m3-hht's +3.5% at 48T when added). Aligned to a 4 KiB page so its
-/// placement relative to pages and cache sets is the same in every build
-/// (it moved with unrelated edits before; neutral on its own, see the commit).
+/// indexed addressing: separate statics cost an `lea` each per use). Aligned
+/// to a 4 KiB page, so that its placement relative to pages and cache sets is
+/// the same in every build.
 #[repr(C, align(4096))]
 pub struct HotTables {
     /// Shuffle of each move.
@@ -158,7 +157,7 @@ static SOLVED_BYTES: Aligned32 =
 
 /// `p`, as a value the compiler knows nothing about: LLVM would turn a load
 /// from a selected address into two loads and a select of the vectors.
-#[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+#[cfg(not(avx512))]
 #[inline(always)]
 #[cfg_attr(
     not(miri),
@@ -259,8 +258,7 @@ impl Cube {
             let sum = _mm256_add_epi8(moved, other_orient);
             let wrapped = _mm256_sub_epi8(sum, load(&ORIENT_WRAP));
             // Bytes outside USED_BYTES are left as garbage (they never feed
-            // back into used bytes); `equals` and `to_bytes` mask them. (Part
-            // of m1-micro's +2.2% at 48T.)
+            // back into used bytes); `equals` and `to_bytes` mask them.
             Cube(_mm256_min_epu8(sum, wrapped))
         }
     }
@@ -282,7 +280,7 @@ impl Cube {
     #[must_use]
     pub unsafe fn apply_move_unchecked(self, mv: usize) -> Cube {
         // `compose` with the move's orientation term precomputed (2-3 µops
-        // less per child; part of m1-micro's +2.2% at 48T).
+        // less per child).
         // SAFETY: `mv < 18` (the caller's contract); AVX2 is enabled.
         unsafe {
             let moved = _mm256_shuffle_epi8(self.0, load(HOT_TABLES.moves.get_unchecked(mv)));
@@ -330,8 +328,7 @@ impl Cube {
     /// Inverse cube (vcube's method). The permutation part is `c^27719`,
     /// computed by an addition chain of shuffles: 27720 = lcm(1, ..., 12) is
     /// a multiple of the order of every permutation of 12 or fewer pieces.
-    /// Then the orientations are moved and negated. (Not measured
-    /// separately.)
+    /// Then the orientations are moved and negated.
     #[inline(always)]
     #[must_use]
     pub fn inverse(self) -> Cube {
@@ -403,7 +400,7 @@ impl Cube {
     }
 
     /// `if condition { if_true } else { if_false }`, as a byte blend (no
-    /// branch; part of skip-sibling's +13.6% at 48T).
+    /// branch).
     #[inline(always)]
     #[must_use]
     pub fn select(condition: bool, if_true: Cube, if_false: Cube) -> Cube {
@@ -417,12 +414,12 @@ impl Cube {
     #[must_use]
     #[inline(always)]
     pub(crate) fn select_mask(mask: u32, if_set: Cube, if_clear: Cube) -> Cube {
-        #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+        #[cfg(avx512)]
         // SAFETY: AVX-512BW and AVX-512VL are enabled (cfg).
         unsafe {
             Cube(_mm256_mask_blend_epi8(mask, if_clear.0, if_set.0))
         }
-        #[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+        #[cfg(not(avx512))]
         Cube::select(mask != 0, if_set, if_clear)
     }
 
@@ -459,14 +456,14 @@ impl Cube {
     #[must_use]
     #[inline(always)]
     pub unsafe fn child_lookup_at(moved: &Cube, other: &Cube, mv: usize, x_move: bool) -> Cube {
-        #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+        #[cfg(avx512)]
         // SAFETY: `mv < 18` (the caller's contract).
         unsafe {
-            debug_assert_eq!(x_move, *HOT_TABLES.x_move_mask.get_unchecked(mv) != 0);
             let x_move_mask = *HOT_TABLES.x_move_mask.get_unchecked(mv);
+            debug_assert_eq!(x_move, x_move_mask != 0);
             Cube::child_lookup(*moved, *other, mv, x_move_mask)
         }
-        #[cfg(not(all(target_feature = "avx512bw", target_feature = "avx512vl")))]
+        #[cfg(not(avx512))]
         // SAFETY: `mv < 18` (the caller's contract), and every operand is 32
         // bytes aligned to 32.
         unsafe {

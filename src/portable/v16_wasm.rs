@@ -1,5 +1,5 @@
 //! 16-byte vectors on WebAssembly SIMD128 (`v128`). Same semantics as
-//! `v16_scalar` (the reference; `tests::matches_scalar` compares them).
+//! `v16_scalar` (the reference; the tests compare them).
 //! Engines compile these to SSE/AVX on x86 and NEON on arm64: `swizzle` is
 //! `pshufb` after a saturating add (indices from 16 give 0, as `tbl`),
 //! `bitmask` is `pmovmskb`.
