@@ -1,7 +1,7 @@
 //! The search for shortest solutions with generators: IDA* from both ends of
 //! the solution, bounded by a table (`table`), on the threads of `pool`.
 
-use super::lane::{Lane, CHUNK, MAX_JOB_LEN, MAX_LENGTH};
+use super::lane::{Lane, CHUNK, MAX_JOB_LEN};
 use super::order::{Order, Side, START};
 use super::set::{GeneratorSet, MoveIndex};
 use super::table::Table;
@@ -16,12 +16,14 @@ use crate::symstart::SymFilter;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
+/// The longest solutions that are searched for.
+pub const MAX_LENGTH: u8 = 250;
+
 /// The most jobs of an iteration.
 const MAX_JOBS: usize = 300_000;
 
 /// What the searches with a set of generators share.
 pub struct Search<'a> {
-    set: &'a GeneratorSet,
     pub(super) table: &'a Table,
     pub(super) sides: [Side; 2],
     /// Of each side, the order in a search for all solutions.
@@ -42,9 +44,10 @@ pub struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    /// `table` is one for the moves of `set`.
+    /// The search with the generators of `table`.
     #[must_use]
-    pub fn new(set: &'a GeneratorSet, table: &'a Table) -> Search<'a> {
+    pub fn new(table: &'a Table) -> Search<'a> {
+        let set = table.set();
         let sides = Side::both(set);
         let any_repeat = set.metric() == Metric::Htm;
         let generators: Vec<usize> = set.moves().iter().map(|mv| mv.generator).collect();
@@ -66,7 +69,6 @@ impl<'a> Search<'a> {
             max_job_len: max_job_len(&sides[0].order),
             max_bound: table.max_value(),
             notation: Sequences::new(set),
-            set,
             table,
             sides,
         }
@@ -106,7 +108,7 @@ impl<'a> Search<'a> {
     /// Solve `cubes(i)` for i = 0, 1, ... until it returns None, with
     /// `threads` threads of `lanes` lanes and at most `max_active` cubes at a
     /// time. `done` is told of each cube: its index, a shortest solution (None
-    /// if there is none of up to 250 moves), the work done and the seconds
+    /// if there is none of up to `MAX_LENGTH` moves), the work done and the seconds
     /// from its start.
     ///
     /// # Errors
@@ -188,7 +190,7 @@ impl Rules for Search<'_> {
     }
 
     fn has_solution(&self, cube: Cube) -> bool {
-        self.set.group().contains(&cube.to_cubie())
+        self.table.set().group().contains(&cube.to_cubie())
     }
 
     fn bounds(&self, sides: [Cube; 2]) -> [u8; 2] {
@@ -202,11 +204,11 @@ impl Rules for Search<'_> {
     fn first_target(&self, cube: Cube, bounds: [u8; 2]) -> u8 {
         let least = bounds[0].max(bounds[1]).max(1);
         let is_other_parity = u32::from(least) % 2 != cube.to_cubie().corner_parity();
-        least + u8::from(self.set.has_parity() && is_other_parity)
+        least + u8::from(self.table.set().has_parity() && is_other_parity)
     }
 
     fn target_step(&self) -> u8 {
-        1 + u8::from(self.set.has_parity())
+        1 + u8::from(self.table.set().has_parity())
     }
 
     fn max_target(&self) -> u8 {
@@ -226,7 +228,7 @@ pub struct Sequences {
 }
 
 impl Sequences {
-    fn new(set: &GeneratorSet) -> Sequences {
+    pub(super) fn new(set: &GeneratorSet) -> Sequences {
         let any_repeat = set.metric() == Metric::Htm;
         let moves = set.moves().iter();
         Sequences {
@@ -338,7 +340,7 @@ mod tests {
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
-            let search = Search::new(&set, &table);
+            let search = Search::new(&table);
             let distances = positions(&set, length);
             let mut cubes: Vec<_> = distances.iter().map(|(cube, d)| (*cube, *d)).collect();
             cubes.sort_unstable_by_key(|(_, distance)| std::cmp::Reverse(*distance));
@@ -374,7 +376,7 @@ mod tests {
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
-            let search = Search::new(&set, &table);
+            let search = Search::new(&table);
             // (Sequences by the cube that they solve.)
             let mut all: HashMap<CubieCube, Vec<Vec<MoveIndex>>> = HashMap::new();
             let mut last = vec![(Vec::new(), CubieCube::SOLVED)];
@@ -427,7 +429,7 @@ mod tests {
     fn cubes_without_a_search() {
         let set = GeneratorSet::parse("U, R", Metric::Qtm).unwrap();
         let table = Table::generate(&set, 0, 1, 2, |_| {}).unwrap();
-        let search = Search::new(&set, &table);
+        let search = Search::new(&table);
         let cubes = [
             CubieCube::random(&mut Rng(1)),
             CubieCube::SOLVED,

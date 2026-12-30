@@ -31,6 +31,7 @@ const ROW_BYTES: usize = N_SLOTS / 4;
 
 /// See the module docs.
 pub struct Table {
+    set: GeneratorSet,
     memory: Memory,
     k: u32,
     base: u8,
@@ -39,15 +40,14 @@ pub struct Table {
     corners: Vec<u8>,
 }
 
-/// The size in bytes of a table.
+/// The size in bytes of a table of `set`.
 #[must_use]
-pub fn table_bytes(k: u32, halves: usize) -> u64 {
-    (halves * N_COCSEP * ROW_BYTES) as u64 * (1 << k)
+pub fn table_bytes(set: &GeneratorSet, k: u32) -> u64 {
+    (halves(set) * N_COCSEP * ROW_BYTES) as u64 * (1 << k)
 }
 
 /// The halves of the tables of `set`.
-#[must_use]
-pub fn halves(set: &GeneratorSet) -> usize {
+fn halves(set: &GeneratorSet) -> usize {
     if set.is_symmetric() {
         1
     } else {
@@ -70,6 +70,12 @@ const fn minimum_offset(base: u8) -> u8 {
 }
 
 impl Table {
+    /// The set whose moves the bounds count.
+    #[must_use]
+    pub fn set(&self) -> &GeneratorSet {
+        &self.set
+    }
+
     #[must_use]
     pub fn k(&self) -> u32 {
         self.k
@@ -154,21 +160,16 @@ impl Table {
                 "no table for k {k} and base {base}"
             )));
         }
-        let halves = halves(set);
-        let bytes = usize::try_from(table_bytes(k, halves)).map_err(|_| TableError::TooLarge(k))?;
-        let memory = Memory::anonymous(bytes)?;
-        let sides = Side::both(set);
+        let bytes = usize::try_from(table_bytes(set, k)).map_err(|_| TableError::TooLarge(k))?;
+        let table = Table::new(set, Memory::anonymous(bytes)?, k, base);
         // SAFETY: our own memory, written through this alone.
-        let words = unsafe { memory.words() }?;
+        let words = unsafe { table.memory.words() }?;
         fill(words, threads)?;
-        let mut corners = Vec::with_capacity(halves * N_COCSEP);
-        for half in 0..halves {
-            // (The cubes that `n` moves solve are the inverses of what `n`
-            // moves make, so products of what the moves do on the other side.)
-            corners.extend(corner_depths(&sides[1 - half].moved));
-        }
+        // (The cubes that `n` moves solve are the inverses of what `n` moves
+        // make, so products of what the moves do on the other side.)
+        let sides = Side::both(set);
         for depth in 0..=base + 2 {
-            for half in 0..halves {
+            for half in 0..table.halves {
                 let pass = Pass {
                     words,
                     side: &sides[1 - half],
@@ -181,13 +182,23 @@ impl Table {
             }
             progress(depth);
         }
-        Ok(Table {
+        Ok(table)
+    }
+
+    /// The table of `set` in `memory`.
+    fn new(set: &GeneratorSet, memory: Memory, k: u32, base: u8) -> Table {
+        let sides = Side::both(set);
+        let halves = halves(set);
+        Table {
             memory,
             k,
             base,
             halves,
-            corners,
-        })
+            corners: (0..halves)
+                .flat_map(|half| corner_depths(&sides[1 - half].moved))
+                .collect(),
+            set: set.clone(),
+        }
     }
 }
 
@@ -412,7 +423,7 @@ mod tests {
                         assert!(table.bound(*cube, half) <= depth);
                     }
                 }
-                let slots = usize::try_from(table_bytes(k, 1) * 4).unwrap();
+                let slots = (N_COCSEP * N_SLOTS) << k;
                 let first = half * slots;
                 let words: &[AtomicU64] = unsafe { table.memory.words() }.unwrap();
                 let mut minima = HashMap::new();

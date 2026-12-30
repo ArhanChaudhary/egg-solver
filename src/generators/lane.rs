@@ -12,7 +12,7 @@
 //! generator are a move apart, all children by the same generator.
 
 use super::order::{State, START};
-use super::search::{Search, Sequences};
+use super::search::{Search, Sequences, MAX_LENGTH};
 use super::set::MoveIndex;
 use crate::pool::{self, Outcome, Prefix, Visit};
 use crate::simd::Cube;
@@ -24,9 +24,6 @@ pub(super) const CHUNK: usize = 16;
 /// The most moves of a job.
 pub(super) const MAX_JOB_LEN: usize = 12;
 type Job = [MoveIndex; MAX_JOB_LEN];
-
-/// The longest solutions that are searched for.
-pub(super) const MAX_LENGTH: u8 = 250;
 
 /// A node of the path of a lane.
 #[derive(Clone, Copy)]
