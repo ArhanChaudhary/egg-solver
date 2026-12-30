@@ -165,14 +165,11 @@ struct Lookups {
     /// By slot: the lookup is of the cube composed of these `Operands`.
     left: [[u8; SLOTS]; LANES],
     right: [[u8; SLOTS]; LANES],
-    /// By slot: the table entry (one of the table's in every slot) and the
-    /// corner bound.
+    /// By slot: the table entry and the corner bound.
     indices: [[u64; SLOTS]; LANES],
     corner_bounds: [[u8; SLOTS]; LANES],
-    /// The bits of the axes with a lookup, and the values (0 for the other
-    /// axes) once read.
-    axes: [u64; LANES],
-    values: [u64; LANES],
+    /// By slot: its value, once read. (0: no lookup.)
+    values: [[u16; SLOTS]; LANES],
 }
 
 impl Lookups {
@@ -184,8 +181,7 @@ impl Lookups {
         right: [[0; SLOTS]; LANES],
         indices: [[0; SLOTS]; LANES],
         corner_bounds: [[0; SLOTS]; LANES],
-        axes: [0; LANES],
-        values: [0; LANES],
+        values: [[0; SLOTS]; LANES],
     };
 
     /// Compute the indices and prefetch the entries.
@@ -208,14 +204,20 @@ impl Lookups {
     /// Read the entries.
     #[inline(always)]
     fn read(&mut self, solver: &Solver) {
-        for visit in 0..usize::from(self.visits.min(GROUP)) {
-            let value = |axis: usize| {
-                let (index, corner_bound) =
-                    (self.indices[visit][axis], self.corner_bounds[visit][axis]);
-                u64::from(solver.value(index, corner_bound)) << (FIELD * axis)
-            };
-            self.values[visit] = (value(0) | value(1) | value(2)) & self.axes[visit];
+        let indices = self.indices.as_flattened();
+        let corner_bounds = self.corner_bounds.as_flattened();
+        let values = self.values.as_flattened_mut();
+        for &slot in self.slots.iter().take(self.n_slots) {
+            let slot = usize::from(slot) % (SLOTS * LANES);
+            values[slot] = solver.value(indices[slot], corner_bounds[slot]).into();
         }
+    }
+
+    /// The values of a visit, a field per axis.
+    #[inline(always)]
+    fn values(&self, visit: u8) -> u64 {
+        let [x, y, z, _] = self.values[usize::from(visit % GROUP)].map(u64::from);
+        x | y << FIELD | z << (2 * FIELD)
     }
 }
 
@@ -550,7 +552,6 @@ impl Lane {
             }
             asked.left[visit] = [numbers[0], numbers[1], 0, 0];
             asked.right[visit] = [NO_TURN; SLOTS];
-            asked.axes[visit] = whole_axes(TOPS);
             asked.slots[asked.n_slots..asked.n_slots + 2].copy_from_slice(&[slot, slot + 1]);
             asked.n_slots += 2;
             asked.visits += 1;
@@ -558,8 +559,7 @@ impl Lane {
             self.phase = Phase::RootAsked;
             return Some(Visit::Pending);
         }
-        let [normal, _, inverse, ..] =
-            batch.made.values[usize::from(self.visit % GROUP)].to_le_bytes();
+        let [normal, _, inverse, ..] = batch.made.values(self.visit).to_le_bytes();
         self.outcome.root_bounds = Some([normal, inverse]);
         if normal.max(inverse) > root.remaining || root.cubes[NORMAL].is_solved() {
             self.phase = Phase::Search;
@@ -593,7 +593,7 @@ impl Lane {
     fn resolve(&mut self, made: &Lookups) -> u64 {
         let node = &mut self.nodes[self.depth];
         let step = usize::from(node.step) % CLASSES;
-        let values = made.values[usize::from(self.visit % GROUP)];
+        let values = made.values(self.visit);
         // The axes whose value is at least the moves left, those above them,
         // which are pruned, and those one further, which prune the node.
         let excess = (values | TOPS) - u64::from(node.remaining) * ONES;
@@ -678,7 +678,7 @@ impl Lane {
         batch.operands.0[usize::from(CUBES) + visit] = node.cubes[usize::from(moves)];
         asked.left[visit] = left.to_le_bytes();
         asked.right[visit] = right.to_le_bytes();
-        asked.axes[visit] = whole_axes(axes);
+        asked.values[visit] = [0; SLOTS];
         asked.visits += 1;
         let first = asked.n_slots.min(SLOTS * LANES);
         asked.slots[first..first + 4].copy_from_slice(&slots.to_le_bytes());
