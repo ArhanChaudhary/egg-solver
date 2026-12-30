@@ -442,6 +442,30 @@ fn clockwise_depths() -> Result<Vec<u8>, TableError> {
 // Memory backing for huge tables
 // ---------------------------------------------------------------------------
 
+/// A new mapping of `len` bytes: of `file` from an offset, or anonymous.
+#[cfg(unix)]
+fn mmap(
+    len: usize,
+    protection: i32,
+    flags: i32,
+    file: Option<(&std::fs::File, libc::off_t)>,
+) -> std::io::Result<*mut u8> {
+    use std::os::unix::io::AsRawFd;
+    let (fd, offset) = file.map_or((-1, 0), |(file, offset)| (file.as_raw_fd(), offset));
+    // SAFETY: the kernel picks the address of a fresh mapping (no caller
+    // passes `MAP_FIXED`).
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, protection, flags, fd, offset) };
+    if p == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    if p.is_null() {
+        // SAFETY: this is the mapping just returned by mmap.
+        unsafe { libc::munmap(p, len) };
+        return Err(std::io::Error::other("mapping returned a null address"));
+    }
+    Ok(p.cast())
+}
+
 /// A memory mapping (anonymous or of a file), unmapped on drop.
 pub struct Memory {
     ptr: *mut u8,
@@ -475,35 +499,14 @@ impl Memory {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         #[cfg(miri)]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let ptr = mmap(len, libc::PROT_READ | libc::PROT_WRITE, flags, None)
+            .map_err(|source| TableError::Alloc { bytes: len, source })?;
+        #[cfg(all(not(miri), target_os = "linux"))]
+        // SAFETY: advice on our own mapping.
         unsafe {
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                flags,
-                -1,
-                0,
-            );
-            if p == libc::MAP_FAILED {
-                return Err(TableError::Alloc {
-                    bytes: len,
-                    source: std::io::Error::last_os_error(),
-                });
-            }
-            if p.is_null() {
-                libc::munmap(p, len);
-                return Err(TableError::Alloc {
-                    bytes: len,
-                    source: std::io::Error::other("mapping returned a null address"),
-                });
-            }
-            #[cfg(all(not(miri), target_os = "linux"))]
-            libc::madvise(p, len, libc::MADV_HUGEPAGE);
-            Ok(Memory {
-                ptr: p.cast::<u8>(),
-                len,
-            })
+            libc::madvise(ptr.cast(), len, libc::MADV_HUGEPAGE);
         }
+        Ok(Memory { ptr, len })
     }
 
     /// Zeroed memory where there is no `mmap` (wasm, see `try_anonymous`).
@@ -630,7 +633,10 @@ impl Memory {
 
     #[cfg(unix)]
     fn map(path: &str, len: usize, create: bool, prefault: bool) -> std::io::Result<Memory> {
-        use std::os::unix::io::AsRawFd;
+        #[cfg(target_os = "linux")]
+        const POPULATE: i32 = libc::MAP_POPULATE;
+        #[cfg(not(target_os = "linux"))]
+        const POPULATE: i32 = 0;
         isize::try_from(len).map_err(std::io::Error::other)?;
         // (Opened tables are mapped read-only: a stray write faults instead
         // of corrupting the shared table file for every process.)
@@ -643,13 +649,8 @@ impl Memory {
         let hugetlbfs = file::is_hugetlbfs(path);
         if create {
             // hugetlbfs needs the size rounded up to the page size.
-            let page = 1usize << 30;
-            let rounded = if hugetlbfs {
-                len.div_ceil(page) * page
-            } else {
-                len
-            };
-            file.set_len(rounded as u64)?;
+            let page = if hugetlbfs { file::HUGE_PAGE } else { 1 };
+            file.set_len((len as u64).next_multiple_of(page))?;
         }
         let file_len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
         isize::try_from(file_len).map_err(std::io::Error::other)?;
@@ -666,38 +667,10 @@ impl Memory {
         // (The kernel populates with one thread: right for hugetlbfs, whose
         // pages are in memory already, and new files; other files are read
         // in parallel by `prefault`.)
-        let populate_in_kernel = prefault && (create || hugetlbfs);
-        #[cfg(target_os = "linux")]
-        let flags = if populate_in_kernel {
-            libc::MAP_SHARED | libc::MAP_POPULATE
-        } else {
-            libc::MAP_SHARED
-        };
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::MAP_SHARED;
-        // SAFETY: a fresh mapping of `file_len` bytes of an open file.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                file_len,
-                protection,
-                flags,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        if p.is_null() {
-            // SAFETY: this is the mapping just returned by mmap.
-            unsafe {
-                libc::munmap(p, file_len);
-            }
-            return Err(std::io::Error::other("mapping returned a null address"));
-        }
+        let populate_in_kernel = cfg!(target_os = "linux") && prefault && (create || hugetlbfs);
+        let flags = libc::MAP_SHARED | if populate_in_kernel { POPULATE } else { 0 };
         let memory = Memory {
-            ptr: p.cast::<u8>(),
+            ptr: mmap(file_len, protection, flags, Some((&file, 0)))?,
             len: file_len,
         };
         // Huge pages where the kernel and file system support them (for
@@ -705,42 +678,24 @@ impl Memory {
         #[cfg(target_os = "linux")]
         // SAFETY: advice on our own mapping.
         unsafe {
-            libc::madvise(p, file_len, libc::MADV_HUGEPAGE);
+            libc::madvise(memory.ptr.cast(), file_len, libc::MADV_HUGEPAGE);
         }
-        if prefault && !(cfg!(target_os = "linux") && populate_in_kernel) {
+        if prefault && !populate_in_kernel {
             memory.prefault()?;
         }
         Ok(memory)
     }
 
-    /// Fault every page of the mapping in, reading in parallel (16 threads;
-    /// a range whose thread cannot be started is read on this one).
+    /// Fault every page of the mapping in, reading in parallel.
     ///
     /// # Errors
     /// If a thread panicked.
     #[cfg(unix)]
     fn prefault(&self) -> std::io::Result<()> {
-        let per = self.len.div_ceil(16).next_multiple_of(1 << 21);
-        std::thread::scope(|s| {
-            let mut threads = Vec::with_capacity(16);
-            for start in (0..self.len).step_by(per.max(1)) {
-                let len = per.min(self.len - start);
-                // (A raw pointer is not `Send`: pass the address.)
-                let address = self.ptr as usize + start;
-                // SAFETY (both calls): a range of our own mapping.
-                let fault = move || unsafe { prefault_range(address, len) };
-                match std::thread::Builder::new().spawn_scoped(s, fault) {
-                    Ok(thread) => threads.push(thread),
-                    Err(_) => unsafe { prefault_range(address, len) },
-                }
-            }
-            let mut result = Ok(());
-            for thread in threads {
-                if thread.join().is_err() {
-                    result = Err(std::io::Error::other("a prefault thread panicked"));
-                }
-            }
-            result
+        in_parallel(self.len, "a prefault thread panicked", |range| {
+            // SAFETY: a range of our own mapping.
+            unsafe { prefault_range(self.ptr().add(range.start), range.len()) };
+            Ok(())
         })
     }
 
@@ -800,27 +755,54 @@ impl Memory {
     }
 }
 
-/// Fault in `len` bytes from `address`: `MADV_POPULATE_READ`, else a read of
-/// a byte per 4 KiB (the smallest page size).
+/// `work` on up to 16 threads (for a disk or page cache copy of up to tens of
+/// GiB), each with a range of `0..len` of whole 2 MiB pages; a range whose
+/// thread cannot be started is done on this one.
+///
+/// # Errors
+/// An error of `work`, or `panicked` if a thread panicked.
+#[cfg(unix)]
+fn in_parallel(
+    len: usize,
+    panicked: &'static str,
+    work: impl Fn(std::ops::Range<usize>) -> std::io::Result<()> + Sync,
+) -> std::io::Result<()> {
+    let per_thread = len.div_ceil(16).next_multiple_of(1 << 21);
+    let work = &work;
+    std::thread::scope(|s| {
+        let mut threads = Vec::with_capacity(16);
+        let mut result = Ok(());
+        for start in (0..len).step_by(per_thread.max(1)) {
+            let part = move || work(start..start + per_thread.min(len - start));
+            match std::thread::Builder::new().spawn_scoped(s, part) {
+                Ok(thread) => threads.push(thread),
+                Err(_) => result = result.and(part()),
+            }
+        }
+        for thread in threads {
+            let done = thread.join();
+            result = result.and(done.unwrap_or_else(|_| Err(std::io::Error::other(panicked))));
+        }
+        result
+    })
+}
+
+/// Fault in `len` bytes from `start`: `MADV_POPULATE_READ`, else a read of a
+/// byte per 4 KiB (the smallest page size).
 ///
 /// # Safety
-/// `address..address + len` is mapped (and readable).
+/// The bytes are mapped (and readable).
 #[cfg(unix)]
-unsafe fn prefault_range(address: usize, len: usize) {
+unsafe fn prefault_range(start: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: advice on a mapped range (the caller's contract).
-    unsafe {
-        let range = address as *mut libc::c_void;
-        if libc::madvise(range, len, libc::MADV_POPULATE_READ) == 0 {
-            return;
-        }
+    if unsafe { libc::madvise(start.cast(), len, libc::MADV_POPULATE_READ) } == 0 {
+        return;
     }
-    let mut sum = 0u8;
     for offset in (0..len).step_by(4096) {
         // SAFETY: within the range (the caller's contract).
-        sum ^= unsafe { std::ptr::read_volatile((address + offset) as *const u8) };
+        unsafe { std::ptr::read_volatile(start.add(offset)) };
     }
-    std::hint::black_box(sum);
 }
 
 impl Drop for Memory {
@@ -1478,65 +1460,38 @@ impl H48Table {
     }
 }
 
-/// Read the first `len` bytes of `table_file` into `memory`, in parallel (16
-/// threads: a disk or page cache copy of up to tens of GiB; a range whose
-/// thread cannot be started is read on this one), each 64 MiB piece dropped
-/// from the page cache once copied (the copy is what is used).
+/// Read the first `len` bytes of `table_file` into `memory`, in parallel, each
+/// 64 MiB piece dropped from the page cache once copied (the copy is what is
+/// used).
 ///
 /// # Errors
 /// If a read fails, or a thread panicked.
 #[cfg(unix)]
 fn read_parallel(table_file: &std::fs::File, memory: &Memory, len: usize) -> std::io::Result<()> {
-    let threads = 16usize;
-    // (Whole 2 MiB pages per thread.)
-    let per_thread = len.div_ceil(threads).next_multiple_of(1 << 21);
     let len = len.min(memory.len());
-    std::thread::scope(|s| {
-        let mut spawned = Vec::with_capacity(threads);
-        let mut result = Ok(());
-        for t in 0..threads {
-            let start = t * per_thread;
-            let end = ((t + 1) * per_thread).min(len);
-            if start >= end {
-                continue;
-            }
-            // SAFETY (both calls): `start..end` is within the memory, and
-            // each range is read once, by one thread.
-            let read = move || unsafe { read_range(table_file, memory, start, end) };
-            match std::thread::Builder::new().spawn_scoped(s, read) {
-                Ok(thread) => spawned.push(thread),
-                Err(_) => {
-                    result = result.and(unsafe { read_range(table_file, memory, start, end) });
-                }
-            }
-        }
-        for thread in spawned {
-            let read = thread
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("a reading thread panicked")));
-            result = result.and(read);
-        }
-        result
+    in_parallel(len, "a reading thread panicked", |range| {
+        // SAFETY: the range is within the memory, and each range is read
+        // once, by one thread.
+        unsafe { read_range(table_file, memory, range) }
     })
 }
 
-/// Read bytes `start..end` of `table_file` into the same bytes of `memory`.
+/// Read the bytes `range` of `table_file` into the same bytes of `memory`.
 ///
 /// # Safety
-/// `start..end` is within `memory`, and nothing else accesses those bytes
+/// `range` is within `memory`, and nothing else accesses those bytes
 /// meanwhile.
 #[cfg(unix)]
 unsafe fn read_range(
     table_file: &std::fs::File,
     memory: &Memory,
-    start: usize,
-    end: usize,
+    range: std::ops::Range<usize>,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     // SAFETY: as the caller promises.
-    let buf = unsafe { std::slice::from_raw_parts_mut(memory.ptr().add(start), end - start) };
+    let buf = unsafe { std::slice::from_raw_parts_mut(memory.ptr().add(range.start), range.len()) };
     for (i, piece) in buf.chunks_mut(64 << 20).enumerate() {
-        let offset = (start + (i << 26)) as u64;
+        let offset = (range.start + (i << 26)) as u64;
         table_file.read_exact_at(piece, offset)?;
         // (Advice only: skipped if the numbers do not fit.)
         #[cfg(target_os = "linux")]

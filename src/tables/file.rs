@@ -424,63 +424,19 @@ pub unsafe fn write_trailer(path: &str, trailer: &Trailer) -> Result<(), TableEr
             data_bytes: trailer.data_bytes,
         });
     }
-    let offset = len - TRAILER_BYTES;
     let bytes = trailer.to_bytes();
-    #[cfg(target_os = "linux")]
-    if is_hugetlbfs(path) {
-        // hugetlbfs has no write(): map the last page and copy the trailer in.
-        let page = HUGE_PAGE.min(len);
-        let page_start = len - page;
-        // (A page is at most 1 GiB, and the offset within it smaller: they
-        // fit in `usize` on any target.)
-        let as_usize = |x: u64| usize::try_from(x).map_err(std::io::Error::other);
-        let as_offset = |x: u64| libc::off_t::try_from(x).map_err(std::io::Error::other);
-        let (page_len, in_page, file_offset) = (|| {
-            Ok::<_, std::io::Error>((
-                as_usize(page)?,
-                as_usize(offset - page_start)?,
-                as_offset(page_start)?,
-            ))
-        })()
-        .map_err(io_error(path))?;
-        // SAFETY: a fresh shared mapping of the file's last page; only the
-        // trailer bytes (past the data, checked above) are written.
-        unsafe {
-            use std::os::unix::io::AsRawFd;
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                page_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                f.as_raw_fd(),
-                file_offset,
-            );
-            if p == libc::MAP_FAILED {
-                return Err(io_error(path)(std::io::Error::last_os_error()));
-            }
-            if p.is_null() {
-                libc::munmap(p, page_len);
-                return Err(io_error(path)(std::io::Error::other(
-                    "mapping returned a null address",
-                )));
-            }
-            let dst = p.cast::<u8>().add(in_page);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-            libc::munmap(p, page_len);
-        }
-        return read_back(path, trailer);
-    }
     let write = || -> std::io::Result<()> {
-        (&f).seek(SeekFrom::Start(offset))?;
+        #[cfg(target_os = "linux")]
+        if is_hugetlbfs(path) {
+            // SAFETY: nobody else accesses the trailer (the caller's
+            // contract), and it is past the data (checked above).
+            return unsafe { write_end_mapped(&f, len, &bytes) };
+        }
+        (&f).seek(SeekFrom::Start(len - TRAILER_BYTES))?;
         (&f).write_all(&bytes)?;
         f.sync_data()
     };
     write().map_err(io_error(path))?;
-    read_back(path, trailer)
-}
-
-/// Check that the trailer of `path` reads back as `trailer`.
-fn read_back(path: &str, trailer: &Trailer) -> Result<(), TableError> {
     match read_trailer(path)? {
         Some(t) if t == *trailer => Ok(()),
         read => Err(TableError::ReadBack {
@@ -489,6 +445,28 @@ fn read_back(path: &str, trailer: &Trailer) -> Result<(), TableError> {
             wrote: Box::new(*trailer),
         }),
     }
+}
+
+/// Write `bytes` (at most `TRAILER_BYTES`) at the end of `f`, a file of `len`
+/// bytes, through a mapping of its last page: hugetlbfs has no `write`.
+///
+/// # Safety
+/// Nobody may truncate the file or access those bytes meanwhile.
+#[cfg(target_os = "linux")]
+unsafe fn write_end_mapped(f: &std::fs::File, len: u64, bytes: &[u8]) -> std::io::Result<()> {
+    let page = HUGE_PAGE.min(len);
+    let page_len = usize::try_from(page).map_err(std::io::Error::other)?;
+    let offset = libc::off_t::try_from(len - page).map_err(std::io::Error::other)?;
+    let protection = libc::PROT_READ | libc::PROT_WRITE;
+    let p = super::mmap(page_len, protection, libc::MAP_SHARED, Some((f, offset)))?;
+    // SAFETY: the end of our fresh mapping, which is at least as long as a
+    // trailer.
+    unsafe {
+        let end = p.add(page_len - bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), end, bytes.len());
+        libc::munmap(p.cast(), page_len);
+    }
+    Ok(())
 }
 
 /// Bytes per chunk of `checksum`.
