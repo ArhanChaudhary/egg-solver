@@ -512,8 +512,19 @@ fn all_by_brute_force(cube: &CubieCube, max_length: usize) -> Vec<Vec<u8>> {
 }
 
 /// The lists of the recursive solver and of the work-sharing mode.
-fn lists(solver: &Solver, cubes: &[CubieCube], options: &Options) -> [Vec<Solutions>; 3] {
-    let share = |threads, lanes, max_active| {
+fn lists(solver: &Solver, cubes: &[CubieCube], options: &Options) -> Vec<Vec<Solutions>> {
+    lists_with(solver, cubes, options, &[(3, 5, 1), (3, 5, usize::MAX)])
+}
+
+/// The lists of the recursive solver and of the work-sharing mode with each
+/// of `shares`: threads, lanes and cubes in progress.
+fn lists_with(
+    solver: &Solver,
+    cubes: &[CubieCube],
+    options: &Options,
+    shares: &[(usize, usize, usize)],
+) -> Vec<Vec<Solutions>> {
+    let share = |&(threads, lanes, max_active): &(usize, usize, usize)| {
         let get = |i: usize| cubes.get(i).copied();
         let lists: Vec<_> = cubes.iter().map(|_| OnceLock::new()).collect();
         let done = |i: usize, list, _, _| lists[i].set(list).expect("reported twice");
@@ -525,7 +536,63 @@ fn lists(solver: &Solver, cubes: &[CubieCube], options: &Options) -> [Vec<Soluti
     let recursive = cubes
         .iter()
         .map(|cube| solver.all_solutions(cube, options).0);
-    [recursive.collect(), share(3, 5, 1), share(3, 5, usize::MAX)]
+    std::iter::once(recursive.collect())
+        .chain(shares.iter().map(share))
+        .collect()
+}
+
+/// Half turns of both faces of an axis commute with those of the other axes.
+/// A search for one solution makes use of that (`atm::order`), and a list
+/// still holds every order of the moves: brute force's list, on any number
+/// of threads and lanes.
+#[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+fn atm_lists_hold_every_order_of_commuting_moves() {
+    let cubes: Vec<CubieCube> = [
+        "U2 D2 R2 L2",
+        "U2 D2 R2 L2 F2 B2",
+        "F U2 D2 R2 L2 F",
+        "U R2 L2 D",
+        "U2 D' F2 B2 U D",
+        "U D2 R2 L2 F2 B2 U'",
+        "F U2 D2 R2 L2 F U",
+        "R F2 B2 U2 D2 L U'",
+        "F U R2 L2 D' B",
+        "R' U R2 L2 F2 B2 D",
+    ]
+    .map(cube_of)
+    .into();
+    let shares = [
+        (1, 1, 1),
+        (1, 6, usize::MAX),
+        (2, 3, 1),
+        (3, 5, usize::MAX),
+        (8, 4, 1),
+        (16, 8, 2),
+    ];
+    let solver = atm_solver();
+    let lengths: Vec<usize> = cubes.iter().map(distance).collect();
+    check_engines(&solver, &cubes, &lengths);
+    let mut plain = atm_solver();
+    plain.sym_start = false;
+    for max_length in [5, 6] {
+        let want: Vec<_> = cubes
+            .iter()
+            .map(|cube| all_by_brute_force(cube, max_length))
+            .collect();
+        for (want, &length) in want.iter().zip(&lengths) {
+            let optimal = |moves: &&Vec<u8>| Metric::Atm.length(moves) == length;
+            assert!(want.iter().filter(optimal).count() > 1, "one order only");
+        }
+        let options = Options::max_length(u8::try_from(max_length).unwrap());
+        for solver in [&solver, &plain] {
+            for engine in lists_with(solver, &cubes, &options, &shares) {
+                for ((cube, list), want) in cubes.iter().zip(&engine).zip(&want) {
+                    assert_eq!(&list.solutions, want, "{cube:?}, up to {max_length}");
+                }
+            }
+        }
+    }
 }
 
 /// Lists of all solutions against brute force: up to 2 moves above the

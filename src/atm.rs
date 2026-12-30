@@ -28,6 +28,7 @@
 
 pub(crate) mod lane;
 pub mod moves;
+mod order;
 mod reference;
 
 use crate::cubie::inverse_move;
