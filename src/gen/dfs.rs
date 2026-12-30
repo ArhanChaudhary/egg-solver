@@ -47,14 +47,24 @@
 //! (`atm::moves`), no axis twice in a row. About `27^(base + 2 -
 //! prefix_depth)` leaves per root, from a shallower prefix
 //! (`PREFIX_DEPTH_ATM`).
+//!
+//! CW tables, for every k: the prefix BFS runs over the 6 counterclockwise
+//! quarter turns, and the passes walk sequences of face turns as in QTM, a
+//! turn costing as many moves as it has counterclockwise quarter turns.
+//! Mirror images are not equally far from solved, but share an h11 entry: the
+//! prefix keeps with each entry whether it is the mirror image of the coset
+//! reached (`Coset`), and the passes start from the coset itself. A table
+//! entry is then the smaller of the depths of its coset and of the mirror
+//! image. About `5.4^(base + 2 - prefix_depth)` leaves per root, from a
+//! deeper prefix (`PREFIX_DEPTH_CW`).
 
-use super::{decode_index, Step, AXIS_MOVES, QUARTER_MOVES};
+use super::{decode_index, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES, QUARTER_MOVES};
 use crate::atm::moves as axis;
 use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
 use crate::cubie::Move;
 use crate::metric::{move_cost, Metric};
 use crate::parallel::WorkerPanicked;
-use crate::simd::Cube;
+use crate::simd::{Cube, SYM_INVERSION, SYM_MIRROR};
 use crate::solver::{ALLOWED_AFTER, ALL_MOVES, QUARTER_TURNS};
 use crate::tables::{
     entry_class, entry_low_bits, entry_position, entry_sym_to_rep, h48_rows, packed_class,
@@ -110,6 +120,60 @@ impl Settings {
     }
 }
 
+/// What the prefix knows a coset by: its h11 entry, or (`HANDED`) twice that
+/// and 1 if the entry is that of its mirror image.
+struct Coset<const HANDED: bool>;
+
+impl<const HANDED: bool> Coset<HANDED> {
+    /// A cube of the coset `key`.
+    #[inline(always)]
+    fn cube(corners: &Cocsep, key: u64) -> Cube {
+        if !HANDED {
+            return decode_index(corners, 11, key);
+        }
+        let cube = decode_index(corners, 11, key >> 1);
+        if key & 1 == 1 {
+            cube.transform(SYM_INVERSION)
+        } else {
+            cube
+        }
+    }
+
+    /// The h11 entry of `key`.
+    #[inline(always)]
+    fn entry(key: u64) -> u64 {
+        if HANDED {
+            key >> 1
+        } else {
+            key
+        }
+    }
+
+    /// The key of the coset of `cube` by its primary entry.
+    #[inline(always)]
+    fn key(corners: &Cocsep, cube: Cube) -> u64 {
+        let entry = corners.full_key(cube);
+        if HANDED {
+            let sym = entry_sym_to_rep(corners.entries[cocsep(cube)]);
+            entry << 1 | u64::from(SYM_MIRROR[sym])
+        } else {
+            entry
+        }
+    }
+
+    /// Every key of the coset of `cube` (`for_each_entry`).
+    #[inline(always)]
+    fn for_each_key(corners: &Cocsep, cube: Cube, mut visit: impl FnMut(u64)) {
+        for_each_entry(corners, cube, |entry, sym, self_sym| {
+            visit(if HANDED {
+                entry << 1 | u64::from(SYM_MIRROR[sym] ^ SYM_MIRROR[self_sym])
+            } else {
+                entry
+            });
+        });
+    }
+}
+
 /// How the BFS prefix is built.
 struct PrefixShape<'s, S, M> {
     depth: u8,
@@ -122,23 +186,24 @@ struct PrefixShape<'s, S, M> {
     reach: u8,
 }
 
-/// Entries of h11 cosets, as a sorted vector per depth.
+/// The cosets near the solved one (`Coset` keys), as a sorted vector per
+/// depth.
 struct Prefix {
     levels: Vec<Vec<u64>>,
-    /// Per entry of the last level (a root of the passes), the moves that
+    /// Per coset of the last level (a root of the passes), the moves that
     /// leave the prefix: the first moves of its paths (bits by `Move` index,
-    /// in ATM by `atm::moves`). None if a smaller entry stands for the same
+    /// in ATM by `atm::moves`). None if a smaller key stands for the same
     /// coset.
     root_moves: Vec<u64>,
 }
 
-/// `Prefix::root_moves` of `roots` among `moves`, `near` being the entries
-/// of the last levels (the depths a root's child can have in the prefix).
+/// `Prefix::root_moves` of `roots` among `moves`, `near` being the keys of
+/// the last levels (the depths a root's child can have in the prefix).
 /// Reports a progress unit per root.
 // A hashbrown set instead of our own open-addressing one: a lookup that
 // misses is mostly answered by its control bytes, 1/8 of the slots' size
 // (gen 2 8 at 8 threads: 5.4 -> 4.0 s, -26%; d1).
-fn root_moves<S: Step>(
+fn root_moves<const HANDED: bool, S: Step>(
     corners: &Cocsep,
     moves: &[S],
     roots: &[u64],
@@ -155,15 +220,15 @@ fn root_moves<S: Step>(
         }
         let end = (first + chunk).min(roots.len());
         for (&root, mask) in roots[first..end].iter().zip(&masks[first..end]) {
-            let c = decode_index(corners, 11, root);
+            let c = Coset::<HANDED>::cube(corners, root);
             let mut smallest = root;
-            for_each_entry(corners, c, |e| smallest = smallest.min(e));
+            Coset::<HANDED>::for_each_key(corners, c, |key| smallest = smallest.min(key));
             if smallest != root {
                 continue;
             }
             let leaving = (0..)
                 .zip(moves)
-                .filter(|(_, m)| !near.contains(&entry(corners, m.apply(c))))
+                .filter(|(_, m)| !near.contains(&Coset::<HANDED>::key(corners, m.apply(c))))
                 .fold(0, |leaving, (i, _)| leaving | 1 << i);
             mask.store(leaving, Relaxed);
         }
@@ -173,27 +238,24 @@ fn root_moves<S: Step>(
 }
 
 /// The h11 entries of the coset of `cube` (one, or more if its corner class
-/// has self-symmetries), passed to `visit`.
+/// has self-symmetries), passed to `visit` with the two symmetries that take
+/// the cube there: the one to its class's representative, and one of the
+/// representative's own.
 #[inline(always)]
-fn for_each_entry(corners: &Cocsep, cube: Cube, mut visit: impl FnMut(u64)) {
+fn for_each_entry(corners: &Cocsep, cube: Cube, mut visit: impl FnMut(u64, usize, usize)) {
     // SAFETY: cocsep coordinates are below N_COCSEP.
     let entry = unsafe { *corners.entries.get_unchecked(cocsep(cube)) };
     let class = entry_class(entry);
-    let edges = cube.transform_edges(entry_sym_to_rep(entry));
-    visit(h11_key(class, edges));
+    let sym_to_rep = entry_sym_to_rep(entry);
+    let edges = cube.transform_edges(sym_to_rep);
+    visit(h11_key(class, edges), sym_to_rep, 0);
     // SAFETY: classes are below N_CLASSES.
     let mut syms = unsafe { *corners.self_symmetries.get_unchecked(class) } & !1;
     while syms != 0 {
         let sym = syms.trailing_zeros() as usize;
         syms ^= syms.isolate_lowest_one();
-        visit(h11_key(class, edges.transform_edges(sym)));
+        visit(h11_key(class, edges.transform_edges(sym)), sym_to_rep, sym);
     }
-}
-
-/// The primary h11 entry of the coset of `c` (one of `for_each_entry`'s).
-#[inline(always)]
-fn entry(corners: &Cocsep, c: Cube) -> u64 {
-    corners.full_key(c)
 }
 
 /// The sorted union of the sorted, duplicate-free `parts`, without the
@@ -257,8 +319,8 @@ fn merge_new(
 }
 
 impl Prefix {
-    /// BFS on h11 entries up to `shape.depth` (that many levels and one).
-    fn build<S: Step, M: Step>(
+    /// BFS on cosets up to `shape.depth` (that many levels and one).
+    fn build<const HANDED: bool, S: Step, M: Step>(
         corners: &Cocsep,
         shape: &PrefixShape<S, M>,
         threads: usize,
@@ -271,7 +333,7 @@ impl Prefix {
             reach,
         } = shape;
         let mut start = Vec::new();
-        for_each_entry(corners, Cube::solved(), |e| start.push(e));
+        Coset::<HANDED>::for_each_key(corners, Cube::solved(), |key| start.push(key));
         start.sort_unstable();
         start.dedup();
         let mut levels = vec![start];
@@ -293,9 +355,9 @@ impl Prefix {
                         break;
                     }
                     for &e in &last[i..(i + chunk).min(last.len())] {
-                        let c = decode_index(corners, 11, e);
+                        let c = Coset::<HANDED>::cube(corners, e);
                         for step in steps {
-                            for_each_entry(corners, step.apply(c), |x| out.push(x));
+                            Coset::<HANDED>::for_each_key(corners, step.apply(c), |x| out.push(x));
                         }
                     }
                     super::progress::advance(chunk as u64);
@@ -340,7 +402,7 @@ impl Prefix {
                 super::progress::advance(chunk.len() as u64);
             }
         }
-        let root_moves = root_moves(corners, moves, roots, &near, threads)?;
+        let root_moves = root_moves::<HANDED, _>(corners, moves, roots, &near, threads)?;
         Ok(Prefix { levels, root_moves })
     }
 }
@@ -384,7 +446,8 @@ impl<'a> Marker<'a> {
             ring: [EMPTY; RING],
             head: 0,
             clear: 3 ^ u64::from(depth.saturating_sub(base).min(3)),
-            group_min: (depth <= base).then_some(u64::from(depth)),
+            // (15 stays for "15 or more".)
+            group_min: (depth <= base && depth < 15).then_some(u64::from(depth)),
         }
     }
 
@@ -509,7 +572,7 @@ impl Run<'_, '_> {
         if unsafe { *self.corners.self_symmetries.get_unchecked(class) } == 1 {
             marker.push(index_sym(c, packed_sym_to_rep(d), class, self.index_shape));
         } else {
-            for_each_entry(self.corners, c, |e| {
+            for_each_entry(self.corners, c, |e, _, _| {
                 marker.push(reduce_key(e, self.settings.k));
             });
         }
@@ -624,11 +687,15 @@ impl Run<'_, '_> {
                         if moves == 0 {
                             continue;
                         }
-                        let c = decode_index(self.corners, 11, root);
+                        let metric = self.settings.metric;
+                        let c = match metric {
+                            Metric::Cw => Coset::<true>::cube(self.corners, root),
+                            _ => Coset::<false>::cube(self.corners, root),
+                        };
                         let remaining = depth - self.settings.prefix_depth;
                         #[expect(clippy::cast_possible_truncation, reason = "18 face turns")]
                         let faces = moves as u32;
-                        match self.settings.metric {
+                        match metric {
                             Metric::Htm => self.walk::<Htm>(c, faces, remaining, &mut marker),
                             Metric::Qtm => self.walk::<Qtm>(c, faces, remaining, &mut marker),
                             Metric::Atm => self.walk_axes(c, moves, remaining, &mut marker),
@@ -663,8 +730,9 @@ impl<'c> Generator<'c> {
     /// Build the BFS prefix.
     ///
     /// # Errors
-    /// If `settings` are out of range: `k` above 11, `base` above 12, or a
-    /// prefix depth not in `1..=base + 2`; or a thread panicked.
+    /// If `settings` are out of range: `k` above 11, `base` above
+    /// `Metric::max_base`, or a prefix depth not in `1..=base + 2`; or a
+    /// thread panicked.
     pub fn new(corners: &'c Cocsep, settings: Settings) -> Result<Generator<'c>, TableError> {
         let Settings {
             k,
@@ -674,19 +742,20 @@ impl<'c> Generator<'c> {
             verbose,
             metric,
         } = settings;
-        if !(k <= 11 && base <= 12 && (1..=base + 2).contains(&prefix_depth)) {
+        let max_base = metric.max_base();
+        if !(k <= 11 && base <= max_base && (1..=base + 2).contains(&prefix_depth)) {
             return Err(TableError::Generate(format!(
                 "h{k} base {base} prefix depth {prefix_depth}: k is at most 11, the base at \
-                 most 12, the prefix depth in 1..=base + 2"
+                 most {max_base}, the prefix depth in 1..=base + 2"
             )));
         }
         let t0 = Instant::now();
-        // (Undoing a step takes a step.)
-        let by = |steps| PrefixShape {
+        // (Undoing a step takes a step; a counterclockwise one, three.)
+        let by = |steps, reach| PrefixShape {
             depth: prefix_depth,
             steps,
             moves: &Move::ALL,
-            reach: 2,
+            reach,
         };
         let axes = PrefixShape {
             depth: prefix_depth,
@@ -695,10 +764,17 @@ impl<'c> Generator<'c> {
             reach: 2,
         };
         let prefix = match metric {
-            Metric::Htm => Prefix::build(corners, &by(&Move::ALL[..]), threads, verbose),
-            Metric::Qtm => Prefix::build(corners, &by(&QUARTER_MOVES), threads, verbose),
-            Metric::Atm => Prefix::build(corners, &axes, threads, verbose),
-            Metric::Cw => return Err(TableError::Generate("CW tables are not supported".into())),
+            Metric::Htm => {
+                Prefix::build::<false, _, _>(corners, &by(&Move::ALL[..], 2), threads, verbose)
+            }
+            Metric::Qtm => {
+                Prefix::build::<false, _, _>(corners, &by(&QUARTER_MOVES, 2), threads, verbose)
+            }
+            Metric::Atm => Prefix::build::<false, _, _>(corners, &axes, threads, verbose),
+            Metric::Cw => {
+                let shape = by(&COUNTERCLOCKWISE_MOVES, 4);
+                Prefix::build::<true, _, _>(corners, &shape, threads, verbose)
+            }
         }?;
         if verbose {
             super::progress::line(format_args!(
@@ -726,7 +802,7 @@ impl<'c> Generator<'c> {
             prefix_depth,
             threads,
             verbose,
-            metric: _,
+            metric,
         } = self.settings;
         let t0 = Instant::now();
         let n_slots = rows.end.saturating_sub(rows.start) * N_SLOTS as u64;
@@ -749,11 +825,15 @@ impl<'c> Generator<'c> {
                 w.store(u64::MAX, Relaxed);
             }
         })?;
+        let entry_of = match metric {
+            Metric::Cw => Coset::<true>::entry,
+            _ => Coset::<false>::entry,
+        };
         // The prefix levels: every entry of each.
         for (depth, level) in (0u8..).zip(&self.prefix.levels) {
             let mut marker = Marker::new(part, depth, base);
-            for &e in level {
-                marker.push(reduce_key(e, k));
+            for &key in level {
+                marker.push(reduce_key(entry_of(key), k));
             }
             marker.flush();
         }
@@ -789,7 +869,8 @@ impl<'c> Generator<'c> {
 }
 
 /// Group minima of the groups without an entry of depth <= base: base + 1
-/// if one has code 1, else base + 2 if one has code 2 (else they stay 15).
+/// if one has code 1, else base + 2 if one has code 2 (else they stay 15; 15
+/// also stands for more).
 fn finish_group_minima(
     words: &[AtomicU64],
     base: u8,
@@ -825,7 +906,7 @@ fn finish_group_minima(
             } else {
                 continue;
             };
-            w0.store((x0 & !15) | min, Relaxed);
+            w0.store((x0 & !15) | min.min(15), Relaxed);
         }
     })
 }
