@@ -942,6 +942,12 @@ fn previous_environment_names_remain_fallbacks() {
     assert!(ok(&modern).contains("threads 1"));
 }
 
+/// The data of a table file and the text of its trailer.
+fn split_trailer(file: &[u8]) -> (&[u8], String) {
+    let (data, trailer) = file.split_at(file.len() - 4096);
+    (data, text(trailer).trim_end_matches('\0').to_string())
+}
+
 /// An h0 of `metric` made by `gen 0 auto <more>`, whose log and trailer name
 /// the metric (`layout`); `check` takes it, and `stamp` gives it its trailer
 /// back.
@@ -956,8 +962,7 @@ fn metric_table(metric: Metric, layout: &str, more: &[&str]) -> String {
     let head = format!("[gen] h0 base {base} {metric}: 0.03 GiB, 4 threads\n");
     assert!(log.starts_with(&head), "{log}");
     let bytes = std::fs::read(&path).unwrap();
-    let (data, trailer) = bytes.split_at(bytes.len() - 4096);
-    let trailer = text(trailer);
+    let (data, trailer) = split_trailer(&bytes);
     assert!(
         trailer.contains(&format!("\nlayout {layout}\n")),
         "{trailer}"
@@ -1094,7 +1099,7 @@ fn atm_metric() {
     let args = ["0", "auto", &dense, "-t", "4", "--metric", "atm"];
     ok(&run(GEN, &args, ""));
     let bytes = std::fs::read(&dense).unwrap();
-    let trailer = text(&bytes[bytes.len() - 4096..]);
+    let (_, trailer) = split_trailer(&bytes);
     assert!(
         trailer.contains("\nlayout h48-atm-dense-halves\n"),
         "{trailer}"
