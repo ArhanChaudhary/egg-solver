@@ -20,6 +20,7 @@
 use super::order::{Side, State, START};
 use super::set::GeneratorSet;
 use crate::coord::{cocsep, edge_masks, ESLOT, N_COCSEP, N_SLOTS};
+use crate::gen::progress;
 use crate::parallel::{on_threads, WorkerPanicked};
 use crate::simd::Cube;
 use crate::tables::{Memory, TableError};
@@ -146,7 +147,8 @@ impl Table {
     }
 
     /// Make the table of `set` with `k` and `base` on `threads` threads.
-    /// `progress` is told the depth of each pass done.
+    /// `done` is told the depth of each pass that ends (and
+    /// `gen::progress::Reporter` how far each is).
     ///
     /// # Errors
     /// If `k` or `base` is too large or there is not enough memory.
@@ -155,7 +157,7 @@ impl Table {
         k: u32,
         base: u8,
         threads: usize,
-        mut progress: impl FnMut(u8),
+        mut done: impl FnMut(u8),
     ) -> Result<Table, TableError> {
         if k > MAX_K || base > MAX_BASE {
             return Err(TableError::Generate(format!(
@@ -182,7 +184,7 @@ impl Table {
                 };
                 pass.run(threads)?;
             }
-            progress(depth);
+            done(depth);
         }
         Ok(table)
     }
@@ -286,6 +288,7 @@ impl Pass<'_> {
             tasks = longer.collect();
             left -= 1;
         }
+        progress::start(format_args!("depth {}", self.depth), tasks.len() as u64);
         let next = AtomicUsize::new(0);
         on_threads(threads, |_| {
             let mut marks = Marks {
@@ -294,6 +297,7 @@ impl Pass<'_> {
             };
             while let Some(&(cube, state)) = tasks.get(next.fetch_add(1, Relaxed)) {
                 self.walk(cube, state, left, &mut marks);
+                progress::advance(1);
             }
             for index in marks.ring {
                 self.mark(index);

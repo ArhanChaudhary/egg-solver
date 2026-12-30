@@ -8,11 +8,16 @@
 
 pub mod preflight;
 
+use crate::generators::file::Header;
+use crate::generators::set::GeneratorSet;
+use crate::generators::table::Table;
+use crate::generators::word::Word;
 use crate::metric::Metric;
 use crate::solver::Solver;
 use crate::tables::file::{LoadMode, LoadOptions, ShmPages, TuneMode};
 use crate::tables::shm::{self, Segment};
 use crate::tables::{h48_bytes, Cocsep, H48Table, LoadReport, TableError};
+use anyhow::Context as _;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -110,6 +115,26 @@ pub fn solver<'a>(
     })
 }
 
+/// The set of the generators in `text` (`--generators`) with their moves in
+/// `metric`, or `None` if those are the moves of the six faces: the solvers of
+/// face turns are made for them.
+///
+/// # Errors
+/// A `BadInput` if there is no such set.
+pub fn generators(text: &str, metric: Metric) -> anyhow::Result<Option<GeneratorSet>> {
+    let set = |text: &str| {
+        GeneratorSet::parse(text, metric)
+            .map_err(|error| BadInput(format!("--generators: {error}")))
+    };
+    let (asked, faces) = (set(text)?, set("U, D, R, L, F, B")?);
+    log::info!("generators: {}", asked.describe());
+    if asked.same_moves(&faces) {
+        log::info!("generators: these are the turns of the six faces");
+        return Ok(None);
+    }
+    Ok(Some(asked))
+}
+
 /// A cube of the input: a scramble, or the 54 stickers of a cube
 /// (`cubie::parse_cube`).
 ///
@@ -120,6 +145,34 @@ pub fn input_cube(text: &str) -> Result<crate::cubie::CubieCube, String> {
         crate::cubie::CubeInputError::Facelets(_) => format!("cannot use {text:?}: {error}"),
         _ => format!("cannot parse {text:?}"),
     })
+}
+
+/// The options for the generators of `set`, for messages.
+fn generator_options(set: &GeneratorSet) -> String {
+    format!("--generators \"{}\" --metric {}", set.text(), set.metric())
+}
+
+/// A cube of the input to be solved with the generators of `set` (none: those
+/// of the six faces): as `input_cube`, or a scramble with groups, as in
+/// `(R U)3 F'`.
+///
+/// # Errors
+/// What is wrong with it, or that the generators cannot solve it.
+pub fn generators_cube(
+    text: &str,
+    set: Option<&GeneratorSet>,
+) -> Result<crate::cubie::CubieCube, String> {
+    let cube = match crate::cubie::parse_cube(text) {
+        Err(crate::cubie::CubeInputError::Facelets(_)) => input_cube(text),
+        Ok(cube) => Ok(cube),
+        Err(_) => Word::parse(text)
+            .map(|word| word.cube)
+            .map_err(|error| format!("cannot parse {text:?}: {error}")),
+    }?;
+    if set.is_some_and(|set| !set.group().contains(&cube)) {
+        return Err(format!("{text:?} cannot be solved with these generators"));
+    }
+    Ok(cube)
 }
 
 /// The value parser of a count of at least 1 (threads, lanes).
@@ -249,6 +302,10 @@ impl LoadArgs {
         unsafe { self.preflight(path) }?;
         // SAFETY: inherited from this method's shared-storage contract.
         unsafe { self.open_logged(path) }.map_err(|error| {
+            if let Ok(Some(header)) = Header::read(path) {
+                let options = generator_options(&header.set);
+                return BadInput(format!("{path} is a table of generators: use {options}")).into();
+            }
             // (Most messages name the file already.)
             let what = if error.to_string().contains(path) {
                 "cannot open table".to_string()
@@ -257,6 +314,55 @@ impl LoadArgs {
             };
             anyhow::Error::new(error).context(BadInput(what))
         })
+    }
+
+    /// Open the table of the generators `set` at `path`, logging how it is
+    /// loaded.
+    ///
+    /// # Errors
+    /// As a `BadInput`, if the file is no such table or cannot be read.
+    /// # Safety
+    /// As `generators::table::Table::open`.
+    pub unsafe fn open_generators(self, path: &str, set: &GeneratorSet) -> anyhow::Result<Table> {
+        let options = self.options();
+        if options.mode == LoadMode::Shm {
+            let message = "tables of generators have no shared memory segments: use --load map";
+            return Err(BadInput(message.into()).into());
+        }
+        let cannot_open = || BadInput(format!("cannot open table {path}"));
+        let header = Header::read(path).with_context(cannot_open)?;
+        let header = header.ok_or_else(|| {
+            BadInput(format!(
+                "{path} is no table of generators (`gen {}` makes one)",
+                generator_options(set)
+            ))
+        })?;
+        if !header.set.same_moves(set) {
+            return Err(BadInput(format!(
+                "{path} is a table of other moves, for {}",
+                generator_options(&header.set)
+            ))
+            .into());
+        }
+        let mode = options.mode_for(path);
+        if mode == LoadMode::Copy {
+            preflight::memory(
+                &format!("copying table {path} into memory"),
+                header.data_bytes(),
+                "map it (--load map) or use a smaller table",
+            )?;
+        }
+        let start = Instant::now();
+        // SAFETY: the caller's contract.
+        let table = unsafe { Table::open(path, set, &options) }.with_context(cannot_open)?;
+        log::info!(
+            "table {path}: k {} base {}, {:.2} GiB, {mode:?}, loaded in {:.2}s",
+            table.k(),
+            table.base(),
+            gib(header.data_bytes()),
+            start.elapsed().as_secs_f64()
+        );
+        Ok(table)
     }
 
     /// Before the table is loaded: that the memory for it is there

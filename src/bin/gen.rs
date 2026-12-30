@@ -15,6 +15,8 @@
 //!     `--codes min` `h48-atm`, by the generators of the others) and
 //!     `--metric cw` one for clockwise turns only (`h48-cw`, by depth-first
 //!     passes for every k). (`gen generate ...` is the same.)
+//!     `--generators LIST` makes a table for `solve --generators`
+//!     (`generators::table`, a layout of its own).
 //! gen stamp <path> <k> <base> [--metric qtm|atm|cw]
 //!     Add a trailer to a table file made before trailers (in place: the
 //!     trailer goes after the data, which is never written).
@@ -48,6 +50,9 @@ use clap::{Args, Parser, Subcommand};
 use egg_solver::cli::{self, preflight, BadInput, Common};
 use egg_solver::gen::progress;
 use egg_solver::gen::{collapse, dfs, has_bfs};
+use egg_solver::generators::file::Header;
+use egg_solver::generators::set::GeneratorSet;
+use egg_solver::generators::{positions, table as generator_table};
 use egg_solver::metric::Metric;
 use egg_solver::tables::file::{self, LoadMode, LoadOptions, Trailer};
 use egg_solver::tables::{default_base_metric, distribution, h48_bytes, h48_rows, Cocsep};
@@ -129,7 +134,8 @@ struct GenerateArgs {
     #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
     k: u32,
     /// The base (0..12, with `--metric cw` 0..16), or `auto` for the
-    /// measured best for K (and the metric).
+    /// measured best for K (and the metric). With `--generators` up to 200,
+    /// and `auto` is an estimate.
     #[arg(value_name = "BASE|auto", value_parser = parse_base)]
     base: Base,
     /// The metric of the distances: `htm` (any face turn is one move),
@@ -141,6 +147,15 @@ struct GenerateArgs {
     // `GenerateArgs` would not see its arguments.)
     #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm")]
     metric: Metric,
+    /// Make a table for `solve --generators`, of the number of moves with
+    /// generators of your own: move sequences separated by commas, such as
+    /// "U L, F R B". The moves are, with `--metric qtm`, each generator and its
+    /// inverse, with `htm`, each generator repeated any number of times, and
+    /// with `ctm` (or `cw`), each generator as it is written. Of the options
+    /// below only `--threads` and `--force` go with it. The table has 19 MiB x
+    /// 2^K, twice as much if the inverses of the moves are no moves.
+    #[arg(long, value_name = "LIST")]
+    generators: Option<String>,
     /// The table's layout: `dense` (only with `--metric atm`, up to h10), a
     /// stronger table of the same size, but for `solve --metric atm` alone,
     /// or `min`, which other searches, `derive` and `compare` can read too.
@@ -206,7 +221,7 @@ fn parse_base(text: &str) -> Result<Base, String> {
     match text {
         "auto" => Ok(Base::Auto),
         _ => match text.parse::<u8>() {
-            Ok(base @ 0..=16) => Ok(Base::Fixed(base)),
+            Ok(base @ 0..=generator_table::MAX_BASE) => Ok(Base::Fixed(base)),
             _ => Err("expected 0..12 (0..16 with --metric cw) or auto".to_string()),
         },
     }
@@ -384,6 +399,11 @@ fn layout_and_generator(args: &GenerateArgs) -> anyhow::Result<(Codes, bool)> {
 
 fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let (k, metric) = (args.k, args.metric);
+    if let Some(text) = &args.generators {
+        if let Some(set) = cli::generators(text, metric)? {
+            return generate_for(&set, args);
+        }
+    }
     let (codes, bfs) = layout_and_generator(args)?;
     let base = match args.base {
         Base::Auto => default_base_metric(k, metric),
@@ -431,6 +451,62 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         "h{k} base {base}{label} distribution {:?}",
         trailer.distribution.unwrap_or_default()
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The table of `args` for the generators of `set`.
+fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitCode> {
+    let (k, threads, out) = (args.k, args.threads, args.out.as_str());
+    let is_plain = args.parts == 1 && !args.dfs && args.derived.is_empty();
+    if !is_plain || matches!(args.codes, ChosenCodes::Fixed(_)) {
+        let message = "--generators goes with none of --parts, --dfs, --codes and derived tables";
+        return Err(BadInput(message.to_string()).into());
+    }
+    let order = set.group().order();
+    if order <= positions::MAX_ORDER {
+        return Err(BadInput(format!(
+            "these generators reach only {order} positions: `solve --generators` needs no table \
+             for them"
+        ))
+        .into());
+    }
+    Header::check_length(set)?;
+    let base = match args.base {
+        Base::Auto => generator_table::best_base(set, k),
+        Base::Fixed(base) => base,
+    };
+    let bytes = generator_table::table_bytes(set, k);
+    if !args.force {
+        let hint = "free space, or choose another OUT or a smaller K";
+        preflight::files(&[("the table", out, bytes)], hint)?;
+        let hint = "free memory or use a smaller K (--force skips this check)";
+        preflight::memory("the table", bytes + preflight::GENERATOR_OVERHEAD, hint)?;
+    }
+    let start = Instant::now();
+    let bar = progress_bar("generating".to_string());
+    if !bar.is_hidden() {
+        progress::install(Box::new(BarReporter(bar.clone())));
+    }
+    progress::line(format_args!("[gen] {}", set.describe()));
+    progress::line(format_args!(
+        "[gen] k {k} base {base}: {:.2} GiB, {threads} threads",
+        cli::gib(bytes)
+    ));
+    let table = generator_table::Table::generate(set, k, base, threads, |depth| {
+        let seconds = start.elapsed().as_secs_f64();
+        progress::line(format_args!(
+            "[gen] depth {depth} of {} after {seconds:.1}s",
+            base + 2
+        ));
+    })?;
+    let header = table.header(threads)?;
+    let file = create_table_file(out, bytes)?;
+    write_at(&file, out, table.memory().bytes()?, 0)?;
+    drop(file);
+    // SAFETY: output storage is exclusively owned; no trailer view is live.
+    unsafe { header.write(out) }?;
+    bar.finish_and_clear();
+    eprintln!("generated in {:.1}s", start.elapsed().as_secs_f64());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -734,7 +810,57 @@ struct CheckReport<'a> {
     ok: bool,
 }
 
+/// `gen check --json` of a table for generators.
+#[derive(serde::Serialize)]
+struct GeneratorsCheckReport<'a> {
+    path: &'a str,
+    k: u32,
+    base: u8,
+    metric: Metric,
+    generators: String,
+    /// The data's checksum (16 hex digits), and the trailer's.
+    checksum: String,
+    trailer_checksum: String,
+    ok: bool,
+}
+
+/// `check` of a table for generators, whose trailer is `header`.
+fn check_generators(path: &str, header: &Header, json: bool) -> anyhow::Result<ExitCode> {
+    let len = usize::try_from(header.data_bytes())?;
+    // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
+    let data = unsafe { Memory::map_read_only(path, len, false) }
+        .with_context(|| format!("cannot map {path}"))?;
+    let data = data.bytes()?.get(..len).context("the file is too short")?;
+    let checksum = file::checksum(data, egg_solver::thread_count())?;
+    let ok = checksum == header.checksum;
+    let (metric, generators) = (header.set.metric(), header.set.text());
+    let (k, base) = (header.k, header.base);
+    if json {
+        print_json(&GeneratorsCheckReport {
+            path,
+            k,
+            base,
+            metric,
+            generators,
+            checksum: format!("{checksum:016x}"),
+            trailer_checksum: format!("{:016x}", header.checksum),
+            ok,
+        })?;
+    } else {
+        println!("{path}: k {k} base {base} for the generators {generators} ({metric})");
+        println!("{}", if ok { "ok" } else { "MISMATCH checksum" });
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
+    if let Ok(Some(header)) = Header::read(path) {
+        return check_generators(path, &header, json);
+    }
     let table = open_source(path)?;
     let Ok(Some(want)) = file::read_trailer(path) else {
         anyhow::bail!("{path} has no trailer (k and base from its meta file)");
