@@ -1,5 +1,5 @@
-//! The lookups of a group of lanes, made together and read together, each in
-//! a loop without branches.
+//! The lookups of a group of lanes, made together and read together, in loops
+//! over all of them.
 //!
 //! How many children of a node are looked up is unpredictable, and known only
 //! at the end of a visit: a loop over them there would stall the thread more
@@ -84,7 +84,13 @@ impl Lookup {
     /// The lookup of `cube`, prefetched.
     #[inline(always)]
     pub(super) fn new(solver: &Solver, cube: Cube, slot: u8) -> Lookup {
-        let (index, corner_bound) = solver.index(cube);
+        Lookup::by_corners(solver, cube, solver.corner_entry(cube), slot)
+    }
+
+    /// `new` for a cube whose corners were looked up (`corner_entry`).
+    #[inline(always)]
+    fn by_corners(solver: &Solver, cube: Cube, corners: u32, slot: u8) -> Lookup {
+        let (index, corner_bound) = solver.index_by_corners(cube, corners);
         solver.prefetch(index);
         Lookup {
             index,
@@ -106,6 +112,14 @@ struct Slots {
     len: usize,
 }
 
+/// A cube to look up, and the entry of its corners (`Solver::corner_entry`).
+#[derive(Clone, Copy)]
+struct Child {
+    cube: Cube,
+    corners: u32,
+    slot: u8,
+}
+
 /// The lookups of a group of lanes: each lane asks for turns of one cube in
 /// a visit, and has a row for it.
 pub(crate) struct Batch {
@@ -117,6 +131,7 @@ pub(crate) struct Batch {
     moved: Slots,
     other: Slots,
     /// The lookups made of them.
+    children: [Child; 8 * GROUP],
     lookups: [Lookup; 8 * GROUP],
     n_lookups: usize,
 }
@@ -133,6 +148,11 @@ impl Default for Batch {
             rows: 0,
             moved: none(),
             other: none(),
+            children: [Child {
+                cube: Cube::solved(),
+                corners: 0,
+                slot: 0,
+            }; 8 * GROUP],
             lookups: [Lookup::NONE; 8 * GROUP],
             n_lookups: 0,
         }
@@ -201,15 +221,19 @@ impl Batch {
         Bounds(u64::from_le_bytes(self.bounds[asked.row % GROUP]))
     }
 
-    /// Make the lookups that were asked for.
+    /// Make the lookups that were asked for: in two loops, so that the long
+    /// chain of one lookup keeps fewer others out of the processor's window.
     #[inline(always)]
     pub(super) fn make(&mut self, solver: &Solver) {
         let (n, others) = (self.moved.len, self.other.len);
-        let to = self.lookups.iter_mut();
-        make_all(to, &self.cubes, &self.moved, solver, turn);
-        let to = self.lookups.iter_mut().skip(n);
-        make_all(to, &self.cubes, &self.other, solver, turn_other);
+        let (moved, other) = self.children.split_at_mut(n.min(8 * GROUP));
+        look_up_corners(moved, &self.cubes, &self.moved, solver, turn);
+        look_up_corners(other, &self.cubes, &self.other, solver, turn_other);
         self.n_lookups = n + others;
+        let children = self.children.iter().take(self.n_lookups);
+        for (child, to) in children.zip(&mut self.lookups) {
+            *to = Lookup::by_corners(solver, child.cube, child.corners, child.slot);
+        }
         (self.moved.len, self.other.len) = (0, 0);
     }
 
@@ -225,18 +249,23 @@ impl Batch {
     }
 }
 
-/// Make the lookups of `slots`, whose turns `child` makes.
+/// Make the children of `slots`, whose turns `turn` makes, and look their
+/// corners up.
 #[inline(always)]
-fn make_all<'a>(
-    to: impl Iterator<Item = &'a mut Lookup>,
+fn look_up_corners(
+    to: &mut [Child],
     cubes: &[Cube; GROUP],
     slots: &Slots,
     solver: &Solver,
-    child: impl Fn(Cube, usize) -> Cube,
+    turn: impl Fn(Cube, usize) -> Cube,
 ) {
     for (&slot, to) in slots.slots.iter().take(slots.len).zip(to) {
-        let cube = cubes[usize::from(slot >> 3) % GROUP];
-        *to = Lookup::new(solver, child(cube, usize::from(slot & 7)), slot);
+        let cube = turn(cubes[usize::from(slot >> 3) % GROUP], usize::from(slot & 7));
+        *to = Child {
+            cube,
+            corners: solver.corner_entry(cube),
+            slot,
+        };
     }
 }
 
