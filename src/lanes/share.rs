@@ -64,19 +64,10 @@
 //! symmetries, see `crate::solutions`). A cube's search also ends when its
 //! time is up (`Options::time_limit`, looked at when a job ends), and all
 //! of them when the cancel flag is set (`Options::cancel`: it is the pool's
-//! `stop`, which the round loop reads once per round as it always did; the
-//! workers then end their cubes as cancelled, `Worker::cancel_all`). The
-//! mode has machine code of its own (the `ALL` parameter of `Worker` and
-//! `Lane`): the search for one solution compiles as without it, and its
-//! types have no field for it.
-//!
-//! Gains, 48 threads, h11, `random_state`: the mode itself (l5) took a batch
-//! from 7.86 ms to 1.26 ms per cube (bench random:1000 from 187 to 795
-//! solves/s), and one cube at a time from 306 ms (one lane) to 3.6 ms.
-//! l6-share-a and l6-share-2 brought one cube at a time to ~2.2 ms; c10
-//! (first pass, tail lanes, refills), c11 (touched buffers, split
-//! iterations) and m8 (unsafe pass, lanes by pointer) to ~1.6 ms. The
-//! comments at each optimization give its own measured gain.
+//! `stop`, which the round loop reads once per round; the workers then end
+//! their cubes as cancelled, `Worker::cancel_all`). The mode has machine
+//! code of its own (the `ALL` parameter of `Worker` and `Lane`), so that it
+//! does not change how the search for one solution compiles.
 
 use super::{
     extend_jobs, job_key, key_index, max_target, moves_after, sort_by_keys, target_step, Job, Lane,
@@ -89,10 +80,8 @@ use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats, ALLOWED_AFTER, ALL_MOVES};
 use crate::symstart::SymFilter;
 use crossbeam_utils::CachePadded;
-// parking_lot's Mutex instead of std's for the share mode's mutexes (native
-// targets; wasm: `Mutex` below): no poisoning to check or unwrap per lock,
-// less code around the locks; bench share +0.8% at 48T and +1.3% at 1T, -c 1
-// within noise (d1).
+// (No poisoning to check per lock, so less code around the locks than with
+// std's Mutex. On wasm: `Mutex` below.)
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
 use std::cell::UnsafeCell;
@@ -246,9 +235,7 @@ struct Inner {
 /// per parent). Job buffers are allocated at full size and then only
 /// swapped around, and the other buffers of a build are reused through
 /// `Pool::bufs`: builds never touch fresh pages (whose faults, ~1 us per
-/// 4 KiB, took most of the time of a parallel build).
-// No fresh pages in builds: part of l6-share-a (-38.8% -c 1 latency at 48T,
-// with the staged builds on all threads).
+/// 4 KiB, would take most of the time of a parallel build).
 const MAX_JOBS: usize = 43254;
 const JOBS_CAP: usize = 3240 * 15;
 
@@ -325,15 +312,10 @@ impl Bufs {
     /// (job buffers change hands), its sort keys grow when needed (serial
     /// sorts of long job lists only run with many cubes in progress, one
     /// thread each). Its key buckets (43 KB) are touched too, though serial
-    /// sorts do not use them: then the thread's malloc arena grows when the
-    /// thread starts. The arenas also serve the big buffers (strace: glibc
-    /// raised its mmap threshold when a 4.9 MB block was freed at startup),
-    /// and otherwise they grew page by page (mprotect) during the first
-    /// cubes' builds: the parallel extension to 4-move jobs of the first 50
-    /// cubes still took 0.18-0.26 ms instead of 0.05 (solve -c 1,
-    /// `random_move_17f`, 48T; 0.04 ms without this touch but with glibc's
-    /// `top_pad` at 4 MB). All sort buffers touched: the same, but a
-    /// 48-thread pool took 0.73 ms instead of 0.42 ms more to start.
+    /// sorts do not use them: then the thread's malloc arena, which also
+    /// serves the big buffers, grows when the thread starts, and not page by
+    /// page during the first cubes' builds. (Touching all sort buffers would
+    /// gain no more, and a pool would take longer to start.)
     fn own() -> Bufs {
         Bufs {
             out: touched(JOBS_CAP, Job::root(0, 0)),
@@ -344,14 +326,10 @@ impl Bufs {
 }
 
 /// An empty vector of `capacity` elements whose pages were all written once.
-/// Vectors only reserved left the pages of their unused tail fresh, and job
-/// buffers change hands (cube, builder, pooled buffers): a pool's first
-/// cubes took page faults in their parallel builds, where faulting threads
-/// wait for each other (the extension to 4-move jobs took 0.26 ms instead of
-/// 0.02 ms for about half of the first 50 cubes of `solve -c 1` at 48T).
-// With `WARM_BUFFERS` and `Bufs::own` (c11): -c 1 at 48T -8.1% on 17-move
-// scrambles and -9.6% on depth-17 states (3 paired holds), -0.7% on 500
-// random states (7); a 48-thread pool starts 0.42 ms later.
+/// A vector only reserved has fresh pages, and job buffers change hands
+/// (cube, builder, pooled buffers): a pool's first cubes would take page
+/// faults in their parallel builds, where faulting threads wait for each
+/// other.
 fn touched<T: Clone>(capacity: usize, value: T) -> Vec<T> {
     let mut v = Vec::with_capacity(capacity);
     // (Miri: not needed, and slow.)
@@ -372,7 +350,6 @@ const WARM_BUFFERS: usize = 3;
 /// A reader-writer spin lock. The threads of a pool have cores of their
 /// own and hold it briefly: waiting must not sleep (with `std`'s lock,
 /// readers queued behind a writer sleep in the kernel, for tens of us).
-// Instead of std's RwLock: part of l6-share-a (-38.8% -c 1 latency at 48T).
 struct SpinRw<T> {
     /// Readers, plus `SPIN_W` while a writer holds or waits for the lock.
     state: AtomicU32,
@@ -427,9 +404,8 @@ impl<T> SpinRw<T> {
 }
 
 /// One wait of a spin lock: spins, then yields (if threads outnumber the
-/// cores, the holder may be waiting for one).
-// Yields after 256 spins: with pure spinning and more threads than cores,
-// the pool stalled (l6-share-a; a fix, not measured as a gain).
+/// cores, the holder may be waiting for one: with pure spinning the pool
+/// stalls).
 #[inline(always)]
 fn spin_wait(i: &mut u32) {
     *i += 1;
@@ -497,8 +473,6 @@ struct CubeCtx {
     /// Jobs of the current iteration: `count << 32 | next unclaimed`. One
     /// `fetch_add` claims a chunk; the count in the same word tells a late
     /// claimer that it got nothing (no separate, racing check).
-    // Jobs claimed in chunks by one atomic: part of l5's share mode (batch
-    // 7.86 -> 1.26 ms/cube at 48T; not measured alone).
     claim: CachePadded<AtomicU64>,
     /// Tasks of a parallel build: `stage << 56 | count << 32 | next
     /// unclaimed`, and the number of tasks of the stage not yet done.
@@ -737,10 +711,8 @@ const FILL: u8 = 2;
 const FULL: u8 = 3;
 
 /// A thread's mailbox: a thread without work asks for a piece (`WANT`); a
-/// busy thread takes the request (`FILL`) and delivers (`FULL`).
-// A fixed piece slot instead of a Mutex<Option<Piece>> with a Vec per
-// donation (l6-share-2; screening run with the Mutex: bench share 827 vs
-// 845/s at 48T).
+/// busy thread takes the request (`FILL`) and delivers (`FULL`). (A fixed
+/// slot: no allocation or lock per donation.)
 struct Mailbox {
     state: AtomicU8,
     /// Written only by the donor that moved `state` from `WANT` to `FILL`,
@@ -782,9 +754,8 @@ pub struct Pool<'a> {
     /// bits `TRACE_*` adds more, at a cost.
     trace: bool,
     trace_bits: u32,
-    /// (trace) The lines, printed when the pool is dropped: printed at once,
-    /// with the counters, they took -c 1 from 2.0 to 2.9 ms per cube at 48
-    /// threads (timestamps alone, buffered: ~2%).
+    /// (trace) The lines, printed when the pool is dropped (printing them at
+    /// once would slow the search).
     trace_out: Mutex<String>,
     /// (trace) ns spent in `idle_wait`, summed over threads.
     idle_ns: AtomicU64,
@@ -802,8 +773,8 @@ pub struct Pool<'a> {
 }
 
 /// `CUBE_TRACE` bits: nodes, jobs, splits and donations per iteration (atomics
-/// shared by all threads: +35% -c 1 latency at 48 threads), build tasks, time
-/// in `idle_wait`.
+/// shared by all threads, which slow the search), build tasks, time in
+/// `idle_wait`.
 const TRACE_COUNTERS: u32 = 2;
 const TRACE_TASKS: u32 = 4;
 const TRACE_IDLE: u32 = 8;
@@ -1093,8 +1064,7 @@ impl<'a> Pool<'a> {
         if dead > 0 {
             // (Not a try: under the read locks of the threads looking for
             // work it would rarely succeed, and the dead cubes would keep
-            // them all taking the lock. Part of l6-share-a: -38.8% -c 1
-            // latency at 48T.)
+            // them all taking the lock.)
             let mut open = self.open.write();
             open.retain(keep_open);
             self.open_count.store(open.len(), Relaxed);
@@ -1335,8 +1305,7 @@ enum AllStep {
 
 /// A thread of a pool: its lanes, and its share of the cubes it works on;
 /// in QTM if `QTM`, for all solutions of each cube if `ALL`
-/// (`Pool::run_all`; the code for one solution is the same as without the
-/// parameter: `ALL` is a constant, its branches fold away).
+/// (`Pool::run_all`).
 struct Worker<'w, 'a, const QTM: bool, const ALL: bool = false> {
     pool: &'w Pool<'a>,
     solver: &'w Solver<'w>,
@@ -1398,17 +1367,13 @@ fn build<const QTM: bool, const ALL: bool>(
     // a first bound above it is lowered: nothing is found, `settle` gives up).
     inner.target = inner.target.min(max_target(QTM));
     let target = inner.target;
-    // Stream mode's prefixes: 4-move prefixes from iteration 15 on cost +8%
-    // -c 1 latency at 48T (l6-share-2).
+    // (Stream mode's prefixes: longer ones in earlier iterations are slower.)
     let job_len = solver.job_len(target);
-    // (With few cubes, threads are about to wait for this one.) Staging the
-    // builds of few cubes before anyone waits: part of l6-share-2 (-5.6% -c 1
-    // latency at 48T for the series; not measured alone).
+    // (With few cubes, threads are about to wait for this one.)
     let parallel = pool.few() || pool.hungry.load(Relaxed) != 0;
     let len = usize::from(inner.jobs[0].len);
-    // Sorted by the statistics as they are (not copied to the jobs first)?
-    // (The serial copy took ~90 us per build; part of l6-share-a's -38.8% -c 1
-    // latency at 48T, not measured alone.)
+    // (A sort in stages reads the statistics where they are: copying them to
+    // the jobs first is serial, ~90 us per build.)
     inner.sort_by = if first {
         SortBy::Bounds
     } else if len >= job_len && job_len > 0 && parallel && inner.jobs.len() >= SORT_MIN {
@@ -1428,12 +1393,9 @@ fn build<const QTM: bool, const ALL: bool>(
     }
     if len < job_len {
         // Moves left to add, in parallel. (Also for a first pass, and with a
-        // symmetric-start filter that only `keep`s: the tasks then count the
-        // kept children. On x-h48's 7 test positions with only a symmetry:
-        // -9.9% -c 1 at 48T against extending them serially, median of 4
-        // paired rounds of 70 cubes. Not with a filter that dedups, whose
-        // classes span the tasks; such cubes, like the superflip, keep few
-        // jobs.)
+        // symmetric-start filter that only `keep`s: `start_extension` counts
+        // the kept children. Not with a filter that dedups, whose classes
+        // span the tasks; such cubes, like the superflip, keep few jobs.)
         let parallel_extension = parallel && !ctx.sym_filter.dedups();
         let moves = loop {
             let (n, moves) = (inner.jobs.len(), job_len - inner.jobs[0].len as usize);
@@ -1530,9 +1492,7 @@ fn sort_and_publish(pool: &Pool, ctx: &Arc<CubeCtx>, own: &mut Bufs, staged: boo
 /// most `span` iterations below) run as one pass on its jobs, without
 /// barriers. The ones below it are cheap and nearly never the last (17 of
 /// 1000 random states end in them), but their barriers, tails and builds
-/// each took ~0.03-0.12 ms of -c 1 at 48 threads. As one pass: -7.4% -c 1,
-/// -7.1% -c 0, +2.0% bench share at 48T (8 paired holds); 15/16/17-move
-/// scrambles -18/-43/-22%. (A job prefix cannot solve the cube: the target
+/// would each take time. (A job prefix cannot solve the cube: the target
 /// is a lower bound above the prefix length. In QTM the pass's targets step
 /// by 2 from the first, of the cube's parity, and a job of half turns must
 /// not solve the cube: its cost is at most twice its length.)
@@ -1625,8 +1585,7 @@ const KEEP: usize = 2;
 fn copy_stats(inner: &mut Inner) {
     let n = inner.jobs.len();
     for i in 0..n {
-        // (Written by other threads: fetched well ahead. Part of
-        // l6-share-a.)
+        // (Written by other threads: fetched well ahead.)
         if i % 16 == 0 {
             crate::prefetch::read(&raw const inner.stats[(i + 512).min(n - 1)]);
         }
@@ -1646,18 +1605,15 @@ const _: () = assert!((FIRST_PASS_SPAN as usize) < MAX_PHASES);
 /// Split iterations: the fraction of jobs whose lead group (`lead_word`)
 /// runs first, all those first-part runs by decreasing lead code across
 /// jobs, before the rest of each job in the order of the job statistics.
-/// (Replay of 273 random states ending at T = 18 through share's claims,
-/// c11: the solution 0.70 ms into T = 18 on average instead of 0.80, median
-/// 0.28 instead of 0.50; 20/30/50/70% of the jobs: 0.72-0.75 ms; c7's full
-/// order, 0.69 ms with 1.6 runs per job.)
+/// (Larger fractions find the solution later, and stream mode's full order
+/// hardly sooner, with 1.6 runs per job.)
 const LEAD_FRACTION: f64 = 0.1;
 /// A job's lead group: its root children (normal side) whose statistic is
-/// at least this share of the best one's (one octave, 4 codes as c7's
-/// `MERGE_CODES`), with the X or X' sibling of each (`lead_of`). (Replay:
-/// 0, 2, 4 or 8 codes within 1%.)
+/// at least this share of the best one's (one octave: 4 codes, as
+/// `MERGE_CODES`), with the X or X' sibling of each (`lead_of`).
 const LEAD_SHARE: f32 = 0.5;
 /// First-part runs are counting-sorted by their code in buckets of
-/// `1 << LEAD_SHIFT` codes (replay: as good as single codes).
+/// `1 << LEAD_SHIFT` codes (as good as single codes).
 const LEAD_SHIFT: u32 = 2;
 const LEAD_BUCKETS: usize = 256 >> LEAD_SHIFT;
 
@@ -1871,9 +1827,8 @@ const NBUCKETS: usize = 64;
 const SAMPLE: usize = 16;
 
 /// Open build stage `stage` with `tasks` tasks (and list the cube: it may have
-/// been dropped from the open list while the last stage's tasks ran).
-// Listing the cube at every stage lets all threads run its stages: part of
-// l6-share-a (-38.8% -c 1 latency at 48T).
+/// been dropped from the open list while the last stage's tasks ran), so that
+/// all threads can run them.
 #[expect(clippy::cast_possible_truncation, reason = "fewer than 2^24 tasks")]
 fn open_stage(pool: &Pool, ctx: &Arc<CubeCtx>, stage: usize, tasks: usize) {
     ctx.task_left.store(tasks as u32, Relaxed);
@@ -2055,8 +2010,6 @@ fn run_children(run: u64) -> u32 {
 /// targets below). With h11: T = 17 records, T = 18 (the
 /// last iteration for 95% of the random states that reach it) is split and
 /// records, T = 19 is split, and so on.
-// Split iterations (c11): -2.9% -c 1 at 48T (7 paired holds, nodes -6.8%;
-// -c 0, bench share and the short sets neutral; 1T neutral).
 fn plan_leads(inner: &mut Inner, first: bool, record: bool, sorted_in_stages: bool, step: u8) {
     if first {
         inner.leads_target = 0;
@@ -2269,8 +2222,6 @@ fn sort_stage_done(inner: &mut Inner, stage: usize) -> Option<(usize, usize)> {
 
 /// Do a task of `ctx`'s parallel build, if one is left (false otherwise);
 /// the last task of a stage opens the next one or publishes the iteration.
-// Builds in stages by all waiting threads: l5 (not measured alone); on all
-// threads and without page faults since l6-share-a (-38.8% -c 1 at 48T).
 fn build_task<const QTM: bool>(
     own: &mut Bufs,
     solver: &Solver,
@@ -2365,7 +2316,7 @@ fn build_task<const QTM: bool>(
 /// and how many it has. Written when an iteration is published and when
 /// jobs are claimed; another thread reads the words in the module's shared
 /// memory while this one searches. With one cube at a time they describe
-/// that cube. Native builds have none of this: their code stays as it is.
+/// that cube.
 #[cfg(target_family = "wasm")]
 pub static SEARCH_PROGRESS: [AtomicU32; 4] = [
     AtomicU32::new(0),
@@ -2414,8 +2365,7 @@ fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
     inner.stats.resize_with(n, || AtomicU32::new(0));
     // (The infeasible jobs, at the end, keep the statistic 0.)
     // At least one job is claimed (an infeasible one is skipped): the
-    // iteration ends when the claimed jobs end. (Only the feasible jobs are
-    // claimed: part of l6-share-a, not measured alone.)
+    // iteration ends when the claimed jobs end.
     let mut claimed = inner.feasible.max(1) as u64;
     if inner.phases > 1 {
         // (Each job once per phase.)
@@ -2517,10 +2467,9 @@ fn trace_build(pool: &Pool, ctx: &CubeCtx, inner: &Inner, sorted: Instant) {
 
 /// (trace) Lane `sl` (of a thread with `active_lanes` lanes) found the
 /// solution of `ctx`, `seconds` after its start: where in the iteration, the
-/// job's rank and start, and its nodes before the solution. (Cold and out of
-/// line: inlined in `report`, it changed `Worker::rounds`'s register
-/// allocation, and untraced runs at 48T were slower: -c 1 +3.7%, -c 0
-/// +4.1%, bench share -4.2%; c10.)
+/// job's rank and start, and its nodes before the solution. (Cold, so that it
+/// stays out of line: inlined in `report`, it would change `Worker::rounds`'s
+/// register allocation and slow untraced runs.)
 #[cold]
 fn trace_found<const QTM: bool, const ALL: bool>(
     pool: &Pool,
@@ -2601,8 +2550,7 @@ fn phase_target<const QTM: bool>(inner: &Inner, phase: u8) -> u8 {
 }
 
 /// The `Local` of slot `slot`, unchecked (the claim and refill paths run
-/// once per job: no bounds check or `unwrap` there; part of m8's unsafe
-/// pass, measured with its round loop: see `Worker::rounds`).
+/// once per job: no bounds check or `unwrap` there).
 ///
 /// # Safety
 /// `slot` is joined: `locals[slot]` is `Some` (a slot of a job this worker
@@ -2771,21 +2719,16 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
     /// once per round by `maintain`. (Kept apart from the cold code, and
     /// placed at a fixed offset of a 64-byte line: see `crate::hot`.)
     // The solver is a parameter (noalias: the table pointer stays in a
-    // register): -3.0% -c 0, -2.6% -c 1, +3.8% bench share at 48T, -2.0% -c 0
-    // at 1T (l6-share-2). (Inlined into `rounds`, which has the HTM one's
-    // section.)
+    // register). (Inlined into `rounds`, which has the HTM one's section.)
     #[inline(always)]
     fn round_loop(&mut self, solver: &Solver, stop: &AtomicBool, round: &mut u32) -> bool {
         while self.active_lanes > 0 {
             self.counts[C_ROUNDS] += 1;
             let mut active = self.active_lanes;
             // The lanes by pointer (`next` to `end`), as in `run_lanes`: an
-            // index cost a multiply (by the lane's size) at the start of
-            // every visit's value chain. (With m8's unsafe pass, whose loop
-            // alone was -1.3% in share mode at 1T, and share pad 16, on
-            // f2cf828: share +2.5% at 1T; -c 1 -2.1%, -c 0 -2.5%, bench share
-            // +2.5% at 48T.) The pointers are made again after `on_end`,
-            // which may swap lanes.
+            // index would cost a multiply (by the lane's size) at the start
+            // of every visit's value chain. The pointers are made again after
+            // `on_end`, which may swap lanes.
             let mut lanes = self.lanes.as_mut_ptr();
             // SAFETY: `active <= lanes.len()`.
             let (mut next, mut end) = (lanes, unsafe { lanes.add(active) });
@@ -3197,9 +3140,6 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         loc.lookups += lookups;
         loc.iteration_nodes += sl.lane.stats.nodes - sl.nodes_at_start;
         loc.iteration_jobs += 1;
-        // The job's statistic is the sum of its per-child statistics, as stream
-        // mode records them for c7's child ordering (part of c7-childsplit: -6..-8%
-        // nodes in stream mode; share mode keeps whole-job order, not measured here).
         let inner = loc.ctx.inner();
         let phases = inner.phases;
         if stat && inner.record_leads && sl.lead_children != 0 && sl.lane.stack[0].normal {
@@ -3328,8 +3268,6 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
     /// unsolved cubes it has nothing to do on: its next jobs there need no
     /// search of the open list, nor joining again (atomics on lines shared
     /// by all threads, at every iteration).
-    // Part of l6-share-2 (-5.6% -c 1 latency at 48T for the series; screening
-    // run without it: -c 1 2.46 vs 2.36-2.42 ms).
     fn keep(&self, ctx: &CubeCtx) -> bool {
         !ctx.done.load(Relaxed)
             && self.pool.few()
@@ -3473,7 +3411,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         // (it allocates a mailbox of over 3 KB per thread). (A value-range
         // hint: no division-by-zero check.)
         unsafe { std::hint::assert_unchecked(divisor != 0) };
-        // (Chunks shrink as the iteration runs out: l5, not measured alone.)
+        // (Chunks shrink as the iteration runs out.)
         let chunk = (loc.ctx.unclaimed() / divisor).clamp(1, CHUNK_MAX);
         let Some((first, count)) = loc.ctx.claim(chunk) else {
             return false;
@@ -3510,8 +3448,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         // The claimed jobs and their statistics (written at their ends):
         // the lines were written by other threads (the jobs by the build,
         // the statistics by the publication), and lanes take the jobs one
-        // after another. (l6-share-2; screening run without it: -c 1 3.06 vs
-        // 2.36-2.42 ms, bench share 799 vs 845/s at 48T.)
+        // after another.
         // (By address, which a prefetch needs not be valid at: no bounds
         // checks. The claimed jobs are in range anyway.)
         let (first, end) = (jobs.0 as usize, jobs.1 as usize);
@@ -3979,16 +3916,12 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         best
     }
 
-    /// Give lane `li` part of a busy lane's remaining moves. (Splits and
-    /// donations: part of l5's share mode, which took one cube at a time
-    /// from 306 ms to 3.6 ms at 48T; not measured alone.)
+    /// Give lane `li` part of a busy lane's remaining moves.
     fn split(&mut self, li: usize) -> bool {
         // In an iteration's tail (nothing left to claim), splitting the
-        // thread's own lanes into all its idle ones kept every lane slow (a
-        // round visits them all; idle threads take pieces instead) and lost
-        // the bounds that the split nodes learn from their children: -3.6% -c 1
-        // at 48T on top of the first pass (8 paired holds; -c 0 and bench share
-        // neutral).
+        // thread's own lanes into all its idle ones would keep every lane slow
+        // (a round visits them all; idle threads take pieces instead) and lose
+        // the bounds that the split nodes learn from their children.
         if self.active_lanes > TAIL_LANES {
             return false;
         }
@@ -4176,25 +4109,21 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         if !dropped {
             return;
         }
-        // Count down the jobs of the cubes left with nothing pending (as each
-        // dropped lane's `restart` did before they were refilled together):
-        // else a first pass's dropped entries stayed outstanding until the
-        // cube was reported, and a thread leaving the pool before then
-        // released its cube with jobs not counted down. (Slots are never
-        // removed: `slot` stays below `locals.len()`.)
+        // Count down the jobs of the cubes left with nothing pending: else a
+        // first pass's dropped entries would stay outstanding until the cube
+        // is reported, and a thread leaving the pool before then would release
+        // its cube with jobs not counted down. (Slots are never removed:
+        // `slot` stays below `locals.len()`.)
         for slot in 0..self.locals.len() {
             // SAFETY: see above.
             if unsafe { self.locals.get_unchecked(slot) }.is_some() {
                 self.settle(slot);
             }
         }
-        // Refilled together, up to the first lane without work: when each
-        // dropped lane looked for work on its own, all threads took the open
-        // list's lock once per lane at once, after each solved cube, and the
-        // next cube's first build waited for them (at 48 threads, one thread
-        // often ran all 18 tasks of its extension): -5.1% -c 1 at 48T (6 paired
-        // holds; 15/16-move scrambles -10/-9%, depth-15 states -12%; -c 0 and
-        // bench share neutral).
+        // Refilled together, up to the first lane without work: if each
+        // dropped lane looked for work on its own, all threads would take the
+        // open list's lock once per lane at once, after each solved cube, and
+        // the next cube's first build would wait for them.
         self.release_done();
         self.fill_idle(round);
     }
@@ -4252,10 +4181,8 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             self.counts[C_IDLE] += 1;
             let full = || matches!(self.mailbox(), Some(m) if m.state.load(Relaxed) == FULL);
             // Spin a little, then yield: a thread of ours with work may
-            // share the core (until the scheduler moves one of us). Long
-            // spinning slows the busy cores (screening, -c 1 at 48T: 2.54 ms
-            // with these 1K spins, 3.19 ms with 16K, 4.21 ms with 256K);
-            // yielding at once was not better in 5 runs (l6).
+            // share the core (until the scheduler moves one of us), and long
+            // spinning slows the busy cores.
             for i in 0..1 << 12 {
                 if pool.epoch.load(Relaxed) != epoch || full() {
                     break;
@@ -4271,21 +4198,19 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
 }
 
 // Fixed placement of a share worker's state and stack frames within a 4 KiB
-// page, for `solve` (s9). Zen 5 holds a load behind an older in-flight
-// store that matches it in address bits 11..0 in another page ("4K
-// aliasing"); a thread's stack starts at a fixed page offset, so these
-// offsets were sums of the callers' frame sizes, and an edit anywhere above
-// moved them (r8: a `Worker::new` shrank `Pool::run`'s frame by 0x140
-// bytes: solve -c 1 at 48T 8% slower). Kept apart from `Pool::run` (and
-// only used by `solve`), so that `bench` stays byte-identical.
+// page, for `solve`. Zen 5 holds a load behind an older in-flight store that
+// matches it in address bits 11..0 in another page ("4K aliasing"). A
+// thread's stack starts at a fixed page offset, so without this the offsets
+// would be sums of the callers' frame sizes, and an edit of a caller could
+// slow the search by several percent.
 
-/// Page offset of the pinned `Worker`: 0x040, where main had it.
+/// Page offset of the pinned `Worker`.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const WORKER_OFFSET: usize = 0x40;
 
-/// Stack bytes between the worker's page boundary and the frame that calls
-/// the round loop: 384 puts `Worker::rounds`'s entry at page offset 0xe38,
-/// as on main (checked with gdb).
+/// Stack bytes added between the worker's page boundary and the frame that
+/// calls the round loop. (Tuned, as the page offset of `Worker::rounds`'s
+/// frame depends on it.)
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const WORKER_DEPTH: usize = 384;
 
@@ -4308,12 +4233,9 @@ fn deeper<R>(f: impl FnOnce() -> R) -> R {
 
 impl Pool<'_> {
     /// `run` with the worker's state and stack frames at fixed offsets
-    /// within a page (`PinnedWorker`, `WORKER_DEPTH`), as `solve` runs it:
-    /// main's offsets, so -c 1 is unchanged (48T table in s9's commit; at its
-    /// merge -0.5..-1.35% -c 1 at 48T, as d1's crates had moved the loop). (A
-    /// copy of `run` rather than a change to it: `bench` keeps main's code
-    /// layout byte for byte; every pinned layout of its stream loop tried ran
-    /// 0.3-1.5% slower at 1T than main's.)
+    /// within a page (`PinnedWorker`, `WORKER_DEPTH`), as `solve` runs it.
+    /// (Not in `run` itself, which `bench` uses: its stream loop ran slower
+    /// with every pinned layout tried.)
     pub fn run_pinned(
         &self,
         solver: &Solver,
