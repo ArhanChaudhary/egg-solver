@@ -1,31 +1,51 @@
 //! What the binaries (`solve`, `bench`, `gen`, `egg-solver`) share, with the
-//! `cli` feature: logging (`-v`, `RUST_LOG`), how a table is loaded
-//! (`--load`, `--prefault`, `--shm`) and what it got (page sizes), shell
-//! completions and exit statuses. All of it runs before or after a search,
-//! never during one. (JSON is printed by the binaries: `serde_json`'s
-//! `PartialEq` impls would break type inference in the library's tests.)
+//! `cli` feature: logging (`-v`, `RUST_LOG`), shell completions, how a table
+//! is loaded (`--load`, `--prefault`, `--shm`) and what it got (page sizes),
+//! the metric (`--metric`) and its solver, and exit statuses. All of it runs
+//! before or after a search, never during one. (JSON is printed by the
+//! binaries: `serde_json`'s `PartialEq` impls would break type inference in
+//! the library's tests.)
 
 pub mod preflight;
 
+use crate::metric::Metric;
+use crate::solver::Solver;
 use crate::tables::file::{LoadMode, LoadOptions, ShmPages, TuneMode};
 use crate::tables::shm::{self, Segment};
-use crate::tables::{h48_bytes, H48Table, LoadReport, TableError};
+use crate::tables::{h48_bytes, Cocsep, H48Table, LoadReport, TableError};
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
 
-/// `-v`: diagnostics on stderr.
+/// The options of every binary: `-v` (diagnostics on stderr) and
+/// `--completions`.
 #[derive(clap::Args, Clone, Copy, Debug)]
-pub struct Verbosity {
+pub struct Common {
     /// Log diagnostics to stderr (table loading and pages, threads, lanes);
     /// -vv for more. `RUST_LOG` (e.g. `debug`) overrides it.
     #[arg(short, long, action = clap::ArgAction::Count, global = true, display_order = 101)]
-    pub verbose: u8,
+    verbose: u8,
+    /// Print a shell completion script.
+    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
+    completions: Option<clap_complete::Shell>,
 }
 
-impl Verbosity {
-    /// Start logging to stderr: warnings only by default (nothing in normal
-    /// runs, so that stderr is as before), more with each `-v`.
+impl Common {
+    /// If `--completions` is given: print the script of the command `C`, and
+    /// return true (there is nothing else to do).
+    #[must_use]
+    pub fn print_completions<C: clap::CommandFactory>(self) -> bool {
+        let Some(shell) = self.completions else {
+            return false;
+        };
+        let mut command = C::command();
+        let name = command.get_name().to_string();
+        clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());
+        true
+    }
+
+    /// Start logging to stderr: warnings only by default (none in normal
+    /// runs), more with each `-v`.
     pub fn init_logging(self) {
         let level = match self.verbose {
             0 => log::LevelFilter::Warn,
@@ -65,10 +85,29 @@ pub struct MetricArgs {
         long,
         value_name = "htm|qtm|atm|cw",
         default_value = "htm",
-        value_parser = parse_metric,
         display_order = 80
     )]
-    pub metric: crate::metric::Metric,
+    pub metric: Metric,
+}
+
+/// The solver of `metric` on `table` (at `path`), with `corners` (of that
+/// metric).
+///
+/// # Errors
+/// A `BadInput` if the table cannot bound that metric.
+pub fn solver<'a>(
+    corners: &'a Cocsep,
+    table: &'a H48Table,
+    metric: Metric,
+    path: &str,
+) -> anyhow::Result<Solver<'a>> {
+    Solver::with_metric(corners, table, metric).map_err(|error| {
+        BadInput(format!(
+            "{path}: {error}; use --metric {}",
+            table.meta().metric
+        ))
+        .into()
+    })
 }
 
 /// A cube of the input: a scramble, or the 54 stickers of a cube
@@ -81,30 +120,6 @@ pub fn input_cube(text: &str) -> Result<crate::cubie::CubieCube, String> {
         crate::cubie::CubeInputError::Facelets(_) => format!("cannot use {text:?}: {error}"),
         _ => format!("cannot parse {text:?}"),
     })
-}
-
-/// `--metric`.
-///
-/// # Errors
-/// If `text` is not `htm`, `qtm`, `atm` or `cw`.
-pub fn parse_metric(text: &str) -> Result<crate::metric::Metric, String> {
-    text.parse()
-}
-
-/// A solution's length in `metric`, as printed: `18` in HTM, `22q` in QTM,
-/// `14a` in ATM, `27c` in CW.
-#[must_use]
-pub fn length_label(metric: crate::metric::Metric, moves: &[u8]) -> String {
-    length_text(metric, metric.length(moves))
-}
-
-/// `length_label` of a length.
-#[must_use]
-pub fn length_text(metric: crate::metric::Metric, length: usize) -> String {
-    match metric {
-        crate::metric::Metric::Htm => length.to_string(),
-        _ => format!("{length}{}", metric.suffix()),
-    }
 }
 
 /// The value parser of a count of at least 1 (threads, lanes).
@@ -169,7 +184,7 @@ pub struct LoadArgs {
     pub shm_key: Option<u32>,
 }
 
-/// `--load` (an empty `EGG_SOLVER_LOAD` is `auto`, as before clap).
+/// `--load` (an empty `EGG_SOLVER_LOAD` is `auto`).
 fn parse_load_mode(text: &str) -> Result<LoadMode, String> {
     match text {
         "auto" | "" => Ok(LoadMode::Auto),
@@ -190,7 +205,7 @@ fn parse_shm_key(text: &str) -> Result<u32, String> {
     shm::parse_key(text).ok_or_else(|| "expected a key other than 0, e.g. 0x636f0709".to_string())
 }
 
-/// `--prefault` (an empty `EGG_SOLVER_PREFAULT` is 1, as before clap).
+/// `--prefault` (an empty `EGG_SOLVER_PREFAULT` is 1).
 fn parse_prefault(text: &str) -> Result<bool, String> {
     match text {
         "1" | "" => Ok(true),
@@ -215,8 +230,7 @@ impl LoadArgs {
     /// got.
     ///
     /// # Errors
-    /// As `H48Table::open_with`, as a `BadInput` (exit status 2, as `solve`
-    /// gave before).
+    /// As `H48Table::open_with`, as a `BadInput` (exit status 2).
     /// # Safety
     /// Shared table storage must remain unchanged as required by `H48Table::open_with`.
     pub unsafe fn open(self, path: &str) -> anyhow::Result<H48Table> {
@@ -533,7 +547,7 @@ fn page_report(_: usize, _: usize) -> String {
 pub fn lanes(
     asked: Option<usize>,
     path: &str,
-    metric: crate::metric::Metric,
+    metric: Metric,
     threads: usize,
     mode: TuneMode,
 ) -> usize {
@@ -552,15 +566,8 @@ pub fn lanes(
     lanes
 }
 
-/// Print the completion script of the command `C` for `shell`.
-pub fn print_completions<C: clap::CommandFactory>(shell: clap_complete::Shell) {
-    let mut command = C::command();
-    let name = command.get_name().to_string();
-    clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());
-}
-
 /// An unusable input: an error with exit status 2, the status of usage
-/// errors (clap's too), as the binaries gave these before clap.
+/// errors (clap's too).
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct BadInput(pub String);
@@ -568,7 +575,6 @@ pub struct BadInput(pub String);
 /// The exit status of a binary's run: its own if it ran, else (after
 /// printing `name: error: cause: ...` to stderr) 2 for a `BadInput`, 1 for
 /// other errors.
-#[must_use]
 pub fn exit_status(name: &str, result: anyhow::Result<ExitCode>) -> ExitCode {
     match result {
         Ok(status) => status,

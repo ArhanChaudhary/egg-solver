@@ -45,7 +45,7 @@
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
-use egg_solver::cli::{self, preflight, BadInput, Verbosity};
+use egg_solver::cli::{self, preflight, BadInput, Common};
 use egg_solver::gen::progress;
 use egg_solver::gen::{collapse, dfs, has_bfs};
 use egg_solver::metric::Metric;
@@ -66,10 +66,7 @@ struct Cli {
     #[command(flatten)]
     generate: Option<GenerateArgs>,
     #[command(flatten)]
-    verbosity: Verbosity,
-    /// Print a shell completion script.
-    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
-    completions: Option<clap_complete::Shell>,
+    common: Common,
 }
 
 #[derive(Subcommand, Debug)]
@@ -89,7 +86,7 @@ enum Command {
         base: u8,
         /// The metric of its distances (what `gen --metric` was when it was
         /// made).
-        #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm", value_parser = cli::parse_metric)]
+        #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm")]
         metric: Metric,
     },
     /// Recompute a table's distribution and checksum and compare them with
@@ -141,7 +138,7 @@ struct GenerateArgs {
     /// (clockwise quarter turns are the only moves) for `solve --metric cw`.
     // (A field, not `cli::MetricArgs` flattened: clap's optional flattened
     // `GenerateArgs` would not see its arguments.)
-    #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm", value_parser = cli::parse_metric)]
+    #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm")]
     metric: Metric,
     /// The table's layout: `dense` (only with `--metric atm`, up to h10), a
     /// stronger table of the same size, but for `solve --metric atm` alone,
@@ -323,11 +320,10 @@ fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Some(shell) = cli.completions {
-        cli::print_completions::<Cli>(shell);
+    if cli.common.print_completions::<Cli>() {
         return ExitCode::SUCCESS;
     }
-    cli.verbosity.init_logging();
+    cli.common.init_logging();
     let result = match (cli.command, cli.generate) {
         (Some(Command::Generate(args)), _) | (None, Some(args)) => generate(&args),
         (

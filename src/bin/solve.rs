@@ -61,7 +61,7 @@
 
 use anyhow::Context as _;
 use clap::{parser::ValueSource, CommandFactory as _, FromArgMatches as _, Parser};
-use egg_solver::cli::{self, BadInput, LoadArgs, MetricArgs, Verbosity};
+use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{format_moves, CubieCube};
 use egg_solver::lanes::share::Pool;
 use egg_solver::metric::Metric;
@@ -261,10 +261,7 @@ struct Args {
     )]
     shm_remove: Option<String>,
     #[command(flatten)]
-    verbosity: Verbosity,
-    /// Print a shell completion script.
-    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
-    completions: Option<clap_complete::Shell>,
+    common: Common,
 }
 
 const OUTPUT_HELP: &str = "\
@@ -367,8 +364,7 @@ fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
 fn main() -> ExitCode {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    if let Some(shell) = args.completions {
-        cli::print_completions::<Args>(shell);
+    if args.common.print_completions::<Args>() {
         return ExitCode::SUCCESS;
     }
     if args.fast && matches.value_source("table_flag") != Some(ValueSource::CommandLine) {
@@ -377,7 +373,7 @@ fn main() -> ExitCode {
             Err(BadInput("--fast requires an explicit --table PATH".into()).into()),
         );
     }
-    args.verbosity.init_logging();
+    args.common.init_logging();
     let result = if let Some(path) = &args.shm_load {
         // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
         unsafe { args.load.shm_load(path) }
@@ -441,7 +437,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
         "{} cubes, at most {concurrency} at once (0: all), {metric}",
         cubes.len()
     );
-    let solver = solver_of(&corners, &table, metric, path)?;
+    let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     let max_active = if concurrency == 0 {
         usize::MAX
@@ -566,7 +562,7 @@ fn fast_scramble(args: &Args) -> anyhow::Result<String> {
 fn length_mark(metric: Metric, solution: &[u8]) -> String {
     match metric {
         Metric::Htm => String::new(),
-        _ => format!(" ({})", cli::length_label(metric, solution)),
+        _ => format!(" ({})", length_text(metric, metric.length(solution))),
     }
 }
 
@@ -576,23 +572,6 @@ fn metric_note(metric: Metric) -> String {
         Metric::Htm => String::new(),
         _ => format!(" metric {metric}"),
     }
-}
-
-/// The solver of `metric` on `table` (at `path`), with `corners` (of that
-/// metric): an error if the table cannot bound that metric.
-fn solver_of<'a>(
-    corners: &'a Cocsep,
-    table: &'a egg_solver::tables::H48Table,
-    metric: Metric,
-    path: &str,
-) -> anyhow::Result<Solver<'a>> {
-    Solver::with_metric(corners, table, metric).map_err(|error| {
-        BadInput(format!(
-            "{path}: {error}; use --metric {}",
-            table.meta().metric
-        ))
-        .into()
-    })
 }
 
 /// `--fast`'s JSON object.
@@ -640,7 +619,7 @@ fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
     let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
-    let solver = solver_of(&corners, &table, metric, path)?;
+    let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     // (The scramble, after the warm-up cube if any.)
     let (last, &cube) = cubes
@@ -693,11 +672,11 @@ fn run_fast(args: &Args) -> anyhow::Result<ExitCode> {
         })?;
     } else {
         println!("solution {}", format_moves(&solution));
+        let length = length_text(metric, metric.length(&solution));
         match metric {
-            Metric::Htm => println!("length   {} moves (optimal, verified)", solution.len()),
+            Metric::Htm => println!("length   {length} (optimal, verified)"),
             _ => println!(
-                "length   {} ({}; optimal, verified)",
-                cli::length_label(metric, &solution),
+                "length   {length} ({}; optimal, verified)",
                 metric.long_name()
             ),
         }
@@ -861,12 +840,12 @@ fn list_ok(cube: Option<&CubieCube>, list: &Solutions, metric: Metric) -> bool {
     list.solutions.iter().all(solves) && (list.optimal.is_some() || none_possible)
 }
 
-/// A length as `--fast`'s text names it: `18 moves`, in QTM `22q`, in ATM
-/// `14a`, in CW `27c`.
+/// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,
+/// `27c` in CW.
 fn length_text(metric: Metric, length: usize) -> String {
     match metric {
         Metric::Htm => format!("{length} moves"),
-        _ => cli::length_text(metric, length),
+        _ => format!("{length}{}", metric.suffix()),
     }
 }
 
@@ -898,7 +877,7 @@ fn list_batch(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
         "{} cubes, at most {concurrency} at once (0: all), {metric}, {options:?}",
         cubes.len()
     );
-    let solver = solver_of(&corners, &table, metric, path)?;
+    let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     let max_active = if concurrency == 0 {
         usize::MAX
@@ -1069,7 +1048,7 @@ fn list_fast(args: &Args, options: &Options) -> anyhow::Result<ExitCode> {
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
     let lanes = cli::lanes(args.lanes, path, metric, threads, TuneMode::OneCube);
-    let solver = solver_of(&corners, &table, metric, path)?;
+    let solver = cli::solver(&corners, &table, metric, path)?;
     let get = |i: usize| cubes.get(i).copied();
     // (The scramble, after the warm-up cube if any.)
     let (index, cube) = cubes

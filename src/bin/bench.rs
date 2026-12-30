@@ -43,7 +43,7 @@
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
-use egg_solver::cli::{self, BadInput, LoadArgs, MetricArgs, Verbosity};
+use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{CubieCube, Rng};
 use egg_solver::lanes::share::Pool;
 use egg_solver::metric::Metric;
@@ -334,10 +334,7 @@ struct Cli {
     #[arg(long, global = true, display_order = 100)]
     json: bool,
     #[command(flatten)]
-    verbosity: Verbosity,
-    /// Print a shell completion script.
-    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
-    completions: Option<clap_complete::Shell>,
+    common: Common,
 }
 
 const LEGACY_HELP: &str = "\
@@ -757,7 +754,7 @@ fn cube_set(set: &str) -> anyhow::Result<Vec<CubieCube>> {
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(n, line)| {
-            egg_solver::cli::input_cube(line)
+            cli::input_cube(line)
                 .map_err(|message| BadInput(format!("{set}: line {}: {message}", n + 1)).into())
         })
         .collect()
@@ -813,8 +810,7 @@ fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse_from(legacy(std::env::args_os().collect()));
-    if let Some(shell) = cli.completions {
-        cli::print_completions::<Cli>(shell);
+    if cli.common.print_completions::<Cli>() {
         return ExitCode::SUCCESS;
     }
     let Some(command) = &cli.command else {
@@ -826,7 +822,7 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    cli.verbosity.init_logging();
+    cli.common.init_logging();
     cli::exit_status(
         "bench",
         run_command(command, cli.json).map(|()| ExitCode::SUCCESS),
@@ -865,12 +861,7 @@ fn run_command(command: &Command, json: bool) -> anyhow::Result<()> {
         },
         load_start.elapsed().as_secs_f64()
     );
-    let solver = Solver::with_metric(&corners, &table, metric).map_err(|error| {
-        BadInput(format!(
-            "{path}: {error}; use --metric {}",
-            table.meta().metric
-        ))
-    })?;
+    let solver = cli::solver(&corners, &table, metric, path)?;
     // (The stream mode's lanes are not tuned: `tune` measures the
     // work-sharing mode, whose best lane counts are others.)
     let k = table.meta().k;

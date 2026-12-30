@@ -20,7 +20,7 @@
 
 use anyhow::Context as _;
 use clap::Parser;
-use egg_solver::cli::{self, LoadArgs, Verbosity};
+use egg_solver::cli::{self, Common, LoadArgs};
 use egg_solver::cubie::{format_moves, parse_moves, CubieCube};
 use egg_solver::solver::Solver;
 use egg_solver::tables::Cocsep;
@@ -38,19 +38,15 @@ struct Args {
     #[command(flatten)]
     load: LoadArgs,
     #[command(flatten)]
-    verbosity: Verbosity,
-    /// Print a shell completion script.
-    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
-    completions: Option<clap_complete::Shell>,
+    common: Common,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if let Some(shell) = args.completions {
-        cli::print_completions::<Args>(shell);
+    if args.common.print_completions::<Args>() {
         return ExitCode::SUCCESS;
     }
-    args.verbosity.init_logging();
+    args.common.init_logging();
     cli::exit_status("egg-solver", run(&args))
 }
 
