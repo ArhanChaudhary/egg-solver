@@ -66,7 +66,7 @@ pub(crate) trait Lane: Sized {
     type Piece: Send;
     /// Lanes visited one after the other, whose lookups are made together
     /// after that (`make_lookups`) and read together before the next visits
-    /// (`read_lookups`), each in a loop without branches.
+    /// (`read_lookups`).
     const GROUP: usize;
     /// The lookups of a group. (`()`: lanes that make their own.)
     type Batch: Default;
