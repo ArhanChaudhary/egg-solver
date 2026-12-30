@@ -68,6 +68,12 @@
 //! their cubes as cancelled, `Worker::cancel_all`). The mode has machine
 //! code of its own (the `ALL` parameter of `Worker` and `Lane`), so that it
 //! does not change how the search for one solution compiles.
+//!
+//! This module has the pool and the data that its threads share. A thread is
+//! a `Worker` (`worker`; `pieces`: splitting its lanes' work, `found`:
+//! reporting solutions, `all`: what a search for all solutions does
+//! otherwise). `build` makes a cube's iterations, with `sort`, `leads` (split
+//! iterations) and `first_pass`.
 
 mod all;
 mod build;
