@@ -163,6 +163,10 @@ pub static UNRANK8: [u8; 70] = unrank8_table();
 
 /// Base-3 value of corner orientations given as 2-bit fields (as gathered by
 /// `pext`), the lowest one worth `unit`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a 2-bit field (no `try_from` in const fns)"
+)]
 const fn co_rank_table<const N: usize>(unit: u32) -> [u32; N] {
     let mut table = [0; N];
     let mut i = 0;
@@ -188,11 +192,14 @@ const fn times3<const N: usize>(mut table: [u32; N]) -> [u32; N] {
     table
 }
 
+/// `N_CSEP`, as `co_rank_table` takes it.
+#[expect(clippy::cast_possible_truncation, reason = "it is 70")]
+const TETRAD_RANKS: u32 = N_CSEP as u32;
 /// cocsep part of the orientations of corners 0..4 (each step is worth
 /// `N_CSEP` tetrad ranks).
-pub(crate) const CO_LOW: [u32; 256] = co_rank_table(N_CSEP as u32);
+pub(crate) const CO_LOW: [u32; 256] = co_rank_table(TETRAD_RANKS);
 /// cocsep part of the orientations of corners 4..7 (3^4 times higher).
-pub(crate) const CO_HIGH: [u32; 64] = co_rank_table(81 * N_CSEP as u32);
+pub(crate) const CO_HIGH: [u32; 64] = co_rank_table(81 * TETRAD_RANKS);
 /// `CO_LOW`, `CO_HIGH` and `RANK8` times 3: the byte offset of a packed
 /// cocsep entry (`cocsep_x3`).
 pub(crate) const CO_LOW_X3: [u32; 256] = times3(CO_LOW);

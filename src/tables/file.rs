@@ -245,7 +245,7 @@ impl Trailer {
     /// Which table it describes, if a search can use it.
     #[must_use]
     pub fn meta(&self) -> Option<H48Meta> {
-        Some(self.table()).filter(H48Meta::is_usable)
+        Some(self.table()).filter(|meta| meta.is_usable())
     }
 
     /// `meta`, if the data has the size of that table.

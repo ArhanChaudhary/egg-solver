@@ -955,7 +955,7 @@ pub struct H48Meta {
 impl H48Meta {
     /// Whether the searches can use such a table: they rely on the base
     /// (`Metric::max_base`) and on the index layout of `k`.
-    fn is_usable(&self) -> bool {
+    fn is_usable(self) -> bool {
         let has_layout = match self.codes {
             Codes::Min => self.k <= 11,
             Codes::Dense => Codes::best(self.k, self.metric) == Codes::Dense,
