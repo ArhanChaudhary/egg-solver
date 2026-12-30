@@ -259,6 +259,16 @@ impl Cocsep {
         Ok(())
     }
 
+    /// For tests: this table with no depth above `depth` (still lower bounds).
+    #[cfg(test)]
+    pub(crate) fn cut(mut self, depth: u8) -> Cocsep {
+        let depths: Vec<u8> = (self.entries.iter())
+            .map(|entry| entry.to_le_bytes()[0].min(depth))
+            .collect();
+        self.set_depths(&depths, self.metric).unwrap();
+        self
+    }
+
     /// A cheap stand-in for unit tests: corner depths from a BFS cut after
     /// `depth` moves (deeper coordinates get `depth + 1`, still a lower bound
     /// and still a function of the coset), all in one class with no symmetry.

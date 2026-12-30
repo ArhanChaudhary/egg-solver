@@ -24,7 +24,7 @@ use super::moves::{
     premove_inverse, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, N_MOVES, PER_AXIS,
 };
 use super::{choose_side, last_move, moves, solution, ALLOWED_AFTER, CLASS_MOVE, NORMAL, NO_AXIS};
-use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
+use crate::pool::{self, Lead, Outcome, Path, Visit};
 use crate::simd::{Aligned32, Cube, AXIS_TURNS};
 use crate::solver::{Solver, MAX_TARGET};
 use crate::symstart::SymFilter;
@@ -34,6 +34,9 @@ use std::hint::select_unpredictable;
 /// on the spot).
 const MAX_NODES: usize = MAX_TARGET as usize;
 const _: () = assert!(MAX_NODES <= 32, "a bit each in `Lane::open_nodes`");
+
+/// The longest solution that is common.
+const COMMON_LENGTH: u8 = 14;
 
 /// The fewest moves left at a node that is split for another lane.
 const SPLIT_REMAINING: u8 = 4;
@@ -94,6 +97,8 @@ struct Node {
     remaining: u8,
     /// The move that led here.
     mv: u8,
+    /// The job's statistic on the way in.
+    stat: u64,
 }
 const _: () = assert!(size_of::<Node>() == 128);
 
@@ -122,6 +127,7 @@ impl Node {
             step: 1,
             remaining: 0,
             mv: 0,
+            stat: 0,
         }
     }
 
@@ -366,8 +372,7 @@ static WEIGHTS: [u64; 16] = {
 pub(crate) struct Piece {
     nodes: Vec<Node>,
     side: u8,
-    prefix: [u8; MAX_JOB_LEN],
-    prefix_len: u8,
+    prefix: Path,
 }
 
 /// Where a lane's search is.
@@ -393,9 +398,12 @@ pub(crate) struct Lane {
     phase: Phase,
     /// The side moved.
     side: u8,
-    prefix_len: u8,
-    /// The job's moves (on the cube).
-    prefix: [u8; MAX_JOB_LEN],
+    /// The moves of the job, or to the lead.
+    prefix: Path,
+    /// Depth of the nodes to note as leads (`usize::MAX`: of none).
+    lead_depth: usize,
+    /// The depth from which on nodes are below a lead.
+    below_leads: usize,
     /// (The statistic: `WEIGHTS`.)
     outcome: Outcome,
     nodes: [Node; MAX_NODES],
@@ -432,8 +440,9 @@ impl pool::Lane for Lane {
             open_nodes: 0,
             phase: Phase::Search,
             side: 0,
-            prefix: [0; MAX_JOB_LEN],
-            prefix_len: 0,
+            prefix: Path::default(),
+            lead_depth: usize::MAX,
+            below_leads: usize::MAX,
             outcome: Outcome::default(),
             nodes: [Node::new([Cube::solved(); 2]); MAX_NODES],
         }
@@ -450,24 +459,29 @@ impl pool::Lane for Lane {
         target: u8,
         bounds: Option<[u8; 2]>,
     ) {
-        let mut cubes = root;
-        for (to, &mv) in self.prefix.iter_mut().zip(prefix) {
-            *to = mv;
-            cubes[0] = moves::apply(cubes[0], mv.into());
-            cubes[1] = premove_inverse(cubes[1], mv.into());
-        }
-        self.prefix_len = u8::try_from(prefix.len()).unwrap_or(0);
-        self.asked = 0;
-        self.depth = 0;
-        self.open_nodes = 0;
-        self.nodes[0] = Node::new(cubes);
-        self.nodes[0].remaining = target.saturating_sub(self.prefix_len);
-        self.outcome.stat = 0;
+        self.go_to(root, Path::of_job(prefix), target);
         self.outcome.root_bounds = bounds;
         self.phase = Phase::Root;
         if let Some(bounds) = bounds {
-            self.enter_root(bounds);
+            self.enter_job(bounds);
         }
+    }
+
+    /// Where nodes with both bounds below the moves left get rare.
+    fn lead_remaining(solver: &Solver, target: u8) -> u8 {
+        // (Few cubes need more moves than that: few leads will do for them.)
+        let rare = u8::from(target >= COMMON_LENGTH);
+        solver.max_value.saturating_sub(2 + rare)
+    }
+
+    fn is_below_lead(&self) -> bool {
+        self.depth >= self.below_leads
+    }
+
+    fn start_lead(&mut self, root: [Cube; 2], lead: &Lead, target: u8) {
+        self.go_to(root, lead.path, target);
+        self.outcome.root_bounds = None;
+        self.enter_root(lead.path.last_side(), lead.bound);
     }
 
     #[inline(always)]
@@ -554,7 +568,6 @@ impl pool::Lane for Lane {
             nodes,
             side: self.side,
             prefix: self.prefix,
-            prefix_len: self.prefix_len,
         })
     }
 
@@ -569,7 +582,12 @@ impl pool::Lane for Lane {
         self.phase = Phase::Search;
         self.side = piece.side;
         self.prefix = piece.prefix;
-        self.prefix_len = piece.prefix_len;
+        // (A lead on the path is noted by the lane that went into it.)
+        self.lead_depth = self.lead_depth_of(piece.nodes.first().map_or(0, |root| root.remaining));
+        self.below_leads = self.lead_depth;
+        if self.lead_depth <= self.depth {
+            self.lead_depth = usize::MAX;
+        }
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
     }
@@ -606,27 +624,89 @@ impl Lane {
             self.phase = Phase::Search;
             return Some(Visit::Done);
         }
-        self.enter_root([normal, inverse]);
+        self.enter_job([normal, inverse]);
         None
     }
 
-    /// Search the job's root, whose bounds are known, from now on. (Its cubes
-    /// are the cube and its inverse until then.)
-    fn enter_root(&mut self, bounds: [u8; 2]) {
+    /// Start at the node of `path`, for solutions of `target` moves in all.
+    /// (Its cubes are the cube and its inverse until `enter_root`.)
+    fn go_to(&mut self, root: [Cube; 2], path: Path, target: u8) {
+        let mut cubes = root;
+        for (side, mv) in path.moves() {
+            cubes[side] = moves::apply(cubes[side], mv.into());
+            cubes[side ^ 1] = premove_inverse(cubes[side ^ 1], mv.into());
+        }
+        self.prefix = path;
+        self.asked = 0;
+        self.depth = 0;
+        self.open_nodes = 0;
+        self.nodes[0] = Node::new(cubes);
+        self.nodes[0].remaining = target.saturating_sub(path.len());
+        self.lead_depth = self.lead_depth_of(self.nodes[0].remaining);
+        self.below_leads = self.lead_depth;
+        self.outcome.stat = 0;
+    }
+
+    /// `lead_depth` of a search from a node with `remaining` moves left.
+    fn lead_depth_of(&self, remaining: u8) -> usize {
+        match self.outcome.lead_remaining {
+            0 => usize::MAX,
+            // (A job's root is none: the next iteration has the job.)
+            lead => remaining
+                .checked_sub(lead)
+                .filter(|&depth| depth > 0)
+                .map_or(usize::MAX, usize::from),
+        }
+    }
+
+    /// The node of depth `lead_depth` is searched: note it as a lead.
+    #[cold]
+    fn note_lead(&mut self) {
+        let Some([_, path @ ..]) = self.nodes.get(..=self.lead_depth) else {
+            return;
+        };
+        let Some(node) = path.last() else {
+            return;
+        };
+        let rank = pool::rank(self.outcome.stat - node.stat);
+        let bound = node.other_bound;
+        let side = usize::from(self.side);
+        let path = path
+            .iter()
+            .try_fold(self.prefix, |path, node| path.then(side, node.mv));
+        if let Some(path) = path {
+            self.outcome.leads.push(Lead { path, bound, rank });
+        }
+    }
+
+    /// Search the job's root, whose bounds are known, from now on.
+    fn enter_job(&mut self, bounds: [u8; 2]) {
+        let remaining = self.nodes[0].remaining;
+        let (side, _) = choose_side([self.last_axis(), NO_AXIS], bounds, remaining);
+        self.enter_root(side, bounds[side ^ 1]);
+    }
+
+    /// Search the root by moves on `side`, `other_bound` being the other
+    /// one's, from now on.
+    fn enter_root(&mut self, side: usize, other_bound: u8) {
+        let last = self.last_axis();
         let root = &mut self.nodes[0];
-        let last = self.prefix[..usize::from(self.prefix_len)].last();
-        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
-        let (side, _) = choose_side([last, NO_AXIS], bounds, root.remaining);
         if side == NORMAL {
             root.cubes.swap(0, 1);
         }
-        root.enter(last.into(), bounds[side ^ 1], root.remaining, 0);
+        root.enter(last.into(), other_bound, root.remaining, 0);
         if root.remaining <= 1 {
             // (`finish_root`.)
             root.todo = 0;
         }
         self.side = u8::from(side != NORMAL);
         self.phase = Phase::Search;
+    }
+
+    /// The axis of the last move to the root.
+    fn last_axis(&self) -> u8 {
+        let last = self.prefix.moves().last();
+        last.map_or(NO_AXIS, |(_, mv)| AXIS_OF[usize::from(mv)])
     }
 
     /// Take the values of the node's lookups in. The moves left to look up.
@@ -735,6 +815,10 @@ impl Lane {
         self.asked = 0;
         self.open_nodes |= u32::from(self.nodes[self.depth].open != 0) << self.depth;
         loop {
+            if self.depth >= self.lead_depth && self.open_nodes >> self.lead_depth == 0 {
+                self.note_lead();
+                self.depth = 0;
+            }
             if self.open_nodes == 0 {
                 return Err(self.finish_root());
             }
@@ -768,6 +852,7 @@ impl Lane {
                 continue;
             }
             child.enter(axis, other_bound, node.remaining - 1, mv);
+            child.stat = self.outcome.stat;
             self.depth = depth + 1;
             return Ok(child.todo);
         }
@@ -788,13 +873,12 @@ impl Lane {
     /// if it is the only one: the solution by it, if any.
     #[cold]
     fn finish_root(&mut self) -> Visit {
+        let last = self.last_axis();
         let root = &mut self.nodes[0];
         if root.remaining != 1 {
             return Visit::Done;
         }
         root.remaining = 0;
-        let last = self.prefix[..usize::from(self.prefix_len)].last();
-        let last = last.map_or(NO_AXIS, |&mv| AXIS_OF[usize::from(mv)]);
         match last_move(root.cubes[usize::from(self.side ^ 1)], [last, NO_AXIS]) {
             Some(end) => {
                 self.outcome.solution = self.path(1, &[(NORMAL, end)]);
@@ -804,16 +888,14 @@ impl Lane {
         }
     }
 
-    /// The solution: the job's moves, those of the path's first `n_nodes`
+    /// The solution: the moves to the root, those of the path's first `n_nodes`
     /// nodes and then `more` (each with its side).
     #[cold]
     fn path(&self, n_nodes: usize, more: &[(usize, u8)]) -> Vec<u8> {
-        let mut sides = [
-            self.prefix[..usize::from(self.prefix_len)].to_vec(),
-            Vec::new(),
-        ];
+        let mut sides = [Vec::new(), Vec::new()];
         let nodes = self.nodes[..n_nodes].iter().skip(1);
         let moves = nodes.map(|node| (usize::from(self.side), node.mv));
+        let moves = self.prefix.moves().chain(moves);
         for (side, mv) in moves.chain(more.iter().copied()) {
             sides[side].push(mv);
         }

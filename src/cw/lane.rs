@@ -14,7 +14,7 @@ use super::{
     twin_of_inverse, Again, Last, NO_TURN,
 };
 use crate::metric::Metric;
-use crate::pool::{self, Outcome, Visit, MAX_JOB_LEN};
+use crate::pool::{self, Lead, Outcome, Visit, MAX_JOB_LEN};
 use crate::simd::Cube;
 use crate::solver::Solver;
 use crate::symstart::SymFilter;
@@ -220,6 +220,17 @@ impl pool::Lane for Lane {
         self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
     }
+
+    /// (No leads.)
+    fn lead_remaining(_: &Solver, _: u8) -> u8 {
+        0
+    }
+
+    fn is_below_lead(&self) -> bool {
+        false
+    }
+
+    fn start_lead(&mut self, _: [Cube; 2], _: &Lead, _: u8) {}
 
     #[inline(always)]
     fn read_lookups(batch: &mut Batch, solver: &Solver) {
