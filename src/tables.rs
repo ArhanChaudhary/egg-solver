@@ -47,8 +47,7 @@ pub struct Cocsep {
     pub(crate) distribution: Box<[u64]>,
     /// Hot-path copy of `entries` packed into 3 bytes per entry (25% less
     /// L2 footprint): `class << 10 | sym_to_rep << 4 | depth` (+1 pad byte),
-    /// on a transparent huge page (one TLB entry instead of ~113). (+2.8% at
-    /// 48T when added, with the direct index, packed-cocsep.)
+    /// on a transparent huge page (one TLB entry instead of ~113).
     packed: Memory,
     /// The metric of the depths (the classes and symmetries are the same in
     /// all: those of the HTM BFS order).
@@ -171,40 +170,32 @@ impl Cocsep {
         if n_classes != N_CLASSES {
             return Err(model_error("classes", n_classes, N_CLASSES));
         }
-        // (Depths are below 16: they fit the packed entries' 4 bits.)
-        let mut distribution = vec![0u64; 16].into_boxed_slice();
-        for &d in &depth {
-            let count = distribution.get_mut(usize::from(d)).ok_or(model_error(
-                "a depth of",
-                usize::from(d),
-                15,
-            ))?;
-            *count += 1;
-        }
-        let entries: Box<[u32]> = (0..N_COCSEP)
-            .map(|i| (class[i] << 16) | (u32::from(sym_to_rep[i]) << 8) | u32::from(depth[i]))
-            .collect();
-        // 2 MiB: the kernel aligns it so that it gets one huge page.
-        let packed = Memory::anonymous(PACKED_LEN)?;
-        // SAFETY: `3 * N_COCSEP + 1` bytes of the fresh 2 MiB (`PACKED_LEN`),
-        // ours alone.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(packed.ptr(), 3 * N_COCSEP + 1) };
-        let packed_entries = class.iter().zip(&sym_to_rep).zip(&depth);
-        for (slot, ((&class, &sym_to_rep), &depth)) in
-            bytes.as_chunks_mut::<3>().0.iter_mut().zip(packed_entries)
-        {
-            let entry = (class << 10) | (u32::from(sym_to_rep) << 4) | u32::from(depth);
-            let [first, second, third, _] = entry.to_le_bytes();
-            *slot = [first, second, third];
-        }
-        Ok(Cocsep {
-            entries,
+        let mut table = Cocsep {
+            entries: (0..N_COCSEP)
+                .map(|i| (class[i] << 16) | (u32::from(sym_to_rep[i]) << 8) | u32::from(depth[i]))
+                .collect(),
             representatives,
             self_symmetries,
-            distribution,
-            packed,
+            distribution: distribution_of_depths(&depth)?,
+            // (2 MiB: the kernel aligns it so that it gets one huge page.)
+            packed: Memory::anonymous(PACKED_LEN)?,
             metric: Metric::Htm,
-        })
+        };
+        table.pack();
+        Ok(table)
+    }
+
+    /// Write the packed entries from `entries`.
+    fn pack(&mut self) {
+        // SAFETY: the first bytes of our own 2 MiB (`PACKED_LEN`); no
+        // reference into them is live (`&mut self`).
+        let bytes = unsafe { std::slice::from_raw_parts_mut(self.packed.ptr(), 3 * N_COCSEP) };
+        for (slot, &entry) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(&self.entries) {
+            let (class, sym_to_rep, depth) = (entry >> 16, (entry >> 8) & 0xFF, entry & 0xFF);
+            let packed = (class << 10) | (sym_to_rep << 4) | depth;
+            let [first, second, third, _] = packed.to_le_bytes();
+            *slot = [first, second, third];
+        }
     }
 
     /// The table with the depths of `metric`: `generate` for HTM; for the
@@ -226,37 +217,13 @@ impl Cocsep {
             Metric::Atm => depths_by(&table, &crate::gen::AXIS_MOVES)?,
             Metric::Cw => clockwise_depths()?,
         };
-        table.set_depths(&depths, metric)?;
+        table.distribution = distribution_of_depths(&depths)?;
+        for (entry, &depth) in table.entries.iter_mut().zip(&depths) {
+            *entry = (*entry & !0xFF) | u32::from(depth);
+        }
+        table.metric = metric;
+        table.pack();
         Ok(table)
-    }
-
-    /// Replace the depths (of the entries, the packed entries and the
-    /// distribution) by `depths` (one per coordinate) of `metric`.
-    fn set_depths(&mut self, depths: &[u8], metric: Metric) -> Result<(), TableError> {
-        if depths.len() != N_COCSEP {
-            return Err(model_error("coordinates", depths.len(), N_COCSEP));
-        }
-        let mut distribution = vec![0u64; 16].into_boxed_slice();
-        for &d in depths {
-            *distribution.get_mut(usize::from(d)).ok_or(model_error(
-                "a depth of",
-                usize::from(d),
-                15,
-            ))? += 1;
-        }
-        for (entry, &d) in self.entries.iter_mut().zip(depths) {
-            *entry = (*entry & !0xFF) | u32::from(d);
-        }
-        // SAFETY: `3 * N_COCSEP + 1` bytes of our own 2 MiB (`PACKED_LEN`);
-        // no reference into them is live (`&mut self`).
-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.packed.ptr(), 3 * N_COCSEP + 1) };
-        for (slot, &d) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(depths) {
-            // (The depth is the low 4 bits of the first byte.)
-            slot[0] = (slot[0] & 0xF0) | d;
-        }
-        self.distribution = distribution;
-        self.metric = metric;
-        Ok(())
     }
 
     /// A cheap stand-in for unit tests: corner depths from a BFS cut after
@@ -281,23 +248,17 @@ impl Cocsep {
             }
             frontier = next;
         }
-        // Packed entries `class << 10 | sym_to_rep << 4 | depth` with class
-        // and sym_to_rep 0: just the depth byte.
-        let packed = Memory::anonymous(PACKED_LEN).unwrap();
-        let bytes = unsafe { std::slice::from_raw_parts_mut(packed.ptr(), 3 * N_COCSEP + 1) };
-        let mut distribution = vec![0u64; 16].into_boxed_slice();
-        for (i, &d) in depths.iter().enumerate() {
-            bytes[3 * i] = d;
-            distribution[usize::from(d)] += 1;
-        }
-        Cocsep {
+        // (Class and sym_to_rep 0: an entry is just the depth.)
+        let mut table = Cocsep {
             entries: depths.iter().map(|&d| u32::from(d)).collect(),
             representatives: vec![Cube::solved(); N_CLASSES].into_boxed_slice(),
             self_symmetries: vec![1; N_CLASSES].into_boxed_slice(),
-            distribution,
-            packed,
+            distribution: distribution_of_depths(&depths).unwrap(),
+            packed: Memory::anonymous(PACKED_LEN).unwrap(),
             metric: Metric::Htm,
-        }
+        };
+        table.pack();
+        table
     }
 
     /// Base of the packed entries (see `packed`).
@@ -342,6 +303,21 @@ fn model_error(what: &'static str, found: usize, expected: usize) -> TableError 
     }
 }
 
+/// How many of `depths` are of each depth.
+///
+/// # Errors
+/// If a depth is above 15 (a bug in the cube model): it would not fit the 4
+/// bits of a packed entry.
+fn distribution_of_depths(depths: &[u8]) -> Result<Box<[u64]>, TableError> {
+    let mut distribution = vec![0u64; 16].into_boxed_slice();
+    for depth in depths.iter().map(|&depth| usize::from(depth)) {
+        *distribution
+            .get_mut(depth)
+            .ok_or(model_error("a depth of", depth, 15))? += 1;
+    }
+    Ok(distribution)
+}
+
 /// The symmetry classes found so far by `Cocsep::generate`, and their
 /// members (by cocsep coordinate).
 struct Classes {
@@ -349,8 +325,6 @@ struct Classes {
     /// `u32::MAX`: not found yet.
     class: Vec<u32>,
     sym_to_rep: Vec<u8>,
-    // (Filled by class index: `into_boxed_slice` of a pushed Vec keeps a
-    // shrink path, +654 bytes of solve::main.)
     representatives: Box<[Cube]>,
     self_symmetries: Box<[u64]>,
     count: usize,
@@ -405,34 +379,51 @@ impl Classes {
     }
 }
 
+/// How many moves `steps` lead from the solved cube to some cube of each of
+/// the `values` values of `index`: a BFS that expands one cube per value (the
+/// values that a step leads to must depend on the cube's value alone).
+///
+/// # Errors
+/// If some value is not reached (a bug in the cube model; `what` names them).
+fn search_depths<S: Step>(
+    steps: &[S],
+    values: usize,
+    what: &'static str,
+    index: impl Fn(Cube) -> usize,
+) -> Result<Vec<u8>, TableError> {
+    let mut depth = vec![0xFFu8; values];
+    let mut order = Vec::with_capacity(values);
+    depth[index(Cube::solved())] = 0;
+    order.push(Cube::solved());
+    let mut expanded = 0;
+    while expanded < order.len() {
+        let cube = order[expanded];
+        expanded += 1;
+        let next = depth[index(cube)] + 1;
+        for step in steps {
+            let child = step.apply(cube);
+            let slot = &mut depth[index(child)];
+            if *slot == 0xFF {
+                *slot = next;
+                order.push(child);
+            }
+        }
+    }
+    if order.len() != values {
+        return Err(model_error(what, order.len(), values));
+    }
+    Ok(depth)
+}
+
 /// The depth of each cocsep coordinate by the moves `steps` (closed under
-/// inverses and symmetries): a BFS over the classes of `corners` (as
-/// `Cocsep::generate`).
+/// inverses and symmetries: then all of a class are equally deep, and one
+/// search over the classes of `corners` gives them).
 ///
 /// # Errors
 /// If some class is not reached (a bug in the cube model).
 fn depths_by<S: Step>(corners: &Cocsep, steps: &[S]) -> Result<Vec<u8>, TableError> {
     let class_of = |cube| entry_class(corners.entries[cocsep(cube)]);
-    let mut depth = vec![0xFFu8; N_CLASSES];
-    let mut order = Vec::with_capacity(N_CLASSES);
-    let solved = class_of(Cube::solved());
-    depth[solved] = 0;
-    order.push(solved);
-    let mut head = 0;
-    while head < order.len() {
-        let i = order[head];
-        head += 1;
-        for step in steps {
-            let j = class_of(step.apply(corners.representatives[i]));
-            if depth[j] == 0xFF {
-                depth[j] = depth[i] + 1;
-                order.push(j);
-            }
-        }
-    }
-    if order.len() != N_CLASSES {
-        return Err(model_error("classes reached", order.len(), N_CLASSES));
-    }
+    let depth = search_depths(steps, N_CLASSES, "classes reached", class_of)?;
     let entries = corners.entries.iter();
     Ok(entries.map(|&entry| depth[entry_class(entry)]).collect())
 }
@@ -443,28 +434,8 @@ fn depths_by<S: Step>(corners: &Cocsep, steps: &[S]) -> Result<Vec<u8>, TableErr
 /// # Errors
 /// If some coordinate is not reached (a bug in the cube model).
 fn clockwise_depths() -> Result<Vec<u8>, TableError> {
-    let mut depth = vec![0xFFu8; N_COCSEP];
-    let mut order = Vec::with_capacity(N_COCSEP);
-    depth[cocsep(Cube::solved())] = 0;
-    order.push(Cube::solved());
-    let mut head = 0;
-    while head < order.len() {
-        let cube = order[head];
-        head += 1;
-        let next = depth[cocsep(cube)] + 1;
-        for mv in crate::gen::COUNTERCLOCKWISE_MOVES {
-            let child = cube.apply_move(mv);
-            let slot = &mut depth[cocsep(child)];
-            if *slot == 0xFF {
-                *slot = next;
-                order.push(child);
-            }
-        }
-    }
-    if order.len() != N_COCSEP {
-        return Err(model_error("coordinates reached", order.len(), N_COCSEP));
-    }
-    Ok(depth)
+    let steps = &crate::gen::COUNTERCLOCKWISE_MOVES;
+    search_depths(steps, N_COCSEP, "coordinates reached", cocsep)
 }
 
 // ---------------------------------------------------------------------------
