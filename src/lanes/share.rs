@@ -475,17 +475,9 @@ impl<T> Drop for SpinWrite<'_, T> {
     }
 }
 
-/// A value on cache lines of its own (atomics written by many threads):
-/// crossbeam's `CachePadded`, 128 bytes on x86-64 (the prefetcher pulls
-/// 64-byte lines in pairs) and aarch64.
-// Padding of the shared atomics, rarely written fields and free lists
-// (l6-share-2; screening run without it: bench share 787 vs 845/s at 48T).
-// CachePadded instead of our own `repr(align(128))` newtype: the same
-// layout and code on x86-64, neutral (-c 1 and bench share at 48T, 1T
-// share: within noise, d1).
-type Pad<T> = CachePadded<T>;
-
-/// A cube being solved by any number of lanes.
+/// A cube being solved by any number of lanes. (Its shared atomics, written
+/// at different rates, and the rarely written fields are on cache lines of
+/// their own: `CachePadded`, as in `Pool`.)
 struct CubeCtx {
     index: usize,
     started: Instant,
@@ -500,28 +492,28 @@ struct CubeCtx {
     /// In a first pass (`Inner::phases`): per phase, the entries (and
     /// donated pieces) not yet ended, counted down by each thread when its
     /// own have all ended (`Worker::phase_ended`).
-    phase_left: Pad<[AtomicU64; MAX_PHASES]>,
+    phase_left: CachePadded<[AtomicU64; MAX_PHASES]>,
     trace: bool,
     /// Jobs of the current iteration: `count << 32 | next unclaimed`. One
     /// `fetch_add` claims a chunk; the count in the same word tells a late
     /// claimer that it got nothing (no separate, racing check).
     // Jobs claimed in chunks by one atomic: part of l5's share mode (batch
     // 7.86 -> 1.26 ms/cube at 48T; not measured alone).
-    claim: Pad<AtomicU64>,
+    claim: CachePadded<AtomicU64>,
     /// Tasks of a parallel build: `stage << 56 | count << 32 | next
     /// unclaimed`, and the number of tasks of the stage not yet done.
-    task: Pad<AtomicU64>,
-    task_left: Pad<AtomicU32>,
+    task: CachePadded<AtomicU64>,
+    task_left: CachePadded<AtomicU32>,
     /// Jobs (and donated pieces) of the current iteration not yet finished,
     /// counted down by each thread when its claimed jobs are all done: the
     /// thread that brings it to 0 knows the whole iteration ended (the
     /// barrier), and builds the next one.
-    outstanding: Pad<AtomicU64>,
+    outstanding: CachePadded<AtomicU64>,
     /// 1 until solved, plus one per thread working on the cube; the thread
     /// that drops the last one reports the cube.
-    parts: Pad<AtomicU32>,
+    parts: CachePadded<AtomicU32>,
     /// Written now and then (not to disturb the read-mostly fields).
-    rarely_written: Pad<RarelyWritten>,
+    rarely_written: CachePadded<RarelyWritten>,
     /// (solution, seconds): `None` until solved, or if given up.
     result: Mutex<(Option<Vec<u8>>, f64)>,
     /// A first pass's shortest solution so far.
@@ -764,26 +756,26 @@ pub struct Pool<'a> {
     cubes: &'a (dyn Fn(usize) -> Option<CubieCube> + Sync),
     max_active: usize,
     nthreads: u32,
-    next: Pad<AtomicUsize>,
+    next: CachePadded<AtomicUsize>,
     no_fresh: AtomicBool,
     /// Cubes started and not yet solved.
-    active: Pad<AtomicUsize>,
+    active: CachePadded<AtomicUsize>,
     /// Cubes whose current iteration may have unclaimed jobs, oldest first.
-    open: Pad<SpinRw<Vec<Arc<CubeCtx>>>>,
-    open_count: Pad<AtomicUsize>,
+    open: CachePadded<SpinRw<Vec<Arc<CubeCtx>>>>,
+    open_count: CachePadded<AtomicUsize>,
     /// Per thread: a piece donated to it while it has no active lane.
-    mail: Vec<Pad<Mailbox>>,
+    mail: Vec<CachePadded<Mailbox>>,
     next_thread_id: AtomicUsize,
     /// Threads waiting for a piece (mailboxes in state `WANT`).
-    hungry: Pad<AtomicUsize>,
+    hungry: CachePadded<AtomicUsize>,
     /// Bumped whenever new work may be available.
-    epoch: Pad<AtomicU64>,
+    epoch: CachePadded<AtomicU64>,
     /// Bumped whenever a cube is solved or a first pass finds a shorter
     /// solution (lanes may have jobs to drop).
-    solved: Pad<AtomicU64>,
+    solved: CachePadded<AtomicU64>,
     /// Buffers of reported cubes, for new ones, and of builds.
-    spare: Pad<Mutex<Vec<Inner>>>,
-    bufs: Pad<Mutex<Vec<Bufs>>>,
+    spare: CachePadded<Mutex<Vec<Inner>>>,
+    bufs: CachePadded<Mutex<Vec<Bufs>>>,
     counters: Mutex<[u64; NCOUNT]>,
     /// Trace each iteration and solution (env `CUBE_TRACE` set): times,
     /// threads' finish times and the solving job. `CUBE_TRACE` = 1 plus the
@@ -863,15 +855,15 @@ impl<'a> Pool<'a> {
         Pool {
             cubes,
             max_active: max_active.max(1),
-            nthreads: u32::try_from(nthreads.max(1)).unwrap_or(u32::MAX),
-            next: Pad::new(AtomicUsize::new(0)),
+            nthreads: u32::try_from(nthreads).unwrap_or(u32::MAX),
+            next: CachePadded::new(AtomicUsize::new(0)),
             no_fresh: AtomicBool::new(false),
-            active: Pad::new(AtomicUsize::new(0)),
-            open: Pad::new(SpinRw::new(Vec::new())),
-            open_count: Pad::new(AtomicUsize::new(0)),
-            mail: (0..nthreads.max(1))
+            active: CachePadded::new(AtomicUsize::new(0)),
+            open: CachePadded::new(SpinRw::new(Vec::new())),
+            open_count: CachePadded::new(AtomicUsize::new(0)),
+            mail: (0..nthreads)
                 .map(|_| {
-                    Pad::new(Mailbox {
+                    CachePadded::new(Mailbox {
                         state: AtomicU8::new(IDLE),
                         piece: UnsafeCell::new(Piece {
                             ctx: None,
@@ -884,11 +876,11 @@ impl<'a> Pool<'a> {
                 })
                 .collect(),
             next_thread_id: AtomicUsize::new(0),
-            hungry: Pad::new(AtomicUsize::new(0)),
-            epoch: Pad::new(AtomicU64::new(0)),
-            solved: Pad::new(AtomicU64::new(0)),
-            spare: Pad::new(Mutex::new(Vec::new())),
-            bufs: Pad::new(Mutex::new(Vec::new())),
+            hungry: CachePadded::new(AtomicUsize::new(0)),
+            epoch: CachePadded::new(AtomicU64::new(0)),
+            solved: CachePadded::new(AtomicU64::new(0)),
+            spare: CachePadded::new(Mutex::new(Vec::new())),
+            bufs: CachePadded::new(Mutex::new(Vec::new())),
             counters: Mutex::new([0; NCOUNT]),
             trace: std::env::var_os("CUBE_TRACE").is_some(),
             trace_out: Mutex::new(String::new()),
@@ -1636,7 +1628,7 @@ fn copy_stats(inner: &mut Inner) {
         // (Written by other threads: fetched well ahead. Part of
         // l6-share-a.)
         if i % 16 == 0 {
-            prefetch(&inner.stats[(i + 512).min(n - 1)], false);
+            crate::prefetch::read(&raw const inner.stats[(i + 512).min(n - 1)]);
         }
         inner.jobs[i].stat = f32::from_bits(inner.stats[i].load(Relaxed));
     }
@@ -1921,14 +1913,14 @@ fn sort_setup(inner: &mut Inner) -> usize {
     let from_atomics = inner.sort_by == SortBy::LastStatistics;
     for x in 0..NBUCKETS * SAMPLE {
         // (The jobs, or statistics, were just written by other threads.)
-        prefetch(&inner.jobs[sampled(x)], false);
+        crate::prefetch::read(&raw const inner.jobs[sampled(x)]);
         if from_atomics {
-            prefetch(&inner.stats[sampled(x)], false);
+            crate::prefetch::read(&raw const inner.stats[sampled(x)]);
         }
     }
     if inner.split {
         for x in 0..NBUCKETS * SAMPLE {
-            prefetch(&inner.leads[sampled(x)], false);
+            crate::prefetch::read(&raw const inner.leads[sampled(x)]);
         }
         inner.lead_threshold = lead_threshold(inner, n);
     }
@@ -2206,7 +2198,7 @@ unsafe fn sort_task(inner: &Inner, stage: usize, task: usize) {
             let out = bufs.out_ptr.0.add(lo);
             for (p, &key) in run.iter().enumerate() {
                 if let Some(&ahead) = run.get(p + 16) {
-                    prefetch(&jobs[key_index(ahead)], false);
+                    crate::prefetch::read(&raw const jobs[key_index(ahead)]);
                 }
                 *out.add(p) = jobs[key_index(key)];
             }
@@ -2608,16 +2600,6 @@ fn phase_target<const QTM: bool>(inner: &Inner, phase: u8) -> u8 {
     }
 }
 
-#[inline(always)]
-fn prefetch<T>(x: &T, write: bool) {
-    let p = std::ptr::from_ref(x);
-    if write {
-        crate::prefetch::write(p);
-    } else {
-        crate::prefetch::read(p);
-    }
-}
-
 /// The `Local` of slot `slot`, unchecked (the claim and refill paths run
 /// once per job: no bounds check or `unwrap` there; part of m8's unsafe
 /// pass, measured with its round loop: see `Worker::rounds`).
@@ -2906,11 +2888,25 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
     /// With `ALL` a solution does not end the job: it is recorded and the
     /// lane goes on (`found_all`); the job ends later, as one without.
     #[inline(never)]
-    fn on_end(&mut self, i: usize, mut found: bool) -> bool {
+    fn on_end(&mut self, i: usize, found: bool) -> bool {
+        let Some(slot) = self.job_ended(i, found) else {
+            return true;
+        };
+        if self.restart(i, Some(slot)) {
+            return true;
+        }
+        self.deactivate(i);
+        false
+    }
+
+    /// Account for the end of lane `i`'s job (`found`: with a solution);
+    /// returns its slot, or `None` if the job goes on after all (`ALL`).
+    #[inline(always)]
+    fn job_ended(&mut self, i: usize, mut found: bool) -> Option<usize> {
         if found {
             if ALL {
                 match self.found_all(i) {
-                    AllStep::Pending => return true,
+                    AllStep::Pending => return None,
                     AllStep::JobDone => found = false,
                     AllStep::CubeDone => {}
                 }
@@ -2922,11 +2918,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         if ALL {
             self.time_limit_all(slot);
         }
-        if self.restart(i, Some(slot)) {
-            return true;
-        }
-        self.deactivate(i);
-        false
+        Some(slot)
     }
 
     /// Give lane `i` (not running a job) new work and advance it to its
@@ -2941,26 +2933,14 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             // SAFETY: `i < lanes.len()` (an active lane, or the first idle
             // one in `fill_idle`).
             let lane = unsafe { &mut self.lanes.get_unchecked_mut(i).lane };
-            let mut found = match lane.advance_after(self.solver, 0) {
+            let found = match lane.advance_after(self.solver, 0) {
                 Step::Pending => return true,
                 step => matches!(step, Step::Found),
             };
-            if found {
-                if ALL {
-                    match self.found_all(i) {
-                        AllStep::Pending => return true,
-                        AllStep::JobDone => found = false,
-                        AllStep::CubeDone => {}
-                    }
-                } else {
-                    self.found(i);
-                }
+            prefer = self.job_ended(i, found);
+            if prefer.is_none() {
+                return true;
             }
-            let slot = self.end_job(i, !found);
-            if ALL {
-                self.time_limit_all(slot);
-            }
-            prefer = Some(slot);
         }
     }
 
@@ -2991,7 +2971,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 None => false,
             };
             if !go_on {
-                self.finish_all(&ctx);
+                self.finish(&ctx);
             }
             if ctx.done.load(Relaxed) {
                 return AllStep::CubeDone;
@@ -3006,17 +2986,6 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         }
     }
 
-    /// (All solutions.) The search of `ctx` is over (its last iteration
-    /// ended, or it has more solutions than asked for): publish that,
-    /// unless another thread has. The list stays in `AllMode::lists` until
-    /// the cube is reported (`release`).
-    fn finish_all(&mut self, ctx: &CubeCtx) {
-        if ctx.done.swap(true, AcqRel) {
-            return;
-        }
-        self.publish_solution(ctx, None, ctx.started.elapsed().as_secs_f64());
-    }
-
     /// (All solutions.) Stop the search of `ctx` for `reason` (the clock or
     /// the cancel flag), unless it has ended: its list is marked so and is
     /// reported as it is.
@@ -3029,7 +2998,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 list.stop(reason);
             }
         }
-        self.finish_all(ctx);
+        self.finish(ctx);
     }
 
     /// (All solutions.) A job of the cube in `slot` ended: stop the cube's
@@ -3072,7 +3041,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
 
     /// (All solutions.) The current iteration of `ctx` ended (no job
     /// outstanding): returns whether that was the last one, the cube then
-    /// being finished (`finish_all`).
+    /// being finished (`finish`).
     fn iteration_done_all(&mut self, ctx: &CubeCtx) -> bool {
         let Some(mode) = self.mode() else {
             return false;
@@ -3086,7 +3055,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         if go_on {
             return false;
         }
-        self.finish_all(ctx);
+        self.finish(ctx);
         true
     }
 
@@ -3175,9 +3144,11 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         self.publish_solution(ctx, Some(solution), seconds);
     }
 
-    /// Give `ctx` up (no solution within `MAX_TARGET` moves), unless it is
-    /// solved already.
-    fn give_up(&mut self, ctx: &CubeCtx) {
+    /// The search of `ctx` is over without a solution to report, unless
+    /// another thread has ended it: there is none within `MAX_TARGET` moves,
+    /// or (all solutions) its last iteration ended or it has more than asked
+    /// for. (Its list stays in `AllMode::lists` until `release`.)
+    fn finish(&mut self, ctx: &CubeCtx) {
         if ctx.done.swap(true, AcqRel) {
             return;
         }
@@ -3289,7 +3260,8 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             // (The cube of the lane's last job may have nothing pending
             // any more: its jobs are to be counted down.)
             if let Some(slot) = prefer {
-                self.tidy(slot);
+                self.settle(slot);
+                self.leave(slot);
             }
             return true;
         }
@@ -3337,19 +3309,15 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 break;
             }
         }
-        // SAFETY: `slot` is joined (the caller's; only `release` empties it).
-        let loc = unsafe { joined_ref(&self.locals, slot) };
-        if loc.pending == 0 && !self.keep(&loc.ctx) {
-            self.release(slot);
-        }
+        self.leave(slot);
         false
     }
 
-    /// Count down the jobs of `slot` if none is pending, and leave the cube
-    /// then (unless it is kept).
-    fn tidy(&mut self, slot: usize) {
-        self.settle(slot);
-        // SAFETY: `slot` is joined (the lane's last job's).
+    /// Leave the cube in `slot` if nothing is pending there, unless it is
+    /// kept.
+    #[inline(always)]
+    fn leave(&mut self, slot: usize) {
+        // SAFETY: `slot` is joined (the callers'; only `release` empties it).
         let loc = unsafe { joined_ref(&self.locals, slot) };
         if loc.pending == 0 && !self.keep(&loc.ctx) {
             self.release(slot);
@@ -3625,7 +3593,7 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             // No iteration past `MAX_TARGET` (`MAX_TARGET_QTM`; see
             // `build`): no solution.
             if ctx.inner().target + target_step(QTM) > max_target(QTM) {
-                self.give_up(&ctx);
+                self.finish(&ctx);
                 return;
             }
             self.counts[C_BUILDS] += 1;
@@ -3839,15 +3807,15 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 } else {
                     solver.sym_filter(root, root_inverse)
                 },
-                claim: Pad::new(AtomicU64::new(0)),
-                task: Pad::new(AtomicU64::new(0)),
-                task_left: Pad::new(AtomicU32::new(0)),
-                outstanding: Pad::new(AtomicU64::new(0)),
+                claim: CachePadded::new(AtomicU64::new(0)),
+                task: CachePadded::new(AtomicU64::new(0)),
+                task_left: CachePadded::new(AtomicU32::new(0)),
+                outstanding: CachePadded::new(AtomicU64::new(0)),
                 done: AtomicBool::new(false),
-                phase_left: Pad::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                phase_left: CachePadded::new(std::array::from_fn(|_| AtomicU64::new(0))),
                 trace: pool.trace,
-                parts: Pad::new(AtomicU32::new(1)),
-                rarely_written: Pad::new(RarelyWritten {
+                parts: CachePadded::new(AtomicU32::new(1)),
+                rarely_written: CachePadded::new(RarelyWritten {
                     pass_limit: AtomicU8::new(u8::MAX),
                     ..RarelyWritten::default()
                 }),
@@ -5332,7 +5300,8 @@ mod tests {
         while take_next(&mut first, 0, first_slot) {
             first.end_job(0, false);
         }
-        first.tidy(first_slot);
+        first.settle(first_slot);
+        first.leave(first_slot);
         assert!(ctx.done.load(Relaxed));
         assert_eq!(ctx.outstanding.load(Relaxed), 0);
         second.release_done();
