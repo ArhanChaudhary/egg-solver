@@ -96,7 +96,7 @@ fn run(
         } else {
             max_active
         };
-        egg_solver::lanes::share::Pool::new(cubes, max_active, threads)
+        Pool::new(cubes, max_active, threads)
     });
     let records = Mutex::new(Vec::new());
     let bad = AtomicU64::new(0);
@@ -202,10 +202,8 @@ fn share_thread(
 }
 
 // `stream_thread`'s section: it starts at a fixed offset of a 64-byte line
-// in every build (see `egg_solver::hot`).
-// Match the measured stream function's page offset (0xa90 with pad 16).
-// Together with cold completion reporting: +0.83% 1T h8 throughput when
-// added; 48T neutral (+0.19% median, five pairs).
+// in every build (see `egg_solver::hot`), and at a fixed offset of a page
+// (0xa90 with pad 16), which its speed depends on too.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 core::arch::global_asm!(
     ".pushsection .text.hot_stream,\"ax\",@progbits",
@@ -271,15 +269,21 @@ fn stream_thread_cw(
     egg_solver::lanes::run_lanes_cw(solver, cubes, next, stop, lanes, record);
 }
 
+/// Cube `i` of the endless stream of `seed`: from its own seed, so that it
+/// does not depend on the order in which the threads take the cubes.
+fn stream_cube(seed: u64, i: usize) -> CubieCube {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64));
+    rng.next_u64();
+    CubieCube::random(&mut rng)
+}
+
 /// One measurement of `tune`: the search speed of the work-sharing mode,
 /// which is `solve`'s search, at `threads` threads of `lanes` lanes, in
 /// nodes per second over `seconds` on the stream of random cubes of
 /// `stream`'s seed 2026: in the batch mode with threads * lanes cubes in
 /// progress, else one cube at a time. The nodes of the cubes that are in
 /// progress at the end count: on a small table that is most of the work,
-/// as a cube takes longer than the measurement (counting finished cubes,
-/// as `tune` did, gave 0.2 to 1.8 solves/s at 1 thread on h6, whatever the
-/// lane count).
+/// as a cube takes longer than the measurement.
 #[expect(clippy::cast_precision_loss, reason = "a rate")]
 fn search_speed(
     solver: &Solver,
@@ -288,11 +292,7 @@ fn search_speed(
     mode: TuneMode,
     seconds: f64,
 ) -> anyhow::Result<f64> {
-    let cubes = |i: usize| {
-        let mut rng = Rng(2026u64.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64));
-        rng.next_u64();
-        Some(CubieCube::random(&mut rng))
-    };
+    let cubes = |i: usize| Some(stream_cube(2026, i));
     let share = match mode {
         TuneMode::Batch => 0,
         TuneMode::OneCube => 1,
@@ -598,8 +598,7 @@ enum Report {
     },
 }
 
-/// Print `report` as JSON if `json`, else `text` (the output before
-/// `--json`).
+/// Print `report` as JSON if `json`, else run `text`, which prints it.
 fn print(json: bool, report: &Report, text: impl FnOnce()) -> anyhow::Result<()> {
     if json {
         print_json(report)?;
@@ -611,11 +610,8 @@ fn print(json: bool, report: &Report, text: impl FnOnce()) -> anyhow::Result<()>
 
 /// The lane count that `tune` saves, of `candidates` with the measured
 /// `rates`, and its rate: of those within 1% of the fastest, the nearest
-/// to `default` (the untuned lane count; of two as near, the smaller). A
-/// measurement is no finer than that: on h7 at 48 threads, with one cube
-/// at a time, 20, 24 and 32 lanes measured within 1.3% of each other,
-/// fastest first, while `solve` on the 19-move set took 2.71, 2.61 and
-/// 2.68 s with them (EPYC 9V45, 2026-11-24).
+/// to `default` (the untuned lane count; of two as near, the smaller). The
+/// measurement is no finer than that.
 fn best_lanes(candidates: &[usize], rates: &[f64], default: usize) -> (usize, f64) {
     let top = rates.iter().copied().fold(0.0, f64::max);
     candidates
@@ -693,18 +689,17 @@ fn tune(
     })
 }
 
+/// The share mode in the text output: nothing for the stream mode.
+fn share_note(share: Option<usize>) -> String {
+    share.map_or_else(String::new, |c| format!(" share {c}"))
+}
+
 /// `bench stream`.
 #[expect(clippy::cast_precision_loss, reason = "statistics")]
 fn stream(solver: &Solver, args: &StreamArgs, lanes: usize, json: bool) -> anyhow::Result<()> {
     let (warmup, window, seed) = (args.warmup, args.window, args.seed);
     let (threads, share) = (args.run.threads, args.run.share);
-    // Cube i of the stream: from its own seed, so that it does not
-    // depend on the order in which the threads take the cubes.
-    let cubes = move |i: usize| {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64));
-        rng.next_u64();
-        Some(CubieCube::random(&mut rng))
-    };
+    let cubes = |i: usize| Some(stream_cube(seed, i));
     let (records, _, _) = run(
         solver,
         &cubes,
@@ -731,7 +726,7 @@ fn stream(solver: &Solver, args: &StreamArgs, lanes: usize, json: bool) -> anyho
             summary,
         });
     }
-    let mode = share.map_or(String::new(), |c| format!(" share {c}"));
+    let mode = share_note(share);
     println!("threads {threads} lanes {lanes} window {window}s{mode}");
     summary.print();
     println!("throughput {throughput:.3}");
@@ -791,7 +786,7 @@ fn batch(
             p50_seconds: p50,
         });
     }
-    let mode = share.map_or(String::new(), |c| format!(" share {c}"));
+    let mode = share_note(share);
     println!(
         "cubes {} threads {threads} lanes {lanes} time {elapsed:.3}s{mode}",
         cubes.len()
@@ -918,7 +913,7 @@ mod tests {
         assert_eq!(super::seconds("0.5"), Ok(0.5));
     }
 
-    /// `random:N:SEED` is N random states from `Rng(SEED)`, as before.
+    /// `random:N:SEED` is N random states from `Rng(SEED)`.
     #[test]
     fn random_sets() {
         let mut rng = Rng(2026);
