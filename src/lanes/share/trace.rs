@@ -1,7 +1,8 @@
 //! The trace of a pool (env `CUBE_TRACE`): lines on its builds, iterations and
 //! solutions.
 
-use super::{claim_fields, CubeCtx, Inner, Pool, SharedLane, ST_BUCKETS, ST_EXT, TRACE_COUNTERS};
+use super::build::{ST_BUCKETS, ST_EXT};
+use super::{claim_fields, CubeCtx, Inner, Pool, SharedLane, TRACE_COUNTERS};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
