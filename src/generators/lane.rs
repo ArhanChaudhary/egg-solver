@@ -1,0 +1,492 @@
+//! One lane of the interleaved search with generators: the depth-first
+//! search of a job, a visit at a time (`pool`).
+//!
+//! A node moves one of its two sides, the cube or its inverse. It looks its
+//! children up in chunks: those of a chunk on the side that is moved, then
+//! those left on the other side, and the search goes into the ones left then
+//! before the next chunk.
+//!
+//! What a bound says of a child, it says of its neighbours too, less one for
+//! each move between them. So where moves can be undone by a move, one child
+//! far from solved rules its node out, and in HTM, where all repeats of a
+//! generator are a move apart, all children by the same generator.
+
+use super::order::{State, START};
+use super::search::{Search, Sequences};
+use super::set::MoveIndex;
+use crate::pool::{self, Outcome, Prefix, Visit};
+use crate::simd::Cube;
+use crate::symstart::SymFilter;
+
+/// The most children looked up at once.
+pub(super) const CHUNK: usize = 16;
+
+/// The most moves of a job.
+pub(super) const MAX_JOB_LEN: usize = 12;
+type Job = [MoveIndex; MAX_JOB_LEN];
+
+/// The longest solutions that are searched for.
+pub(super) const MAX_LENGTH: u8 = 250;
+
+/// A node of the path of a lane.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Node {
+    /// The cube and its inverse.
+    cubes: [Cube; 2],
+    /// Of each side, what its moves say about the next one.
+    states: [State; 2],
+    bounds: [u8; 2],
+    /// Moves left to the target.
+    remaining: u8,
+    /// The side moved here.
+    side: u8,
+    /// The move that led here, and its side.
+    mv: MoveIndex,
+    mv_side: u8,
+    /// The moves from here (of `Order::after`): the current chunk from
+    /// `first` to `next`, then those not looked up yet up to `end`.
+    first: MoveIndex,
+    next: MoveIndex,
+    end: MoveIndex,
+    /// The children of the chunk to search, a bit each.
+    open: u16,
+    moved_bounds: [u8; CHUNK],
+    other_bounds: [u8; CHUNK],
+}
+const _: () = assert!(size_of::<Node>() == 128);
+
+impl Node {
+    const fn new(cubes: [Cube; 2]) -> Node {
+        Node {
+            cubes,
+            states: [START; 2],
+            bounds: [0; 2],
+            remaining: 0,
+            side: 0,
+            mv: 0,
+            mv_side: 0,
+            first: 0,
+            next: 0,
+            end: 0,
+            open: 0,
+            moved_bounds: [0; CHUNK],
+            other_bounds: [0; CHUNK],
+        }
+    }
+
+    /// Choose the side to move, that with fewer moves, else with the larger
+    /// bound, and begin with its moves.
+    #[inline(always)]
+    fn enter(&mut self, search: &Search, once: bool) {
+        let n_moves = [0, 1].map(|side| search.order(side, once).after(self.states[side]).len());
+        let side = usize::from((n_moves[1], self.bounds[0]) < (n_moves[0], self.bounds[1]));
+        (self.first, self.next, self.open) = (0, 0, 0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "0 or 1, and at most `MAX_MOVES`"
+        )]
+        {
+            self.side = side as u8;
+            self.end = n_moves[side] as MoveIndex;
+        }
+    }
+}
+
+/// A part of a lane's search for another lane: the path to a node, whose
+/// open children and moves are the part.
+pub(super) struct Piece {
+    nodes: Vec<Node>,
+    prefix: Prefix<Job>,
+}
+
+/// What the next visit begins with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The job.
+    Start,
+    /// The lookups of the job's root.
+    Root,
+    /// The lookups of a chunk on the side moved.
+    Moved,
+    /// Those of its open children on the other side.
+    Other,
+    /// The path: nothing was looked up.
+    Open,
+}
+
+/// See the module docs.
+pub(super) struct Lane {
+    stage: Stage,
+    /// The current node.
+    depth: usize,
+    /// The lookups made, by child (at the root, by side): the entry and the
+    /// bound by corners.
+    lookups: [(u64, u8); CHUNK],
+    prefix: Prefix<Job>,
+    outcome: Outcome<MoveIndex>,
+    /// (One more than the longest path.)
+    nodes: Box<[Node]>,
+}
+
+impl pool::Lane for Lane {
+    type Rules<'a> = Search<'a>;
+    type Notation = Sequences;
+    type Move = MoveIndex;
+    type Job = Job;
+    type Piece = Piece;
+    const GROUP: usize = 1;
+    type Batch = ();
+
+    fn new() -> Lane {
+        let node = Node::new([Cube::solved(); 2]);
+        Lane {
+            stage: Stage::Open,
+            depth: 0,
+            lookups: [(0, 0); CHUNK],
+            prefix: Prefix::default(),
+            outcome: Outcome::default(),
+            nodes: vec![node; usize::from(MAX_LENGTH) + 2].into(),
+        }
+    }
+
+    fn max_job_len(search: &Search) -> usize {
+        search.max_job_len
+    }
+
+    fn sides(cube: Cube) -> [Cube; 2] {
+        [cube, cube.inverse()]
+    }
+
+    fn turn_other(search: &Search, cube: Cube, mv: MoveIndex) -> Cube {
+        search.sides[0].other[usize::from(mv)].compose(cube)
+    }
+
+    fn moves_after(
+        search: &Search,
+        job: &[MoveIndex],
+        once: bool,
+        mut with: impl FnMut(MoveIndex),
+    ) {
+        let order = search.order(0, once);
+        let state = order.state_after(job);
+        order.after(state).iter().for_each(|&(mv, _)| with(mv));
+    }
+
+    fn keep(_: &SymFilter, _: &[MoveIndex]) -> bool {
+        true
+    }
+
+    /// (The job is searched from the next visit on.)
+    fn start(
+        &mut self,
+        root: [Cube; 2],
+        prefix: &[MoveIndex],
+        target: u8,
+        bounds: Option<[u8; 2]>,
+    ) {
+        self.prefix = Prefix::new(prefix.iter().copied());
+        self.stage = Stage::Start;
+        self.depth = 0;
+        self.nodes[0] = Node::new(root);
+        self.nodes[0].remaining = target.saturating_sub(self.prefix.len());
+        self.outcome.stat = 0;
+        self.outcome.root_bounds = bounds;
+    }
+
+    fn read_lookups((): &mut (), _: &Search) {}
+
+    fn make_lookups((): &mut (), _: &Search) {}
+
+    #[inline(always)]
+    fn visit(&mut self, search: &Search, (): &mut ()) -> Visit {
+        match self.stage {
+            Stage::Moved => {
+                if self.read_moved(search) {
+                    return Visit::Pending;
+                }
+            }
+            Stage::Other => self.read_other(search),
+            Stage::Open => {}
+            Stage::Start | Stage::Root => {
+                if let Some(visit) = self.enter(search) {
+                    return visit;
+                }
+            }
+        }
+        self.step(search)
+    }
+
+    #[inline(always)]
+    fn outcome(&mut self) -> &mut Outcome<MoveIndex> {
+        &mut self.outcome
+    }
+
+    /// Split off part of the search for another lane: half of what is left at
+    /// the first node of the path with any, or all of it if this lane has
+    /// more.
+    fn split(&mut self) -> Option<Piece> {
+        if matches!(self.stage, Stage::Start | Stage::Root) {
+            return None;
+        }
+        // (A chunk that is looked up now stays here.)
+        let is_asked = self.stage != Stage::Open;
+        let depth = self.depth;
+        let open = |i: usize, node: &Node| if i == depth && is_asked { 0 } else { node.open };
+        let i = (0..=depth).find(|&i| {
+            let node = &self.nodes[i];
+            open(i, node) != 0 || node.next < node.end
+        })?;
+        let node = &mut self.nodes[i];
+        let open = open(i, node);
+        let more = i < depth || is_asked;
+        let left = node.end - node.next;
+        if node.remaining < MIN_SPLIT || !more && u32::from(left) + open.count_ones() == 1 {
+            return None;
+        }
+        let mut given = *node;
+        if left > 0 {
+            node.end -= left.div_ceil(2);
+            (given.open, given.next) = (0, node.end);
+        } else {
+            given.open = open;
+            for _ in 0..open.count_ones() / 2 {
+                given.open &= given.open - 1;
+            }
+            node.open &= !given.open;
+        }
+        let mut nodes = self.nodes[..i].to_vec();
+        for node in &mut nodes {
+            (node.open, node.next) = (0, node.end);
+        }
+        nodes.push(given);
+        Some(Piece {
+            nodes,
+            prefix: self.prefix,
+        })
+    }
+
+    fn start_piece(&mut self, piece: &Piece) {
+        self.nodes[..piece.nodes.len()].copy_from_slice(&piece.nodes);
+        self.depth = piece.nodes.len() - 1;
+        self.stage = Stage::Open;
+        self.prefix = piece.prefix;
+        self.outcome.root_bounds = None;
+        self.outcome.stat = 0;
+    }
+}
+
+/// The fewest moves left at a node that is split for another lane.
+const MIN_SPLIT: u8 = 4;
+
+impl Lane {
+    /// A visit to the job's root: how it ends, or `None` if the search of its
+    /// children begins.
+    #[cold]
+    fn enter(&mut self, search: &Search) -> Option<Visit> {
+        let once = self.outcome.once;
+        let root = &mut self.nodes[0];
+        if self.stage == Stage::Start {
+            for &mv in self.prefix.moves::<MoveIndex>() {
+                root.cubes = search.turn(root.cubes, 0, mv);
+            }
+            root.states[0] = search.order(0, once).state_after(self.prefix.moves());
+            if self.outcome.root_bounds.is_none() {
+                self.stage = Stage::Root;
+                for (side, cube) in root.cubes.into_iter().enumerate() {
+                    self.lookups[side] = search.table.index(cube, side);
+                    search.table.prefetch(self.lookups[side].0);
+                }
+                self.outcome.stats.lookups += 2;
+                return Some(Visit::Pending);
+            }
+        }
+        let looked_up = || [0, 1].map(|side| search.table.value(self.lookups[side]));
+        let bounds = self.outcome.root_bounds.unwrap_or_else(looked_up);
+        self.outcome.root_bounds = Some(bounds);
+        self.stage = Stage::Open;
+        if bounds[0].max(bounds[1]) > root.remaining || root.cubes[0].is_solved() {
+            return Some(Visit::Done);
+        }
+        root.bounds = bounds;
+        root.enter(search, once);
+        None
+    }
+
+    /// Look up the next chunk of the current node on the side that it moves.
+    #[inline(always)]
+    fn ask(&mut self, search: &Search) {
+        let node = &mut self.nodes[self.depth];
+        let side = usize::from(node.side);
+        let moves = search
+            .order(side, self.outcome.once)
+            .after(node.states[side]);
+        let moves = &moves[usize::from(node.next)..usize::from(node.end)];
+        let moves = &moves[..moves.len().min(search.chunk)];
+        for (&(mv, _), lookup) in moves.iter().zip(&mut self.lookups) {
+            let cube = node.cubes[side].compose(search.sides[side].moved[usize::from(mv)]);
+            *lookup = search.table.index(cube, side);
+            search.table.prefetch(lookup.0);
+        }
+        node.first = node.next;
+        #[expect(clippy::cast_possible_truncation, reason = "at most `CHUNK`")]
+        let n = moves.len() as MoveIndex;
+        node.next += n;
+        self.outcome.stats.nodes += u64::from(n);
+        self.outcome.stats.lookups += u64::from(n);
+        self.outcome.stat += u64::from(n) * search.weight(node.remaining);
+        self.stage = Stage::Moved;
+    }
+
+    /// Read the bounds of a chunk. True if some of its children are looked up
+    /// on the other side now.
+    #[inline(always)]
+    fn read_moved(&mut self, search: &Search) -> bool {
+        let node = &mut self.nodes[self.depth];
+        let n = usize::from(node.next - node.first);
+        for (bound, &lookup) in node.moved_bounds[..n].iter_mut().zip(&self.lookups) {
+            *bound = search.table.value(lookup);
+        }
+        let bounds = node.moved_bounds;
+        node.keep(search, self.outcome.once, u16::MAX >> (CHUNK - n), &bounds);
+        self.stage = Stage::Open;
+        if node.open == 0 {
+            return false;
+        }
+        let side = usize::from(node.side);
+        let moves = search
+            .order(side, self.outcome.once)
+            .after(node.states[side]);
+        for child in bits(node.open) {
+            let (mv, _) = moves[usize::from(node.first) + child];
+            let cube = search.sides[side].other[usize::from(mv)].compose(node.cubes[1 - side]);
+            self.lookups[child] = search.table.index(cube, 1 - side);
+            search.table.prefetch(self.lookups[child].0);
+        }
+        self.outcome.stats.lookups += u64::from(node.open.count_ones());
+        self.stage = Stage::Other;
+        true
+    }
+
+    /// Read the bounds of the chunk's children on the other side.
+    #[inline(always)]
+    fn read_other(&mut self, search: &Search) {
+        let node = &mut self.nodes[self.depth];
+        for child in bits(node.open) {
+            node.other_bounds[child] = search.table.value(self.lookups[child]);
+        }
+        let bounds = node.other_bounds;
+        node.keep(search, self.outcome.once, node.open, &bounds);
+        self.stage = Stage::Open;
+    }
+
+    /// Go into the next open child of the path and look its first chunk up,
+    /// or else the next chunk of the path, or end the job.
+    #[inline(always)]
+    fn step(&mut self, search: &Search) -> Visit {
+        loop {
+            // (The last node has no moves left: the path ends above it.)
+            let Some([node, child, ..]) = self.nodes.get_mut(self.depth..) else {
+                return Visit::Done;
+            };
+            if node.open == 0 {
+                if node.next < node.end {
+                    self.ask(search);
+                    return Visit::Pending;
+                }
+                if self.depth == 0 {
+                    return Visit::Done;
+                }
+                self.depth -= 1;
+                continue;
+            }
+            let i = (node.open.trailing_zeros() & 15) as usize;
+            node.open &= node.open - 1;
+            let side = usize::from(node.side);
+            let moves = search
+                .order(side, self.outcome.once)
+                .after(node.states[side]);
+            let (mv, state) = moves[usize::from(node.first) + i];
+            child.cubes = search.turn(node.cubes, side, mv);
+            child.states = node.states;
+            child.states[side] = state;
+            child.bounds[side] = node.moved_bounds[i];
+            child.bounds[1 - side] = node.other_bounds[i];
+            child.remaining = node.remaining - 1;
+            (child.mv_side, child.mv) = (node.side, mv);
+            if child.bounds == [0; 2] && child.cubes[0].is_solved() {
+                if child.remaining > 0 {
+                    continue;
+                }
+                self.outcome.solution = self.solution();
+                return Visit::Found;
+            }
+            if child.remaining > 0 {
+                child.enter(search, self.outcome.once);
+                self.depth += 1;
+            }
+        }
+    }
+
+    /// The solution that ends at the node after the current one.
+    #[cold]
+    fn solution(&self) -> Vec<MoveIndex> {
+        let nodes = self.nodes[1..=self.depth + 1].iter();
+        let moves = nodes.map(|node| (usize::from(node.mv_side), node.mv));
+        let [mut solution, ends] = self.prefix.then(moves);
+        solution.extend(ends.iter().rev());
+        solution
+    }
+}
+
+impl Node {
+    /// Keep the children `asked` of the chunk whose bounds allow it, and rule
+    /// out what the others' say (the module docs).
+    #[inline(always)]
+    fn keep(&mut self, search: &Search, once: bool, asked: u16, bounds: &[u8; CHUNK]) {
+        let (mut open, mut far, mut largest) = (0, 0, 0);
+        for (child, &bound) in bounds.iter().enumerate() {
+            let is_asked = asked >> child & 1;
+            open |= (u16::from(bound < self.remaining) & is_asked) << child;
+            far |= (u16::from(bound > self.remaining) & is_asked) << child;
+            largest = largest.max(bound * is_asked.to_le_bytes()[0]);
+        }
+        self.open = open;
+        if search.is_symmetric && largest > self.remaining + 1 {
+            (self.open, self.next) = (0, self.end);
+        } else if search.any_repeat && far != 0 {
+            self.rule_repeats_out(search, once, far);
+        }
+    }
+
+    /// Rule out the moves by the generators of the children `far`.
+    #[inline(always)]
+    fn rule_repeats_out(&mut self, search: &Search, once: bool, far: u16) {
+        let side = usize::from(self.side);
+        let moves = search.order(side, once).after(self.states[side]);
+        let chunk = &moves[usize::from(self.first)..];
+        for child in bits(far) {
+            let last = search.last_repeat[usize::from(chunk[child].0)];
+            let first = search.first_repeat[usize::from(last)];
+            for other in bits(self.open) {
+                if (first..=last).contains(&chunk[other].0) {
+                    self.open &= !(1 << other);
+                }
+            }
+            while self.next < self.end && moves[usize::from(self.next)].0 <= last {
+                self.next += 1;
+            }
+        }
+    }
+}
+
+/// The numbers of the bits of `set`.
+#[inline(always)]
+fn bits(mut set: u16) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let bit = (set.trailing_zeros() & 15) as usize;
+        let more = set != 0;
+        set &= set.wrapping_sub(1);
+        more.then_some(bit)
+    })
+}

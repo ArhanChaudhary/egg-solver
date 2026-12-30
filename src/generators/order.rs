@@ -16,8 +16,9 @@
 //! nothing forbidden in it. (Which side the search moves depends on the moves
 //! before alone.)
 
-use super::set::MoveIndex;
+use super::set::{GeneratorSet, MoveIndex};
 use crate::cubie::CubieCube;
+use crate::metric::Metric;
 use crate::simd::Cube;
 use hashbrown::{HashMap, HashSet};
 
@@ -83,6 +84,25 @@ impl Order {
             best = order;
         }
         best
+    }
+
+    /// The order for a search for every solution: it leaves out a move that
+    /// undoes the last one, and with `generators` (as in `new`) one of the
+    /// same generator. (As far as there are not too many moves to try.)
+    #[must_use]
+    pub fn of_all_paths(cubes: &[Cube], generators: Option<&[usize]>) -> Order {
+        if let Some(generators) = generators {
+            return Order::by_generator(generators);
+        }
+        let mut undone = HashSet::new();
+        if cubes.len() * cubes.len() <= MAX_TRIED {
+            for (a, first) in (0..).zip(cubes) {
+                let pairs = (0..).zip(cubes).map(|(b, next)| (vec![a, b], next));
+                let undoing = pairs.filter(|(_, next)| first.compose(**next).is_solved());
+                undone.extend(undoing.map(|(pair, _)| pair));
+            }
+        }
+        Order::without(cubes.len(), &undone)
     }
 
     /// The order that forbids two moves of a generator in a row.
@@ -181,6 +201,18 @@ impl Order {
         &self.follow[self.first[state] as usize..self.first[state + 1] as usize]
     }
 
+    /// The state after `moves`, which may follow one another. (`START` if
+    /// they may not.)
+    #[must_use]
+    pub fn state_after(&self, moves: &[MoveIndex]) -> State {
+        let next = |state, mv: &MoveIndex| {
+            let follow = self.after(state);
+            let found = follow.binary_search_by_key(mv, |&(mv, _)| mv);
+            found.ok().map(|i| follow[i].1)
+        };
+        moves.iter().try_fold(START, next).unwrap_or(START)
+    }
+
     /// The number of states.
     #[must_use]
     pub fn n_states(&self) -> usize {
@@ -188,11 +220,35 @@ impl Order {
     }
 }
 
+/// What the moves do on one side of a search: that of the cube (0) or that of
+/// its inverse (1).
+pub(crate) struct Side {
+    /// Each move on this side's cube (which it follows).
+    pub(crate) moved: Vec<Cube>,
+    /// Each move seen from the other side: what comes before its cube.
+    pub(crate) other: Vec<Cube>,
+    pub(crate) order: Order,
+}
+
+impl Side {
+    pub(crate) fn both(set: &GeneratorSet) -> [Side; 2] {
+        let moves = set.moves().iter();
+        let cubes: Vec<Cube> = moves.clone().map(|mv| Cube::from_cubie(&mv.cube)).collect();
+        let inverses: Vec<Cube> = cubes.iter().map(|cube| cube.inverse()).collect();
+        let generators: Vec<usize> = moves.map(|mv| mv.generator).collect();
+        let generators = (set.metric() == Metric::Htm).then_some(&generators[..]);
+        let side = |moved: &[Cube], other: &[Cube]| Side {
+            moved: moved.to_vec(),
+            other: other.to_vec(),
+            order: Order::new(moved, generators),
+        };
+        [side(&cubes, &inverses), side(&inverses, &cubes)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generators::set::GeneratorSet;
-    use crate::metric::Metric;
 
     fn cubes_and_order(text: &str, metric: Metric) -> (Vec<Cube>, Order) {
         let set = GeneratorSet::parse(text, metric).unwrap();

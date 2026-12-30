@@ -1,0 +1,446 @@
+//! The search for shortest solutions with generators: IDA* from both ends of
+//! the solution, bounded by a table (`table`), on the threads of `pool`.
+
+use super::lane::{Lane, CHUNK, MAX_JOB_LEN, MAX_LENGTH};
+use super::order::{Order, Side, START};
+use super::set::{GeneratorSet, MoveIndex};
+use super::table::Table;
+use crate::cubie::CubieCube;
+use crate::metric::Metric;
+use crate::parallel::{on_threads, WorkerPanicked};
+use crate::pool::{Output, Rules, Shared, Source};
+use crate::simd::Cube;
+use crate::solutions::{Notation, Options, Solutions};
+use crate::solver::Stats;
+use crate::symstart::SymFilter;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Arc;
+
+/// The most jobs of an iteration.
+const MAX_JOBS: usize = 300_000;
+
+/// What the searches with a set of generators share.
+pub struct Search<'a> {
+    set: &'a GeneratorSet,
+    pub(super) table: &'a Table,
+    pub(super) sides: [Side; 2],
+    /// Of each side, the order in a search for all solutions.
+    all_paths: [Order; 2],
+    /// Whether every move can be undone by one move.
+    pub(super) is_symmetric: bool,
+    /// Whether all repeats of a generator are moves (HTM), and of each move,
+    /// the first and the last one with its generator.
+    pub(super) any_repeat: bool,
+    pub(super) first_repeat: Vec<MoveIndex>,
+    pub(super) last_repeat: Vec<MoveIndex>,
+    /// The most children looked up at once: in HTM fewer, as the first ones
+    /// often rule the others out.
+    pub(super) chunk: usize,
+    pub(super) max_job_len: usize,
+    max_bound: u8,
+    notation: Sequences,
+}
+
+impl<'a> Search<'a> {
+    /// `table` is one for the moves of `set`.
+    #[must_use]
+    pub fn new(set: &'a GeneratorSet, table: &'a Table) -> Search<'a> {
+        let sides = Side::both(set);
+        let any_repeat = set.metric() == Metric::Htm;
+        let generators: Vec<usize> = set.moves().iter().map(|mv| mv.generator).collect();
+        let ends = |of: fn(&[usize], usize) -> usize| {
+            let ends = generators
+                .iter()
+                .map(|&generator| of(&generators, generator));
+            ends.map(|i| MoveIndex::try_from(i).unwrap_or(0)).collect()
+        };
+        Search {
+            all_paths: [0, 1].map(|side| {
+                Order::of_all_paths(&sides[side].moved, any_repeat.then_some(&generators))
+            }),
+            is_symmetric: set.is_symmetric(),
+            any_repeat,
+            first_repeat: ends(|all, one| all.partition_point(|&generator| generator < one)),
+            last_repeat: ends(|all, one| all.partition_point(|&generator| generator <= one) - 1),
+            chunk: if any_repeat { CHUNK / 2 } else { CHUNK },
+            max_job_len: max_job_len(&sides[0].order),
+            max_bound: table.max_value(),
+            notation: Sequences::new(set),
+            set,
+            table,
+            sides,
+        }
+    }
+
+    /// Which moves may follow on `side`, if one path to each position will do
+    /// (`once`) or all are needed.
+    #[inline(always)]
+    pub(super) fn order(&self, side: usize, once: bool) -> &Order {
+        if once {
+            &self.sides[side].order
+        } else {
+            &self.all_paths[side]
+        }
+    }
+
+    /// A cube and its inverse, after move `mv` on `side`.
+    #[inline(always)]
+    pub(super) fn turn(&self, cubes: [Cube; 2], side: usize, mv: MoveIndex) -> [Cube; 2] {
+        let Side { moved, other, .. } = &self.sides[side];
+        let turned = cubes[side].compose(moved[usize::from(mv)]);
+        let opposite = other[usize::from(mv)].compose(cubes[1 - side]);
+        if side == 0 {
+            [turned, opposite]
+        } else {
+            [opposite, turned]
+        }
+    }
+
+    /// What a child of a node with `remaining` moves left adds to its job's
+    /// statistic: twice as much for each move further down the search.
+    #[inline(always)]
+    pub(super) fn weight(&self, remaining: u8) -> u64 {
+        1 << self.max_bound.saturating_sub(remaining).min(24)
+    }
+
+    /// Solve `cubes(i)` for i = 0, 1, ... until it returns None, with
+    /// `threads` threads of `lanes` lanes and at most `max_active` cubes at a
+    /// time. `done` is told of each cube: its index, a shortest solution (None
+    /// if there is none of up to 250 moves), the work done and the seconds
+    /// from its start.
+    ///
+    /// # Errors
+    /// If a thread panicked.
+    pub fn solve(
+        &self,
+        cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+        threads: usize,
+        lanes: usize,
+        max_active: usize,
+        done: &(dyn Fn(usize, Option<Vec<MoveIndex>>, Stats, f64) + Sync),
+    ) -> Result<(), WorkerPanicked> {
+        self.run(cubes, threads, lanes, max_active, |run| {
+            run(Output::One(&mut |i, solution, stats, seconds| {
+                done(i, solution, stats, seconds);
+            }));
+        })
+    }
+
+    /// `solve` for every solution of each cube within the limits of `options`:
+    /// all sequences of moves that come to no position twice (in HTM without
+    /// repeats of one generator in a row).
+    ///
+    /// # Errors
+    /// If a thread panicked.
+    pub fn solve_all(
+        &self,
+        cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+        threads: usize,
+        lanes: usize,
+        max_active: usize,
+        options: &Options,
+        done: &(dyn Fn(usize, Solutions<MoveIndex>, Stats, f64) + Sync),
+    ) -> Result<(), WorkerPanicked> {
+        self.run(cubes, threads, lanes, max_active, |run| {
+            run(Output::All(options, done));
+        })
+    }
+
+    fn run(
+        &self,
+        cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+        threads: usize,
+        lanes: usize,
+        max_active: usize,
+        with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
+    ) -> Result<(), WorkerPanicked> {
+        let shared = Shared::<Lane>::new(max_active, threads);
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let source = Source { cubes, next: &next };
+        on_threads(threads, |_| {
+            with_output(&|output| {
+                shared.run(self, source, lanes, &stop, output);
+            });
+        })?;
+        Ok(())
+    }
+}
+
+/// The length of the longest jobs: those of an iteration are at most
+/// `MAX_JOBS`.
+fn max_job_len(order: &Order) -> usize {
+    let mut states = vec![START];
+    (0..MAX_JOB_LEN)
+        .take_while(|_| {
+            let follow = states.iter().flat_map(|&state| order.after(state));
+            states = follow.map(|&(_, state)| state).take(MAX_JOBS + 1).collect();
+            states.len() <= MAX_JOBS
+        })
+        .count()
+}
+
+impl Rules for Search<'_> {
+    type Notation = Sequences;
+
+    fn notation(&self) -> Sequences {
+        self.notation.clone()
+    }
+
+    fn has_solution(&self, cube: Cube) -> bool {
+        self.set.group().contains(&cube.to_cubie())
+    }
+
+    fn bounds(&self, sides: [Cube; 2]) -> [u8; 2] {
+        [0, 1].map(|side| self.table.bound(sides[side], side))
+    }
+
+    fn max_bound(&self) -> u8 {
+        self.max_bound
+    }
+
+    fn first_target(&self, cube: Cube, bounds: [u8; 2]) -> u8 {
+        let least = bounds[0].max(bounds[1]).max(1);
+        let is_other_parity = u32::from(least) % 2 != cube.to_cubie().corner_parity();
+        least + u8::from(self.set.has_parity() && is_other_parity)
+    }
+
+    fn target_step(&self) -> u8 {
+        1 + u8::from(self.set.has_parity())
+    }
+
+    fn max_target(&self) -> u8 {
+        MAX_LENGTH
+    }
+
+    fn sym_filter(&self, _: [Cube; 2]) -> SymFilter {
+        SymFilter::NONE
+    }
+}
+
+/// Sequences of the moves of a set, as solutions.
+#[derive(Clone)]
+pub struct Sequences {
+    /// What each move does, and in HTM its generator.
+    moves: Arc<[(CubieCube, Option<usize>)]>,
+}
+
+impl Sequences {
+    fn new(set: &GeneratorSet) -> Sequences {
+        let any_repeat = set.metric() == Metric::Htm;
+        let moves = set.moves().iter();
+        Sequences {
+            moves: moves
+                .map(|mv| (mv.cube, any_repeat.then_some(mv.generator)))
+                .collect(),
+        }
+    }
+}
+
+impl Notation for Sequences {
+    type Move = MoveIndex;
+
+    fn max_length(&self) -> u8 {
+        MAX_LENGTH
+    }
+
+    fn length(&self, moves: &[MoveIndex]) -> usize {
+        moves.len()
+    }
+
+    /// (`Search::solve_all` says which ones are solutions.)
+    fn canonical(&self, raw: &[MoveIndex]) -> Option<Vec<MoveIndex>> {
+        let mut positions = vec![CubieCube::SOLVED];
+        let mut last = None;
+        for &mv in raw {
+            let (cube, generator) = self.moves.get(usize::from(mv))?;
+            let position = positions.last()?.compose(cube);
+            if generator.is_some() && *generator == last || positions.contains(&position) {
+                return None;
+            }
+            positions.push(position);
+            last = *generator;
+        }
+        Some(raw.to_vec())
+    }
+
+    fn images(&self, _: &SymFilter, _: &[MoveIndex]) -> Vec<Vec<MoveIndex>> {
+        Vec::new()
+    }
+
+    fn write(&self, moves: &[MoveIndex]) -> Vec<MoveIndex> {
+        moves.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cubie::Rng;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    /// Solve `cubes`, `max_active` at a time.
+    fn solve(
+        search: &Search,
+        cubes: &[CubieCube],
+        threads: usize,
+        max_active: usize,
+    ) -> Vec<Option<Vec<MoveIndex>>> {
+        let found = Mutex::new(vec![None; cubes.len()]);
+        let get = |i: usize| cubes.get(i).copied();
+        let done = |i: usize, solution, _: Stats, _: f64| {
+            let before = found.lock().unwrap()[i].replace(solution);
+            assert_eq!(before, None);
+        };
+        search.solve(&get, threads, 8, max_active, &done).unwrap();
+        let found = found.into_inner().unwrap();
+        found.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// The positions up to `length` moves from solved, with their distances.
+    fn positions(set: &GeneratorSet, length: usize) -> HashMap<CubieCube, usize> {
+        let mut distances = HashMap::from([(CubieCube::SOLVED, 0)]);
+        let mut last = vec![CubieCube::SOLVED];
+        for distance in 1..=length {
+            let undo: Vec<_> = set.moves().iter().map(|mv| mv.cube.inverse()).collect();
+            let next = last
+                .iter()
+                .flat_map(|cube| undo.iter().map(|mv| cube.compose(mv)));
+            let next: HashSet<_> = next.filter(|cube| !distances.contains_key(cube)).collect();
+            distances.extend(next.iter().map(|cube| (*cube, distance)));
+            last = next.into_iter().collect();
+        }
+        distances
+    }
+
+    /// More moves than a chunk has children, also as written (CW).
+    const MANY: &str =
+        "U, D, R, L, F, B, U R, R F, F D, D L, L B, B U, U2 F, D2 B, R2 U, L2 D, F2 R, B2 L";
+
+    /// Solutions of the length that a plain search gives, with weak tables, so
+    /// that the search itself has to find them.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn solutions_are_shortest() {
+        for (text, metric, base, length) in [
+            ("U L, F R B", Metric::Qtm, 1, 11),
+            ("U L, F R B", Metric::Cw, 2, 16),
+            ("U L, F R B", Metric::Htm, 0, 2),
+            ("U, R", Metric::Qtm, 2, 11),
+            ("U, R", Metric::Htm, 1, 8),
+            ("U, D2, R L", Metric::Cw, 2, 12),
+            ("U, D, R2, L2, F2, B2", Metric::Htm, 1, 5),
+            ("R U R' U', F, D2", Metric::Htm, 1, 5),
+            ("U, D, R, L, F, B", Metric::Qtm, 1, 5),
+            (MANY, Metric::Qtm, 1, 4),
+            (MANY, Metric::Cw, 1, 4),
+        ] {
+            let set = GeneratorSet::parse(text, metric).unwrap();
+            let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
+            let search = Search::new(&set, &table);
+            let distances = positions(&set, length);
+            let mut cubes: Vec<_> = distances.iter().map(|(cube, d)| (*cube, *d)).collect();
+            cubes.sort_unstable_by_key(|(_, distance)| std::cmp::Reverse(*distance));
+            let far = cubes.partition_point(|(_, distance)| *distance == length);
+            let step = |n: usize| n.div_ceil(60);
+            let near = cubes[far..].iter().step_by(step(cubes.len() - far));
+            let sample: Vec<_> = cubes[..far].iter().step_by(step(far)).chain(near).collect();
+            let cubes: Vec<_> = sample.iter().map(|(cube, _)| *cube).collect();
+            for (threads, max_active) in [(1, usize::MAX), (4, 1)] {
+                let solutions = solve(&search, &cubes, threads, max_active);
+                for ((cube, distance), solution) in sample.iter().zip(solutions) {
+                    let solution = solution.unwrap();
+                    let end = cube.apply_moves(&set.face_turns(&solution));
+                    assert_eq!(end, Some(CubieCube::SOLVED));
+                    assert_eq!(solution.len(), *distance, "{text} {metric:?}");
+                }
+            }
+        }
+    }
+
+    /// Every solution up to a length, against all sequences of moves.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn all_solutions_are_found() {
+        for (text, metric, base, length) in [
+            ("U L, F R B", Metric::Qtm, 1, 8),
+            ("U L, F R B", Metric::Cw, 1, 10),
+            ("U, D, R2", Metric::Qtm, 2, 6),
+            ("U, D, R2", Metric::Htm, 1, 5),
+            ("R U R' U', F, D2", Metric::Htm, 1, 4),
+            (MANY, Metric::Qtm, 1, 3),
+            (MANY, Metric::Cw, 1, 3),
+        ] {
+            let set = GeneratorSet::parse(text, metric).unwrap();
+            let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
+            let search = Search::new(&set, &table);
+            // (Sequences by the cube that they solve.)
+            let mut all: HashMap<CubieCube, Vec<Vec<MoveIndex>>> = HashMap::new();
+            let mut last = vec![(Vec::new(), CubieCube::SOLVED)];
+            for _ in 0..length {
+                let mut next = Vec::new();
+                for (path, _) in &last {
+                    for mv in 0..set.moves().len() {
+                        let mut path = path.clone();
+                        path.push(MoveIndex::try_from(mv).unwrap());
+                        let Some(path) = search.notation.canonical(&path) else {
+                            continue;
+                        };
+                        let does = |cube: CubieCube, mv: &MoveIndex| {
+                            cube.compose(&set.moves()[usize::from(*mv)].cube)
+                        };
+                        let cube = path.iter().fold(CubieCube::SOLVED, does).inverse();
+                        all.entry(cube).or_default().push(path.clone());
+                        next.push((path, cube));
+                    }
+                }
+                last = next;
+            }
+            let mut cubes: Vec<_> = all.keys().copied().collect();
+            cubes.sort_unstable_by_key(|cube| (all[cube].len(), all[cube][0].clone()));
+            let cubes: Vec<_> = cubes
+                .iter()
+                .rev()
+                .step_by(cubes.len().div_ceil(40))
+                .copied()
+                .collect();
+            let get = |i: usize| cubes.get(i).copied();
+            let options = Options::max_length(u8::try_from(length).unwrap());
+            let count = AtomicUsize::new(0);
+            let done = |i: usize, list: Solutions<MoveIndex>, _: Stats, _: f64| {
+                let mut expected = all[&cubes[i]].clone();
+                expected.sort_unstable_by_key(|path| (path.len(), path.clone()));
+                assert_eq!(list.solutions, expected, "{text} {metric:?}");
+                assert_eq!(list.optimal.map(usize::from), Some(expected[0].len()));
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            search.solve_all(&get, 3, 4, 2, &options, &done).unwrap();
+            assert_eq!(count.into_inner(), cubes.len());
+        }
+    }
+
+    /// Cubes that the generators do not solve are told apart before any
+    /// search, and the solved cube needs none.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn cubes_without_a_search() {
+        let set = GeneratorSet::parse("U, R", Metric::Qtm).unwrap();
+        let table = Table::generate(&set, 0, 1, 2, |_| {}).unwrap();
+        let search = Search::new(&set, &table);
+        let cubes = [
+            CubieCube::random(&mut Rng(1)),
+            CubieCube::SOLVED,
+            set.moves()[0].cube.inverse(),
+        ];
+        let solutions = solve(&search, &cubes, 2, 2);
+        assert_eq!(solutions, [None, Some(vec![]), Some(vec![0])]);
+        let options = Options::all_optimal();
+        let done = |i: usize, list: Solutions<MoveIndex>, _: Stats, _: f64| {
+            let expected: [&[Vec<MoveIndex>]; 3] = [&[], &[vec![]], &[vec![0]]];
+            assert_eq!(list.solutions, expected[i]);
+        };
+        let get = |i: usize| cubes.get(i).copied();
+        search.solve_all(&get, 1, 1, 1, &options, &done).unwrap();
+    }
+}

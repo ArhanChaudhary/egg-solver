@@ -86,6 +86,9 @@ pub(crate) trait Rules: Sync {
 
     fn notation(&self) -> Self::Notation;
 
+    /// Whether `cube` can be solved at all.
+    fn has_solution(&self, cube: Cube) -> bool;
+
     /// Lower bounds on the lengths of the solutions of a search's two sides.
     fn bounds(&self, sides: [Cube; 2]) -> [u8; 2];
 
@@ -107,6 +110,10 @@ impl Rules for Solver<'_> {
 
     fn notation(&self) -> Metric {
         self.metric()
+    }
+
+    fn has_solution(&self, _: Cube) -> bool {
+        true
     }
 
     fn bounds(&self, sides: [Cube; 2]) -> [u8; 2] {
@@ -707,6 +714,17 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
                     Output::All(options, done) => {
                         let list = Collector::solved(self.rules.notation(), options);
                         done(index, list, Stats::default(), 0.0);
+                    }
+                }
+                shared.leave();
+                continue;
+            }
+            if !self.rules.has_solution(cube) {
+                match &mut self.output {
+                    Output::One(done) => done(index, None, Stats::default(), 0.0),
+                    Output::All(options, done) => {
+                        let none = Collector::new(self.rules.notation(), options, SymFilter::NONE);
+                        done(index, none.finish(), Stats::default(), 0.0);
                     }
                 }
                 shared.leave();
