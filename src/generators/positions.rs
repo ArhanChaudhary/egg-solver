@@ -10,7 +10,7 @@ use crate::symstart::SymFilter;
 use hashbrown::hash_map::{Entry, HashMap};
 use std::time::Instant;
 
-/// The largest group whose positions are listed: about 100 MB.
+/// The largest group whose positions are listed: about 200 MB.
 pub const MAX_ORDER: u128 = 2_000_000;
 
 /// See the module docs.
@@ -171,7 +171,17 @@ impl Walk<'_> {
                 return false;
             }
         }
-        for (i, mv) in (0..).zip(self.positions.set.moves()) {
+        let moves = self.positions.set.moves();
+        // (In HTM no generator follows itself.)
+        let last = self
+            .moves
+            .last()
+            .map(|&mv| moves[usize::from(mv)].generator);
+        let last = last.filter(|_| self.positions.set.metric() == Metric::Htm);
+        for (i, mv) in (0..).zip(moves) {
+            if last == Some(mv.generator) {
+                continue;
+            }
             let next = cube.compose(&mv.cube);
             let step = self.positions.positions.get(&key(&next));
             if step.is_none_or(|step| step.length >= left.into()) || self.path.contains(&next) {
@@ -247,6 +257,7 @@ mod tests {
         for (text, metric, options) in [
             ("U2, R2", Metric::Qtm, Options::plus(4)),
             ("U, D2", Metric::Htm, Options::max_length(4)),
+            ("U L", Metric::Htm, Options::plus(5)),
             ("U, D2", Metric::Cw, Options::plus(3).with_max_solutions(5)),
             (
                 "U2, D2, R2, L2, F2, B2",
