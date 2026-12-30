@@ -36,7 +36,7 @@ use clap::{parser::ValueSource, CommandFactory as _, FromArgMatches as _, Parser
 use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{format_moves, CubieCube};
 use egg_solver::generators::positions::{Positions, MAX_ORDER};
-use egg_solver::generators::search::{self, Search};
+use egg_solver::generators::search::{Search, MAX_LENGTH};
 use egg_solver::generators::set::{GeneratorSet, MoveIndex};
 use egg_solver::generators::table::Table;
 use egg_solver::lanes::share::{all_solutions, Pool};
@@ -705,9 +705,9 @@ fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode>
     let set = args.generators()?;
     let set = set.as_ref();
     let path = args.table_path(set)?;
-    let longest = longest(metric, set);
+    let god = god(metric, set);
     if let Some(options) = listing {
-        start_listing(options, metric, longest)?;
+        start_listing(options, metric, god)?;
     }
     let cubes = read_scrambles(args.count.unwrap_or(usize::MAX), |line| {
         args.read_cube(line, set)
@@ -740,7 +740,7 @@ fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode>
         let start = Instant::now();
         if let Some(options) = listing {
             let done = |index: usize, listing: Listing, stats: Stats, seconds: f64| {
-                let ok = listing.ok(longest);
+                let ok = listing.ok(god);
                 let mut text = Vec::new();
                 if !args.json {
                     let _ = listing.write(&mut text, index, stats, seconds, options);
@@ -982,9 +982,9 @@ fn run_fast(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> 
     let set = args.generators()?;
     let set = set.as_ref();
     let path = args.table_path(set)?;
-    let longest = longest(metric, set);
+    let god = god(metric, set);
     if let Some(options) = listing {
-        start_listing(options, metric, longest)?;
+        start_listing(options, metric, god)?;
     }
     let scramble = fast_scramble(args)?;
     let parse = |text: &str| args.read_cube(text, set).map_err(BadInput);
@@ -1020,7 +1020,7 @@ fn run_fast(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> 
         };
         if let Some(options) = listing {
             let done = |i: usize, list: Listing, stats: Stats, seconds: f64| {
-                let found = (!list.unsolved(longest)).then_some(Found::List(list));
+                let found = (!list.unsolved(god)).then_some(Found::List(list));
                 keep(i, found, stats, seconds);
             };
             log::info!("listing, {metric}, {options:?}");
@@ -1039,8 +1039,11 @@ fn run_fast(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> 
         anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
         return Ok(final_status(false));
     };
-    let found = found.with_context(|| {
-        format!("no solution within {longest} moves ({metric}): is the table damaged?")
+    let found = found.with_context(|| match god {
+        Some(god) => format!("no solution within {god} moves ({metric}): is the table damaged?"),
+        None => {
+            format!("no solution within {MAX_LENGTH} moves ({metric}), and searches go no further")
+        }
     })?;
     found.check()?;
     // Match the precision of the plain-text solve output.
@@ -1110,8 +1113,13 @@ impl Args {
                 Ok(None)
             }
             Some(set) if path.is_none() => Err(BadInput(format!(
-                "these generators need a table: make one with `gen --generators \"{}\" --metric \
-                 {} 4 auto TABLE`",
+                "these generators need a table: give {}, made with `gen --generators \"{}\" \
+                 --metric {} 4 auto TABLE`",
+                if self.fast {
+                    "--table TABLE"
+                } else {
+                    "a TABLE"
+                },
                 set.text(),
                 set.metric()
             ))
@@ -1239,16 +1247,17 @@ impl Listing {
         }
     }
 
-    /// Whether a list searched up to the `longest` solutions has none, which
-    /// every cube has (unless the search was stopped).
-    fn unsolved(&self, longest: u8) -> bool {
-        self.optimal.is_none() && self.max_length >= longest && self.stopped.is_none()
+    /// Whether a list searched up to `god` has no solution, which every cube
+    /// has (unless the search was stopped).
+    fn unsolved(&self, god: Option<u8>) -> bool {
+        let is_complete = god.is_some_and(|god| self.max_length >= god) && self.stopped.is_none();
+        self.optimal.is_none() && is_complete
     }
 
     /// Whether the list is right as far as can be checked here: every solution
     /// solves the cube, and there is one if there must be.
-    fn ok(&self, longest: u8) -> bool {
-        self.solutions.iter().all(|solution| solution.ok) && !self.unsolved(longest)
+    fn ok(&self, god: Option<u8>) -> bool {
+        self.solutions.iter().all(|solution| solution.ok) && !self.unsolved(god)
     }
 
     /// The text lines of the list of cube `i` (`OUTPUT_HELP`): `solutions`,
@@ -1334,25 +1343,22 @@ impl Listing {
     }
 }
 
-/// The longest solutions that a search with the generators `set` (none: the
-/// face turns) looks for.
-fn longest(metric: Metric, set: Option<&GeneratorSet>) -> u8 {
-    match set {
-        None => metric.max_target(),
-        Some(_) => search::MAX_LENGTH,
-    }
+/// The most moves that any cube needs, where that is known: of the face turns,
+/// but not of the generators `set`.
+fn god(metric: Metric, set: Option<&GeneratorSet>) -> Option<u8> {
+    set.is_none().then(|| metric.max_target())
 }
 
-/// Before a listing: check its limits against the `longest` solutions
-/// (`--max-length` above them is refused: no search goes further) and let
+/// Before a listing: check its limits against the longest solutions searched
+/// for (`--max-length` above them is refused): `god`, or `MAX_LENGTH`. And let
 /// Ctrl-C stop it (also one while the table loads: the search then stops as it
 /// starts).
-fn start_listing(options: &Options, metric: Metric, longest: u8) -> anyhow::Result<()> {
+fn start_listing(options: &Options, metric: Metric, god: Option<u8>) -> anyhow::Result<()> {
+    let longest = god.unwrap_or(MAX_LENGTH);
     if options.max_length.is_some_and(|n| n > longest) {
-        let why = if longest == metric.max_target() {
-            "no position needs more moves, and searches go no further"
-        } else {
-            "searches go no further"
+        let why = match god {
+            Some(_) => "no position needs more moves, and searches go no further",
+            None => "searches go no further",
         };
         return Err(BadInput(format!(
             "--max-length is at most {longest} ({metric}: {why})"

@@ -1182,6 +1182,14 @@ fn two_generators_table(metric: &str) -> String {
 #[test]
 fn generators() {
     let table = two_generators_table("qtm");
+    // (Large enough for an h0, but no such table.)
+    let stamp = run(GEN, &["stamp", &table, "0", "8"], "");
+    let log = text(&stamp.stderr);
+    assert_eq!(stamp.status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("a table of the generators U L, F R B"),
+        "{log}"
+    );
     let checked = ok(&run(GEN, &["check", &table], ""));
     assert!(
         checked.ends_with("for the generators U L, F R B (qtm)\nok\n"),
@@ -1273,6 +1281,16 @@ fn generators_of_a_small_group() {
     let text = |length: usize, moves: &str| (length, moves.to_string());
     let three_each = ["U2 R2 U2 R2 U2 R2", "R2 U2 R2 U2 R2 U2"].map(|moves| text(6, moves));
     assert_eq!(listed(&lists), [&three_each[..], &[text(1, "U2")]]);
+    // (Lists go up to 250 moves, one solution to any length.)
+    let long = ["--generators", "R U2 D' B D'", "--metric", "ctm"];
+    let output = ok(&run(SOLVE, &long, "R U2 D' B D'\n"));
+    assert!(output.starts_with("solved 0 1259 "), "{output}");
+    let output = ok(&run(
+        SOLVE,
+        &[&long[..], &["--all-optimal"]].concat(),
+        "R U2 D' B D'\n",
+    ));
+    assert!(output.starts_with("solutions 0 0 - 250 "), "{output}");
 }
 
 /// The turns of the six faces as generators are solved as without
@@ -1321,7 +1339,16 @@ fn generators_refused() {
     let solve = |more: &[&str], stdin: &str| run(SOLVE, &[more, &TWO, &qtm].concat(), stdin);
     check_refused(
         &solve(&[], "U\n"),
-        "make one with `gen --generators \"U L, F R B\"",
+        "give a TABLE, made with `gen --generators \"U L, F R B\"",
+    );
+    check_refused(
+        &solve(&["--fast", "U"], ""),
+        "give --table TABLE, made with",
+    );
+    let long = "U L ".repeat(1100) + ", F R B";
+    check_refused(
+        &make(&["--generators", &long]),
+        "too long: a table file has room for",
     );
     check_refused(&solve(&[h0()], "U\n"), "is no table of generators");
     check_refused(
@@ -1781,6 +1808,17 @@ fn solve_list_interrupted() {
     assert!(lists[0].solutions.len() > 10, "what was found is listed");
     // (The second cube was not started: the total is of the first.)
     assert!(total.starts_with("total 1 cubes "), "{total}");
+    // Generators.
+    let two = two_generators_table("htm");
+    let far =
+        "(U L)3 (F R B)7 (U L)20 (F R B)31 (U L)44 (F R B)5 (U L)13 (F R B)17 (U L)8 (F R B)12 \
+               (U L)9 (F R B)25\n";
+    let args = [&[&two[..], "-t", "2", "--plus", "3"], &TWO[..]].concat();
+    let out = interrupt(&args, far, " cubes, at most ");
+    assert_eq!(out.status.code(), Some(130));
+    let (lists, _) = parse_lists(&text(&out.stdout), 1);
+    let line = lists[0].cut.as_deref().expect("no stopped line");
+    assert!(line.starts_with("stopped 0 cancelled "), "{line}");
     // --fast and JSON.
     let fast = ["--fast", "--table", table, "-t", "2", "--json"];
     let args = [&fast[..], &list[..], &["R U F2 D L' B"]].concat();

@@ -473,7 +473,7 @@ fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitC
         ))
         .into());
     }
-    Header::check_length(set)?;
+    Header::check_length(set).map_err(|error| BadInput(error.to_string()))?;
     let base = match args.base {
         Base::Auto => generator_table::best_base(set, k),
         Base::Fixed(base) => base,
@@ -771,6 +771,10 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
     }
     if let Ok(Some(t)) = file::read_trailer(path) {
         anyhow::bail!("{path} already has a trailer: {t:?}");
+    }
+    if let Ok(Some(header)) = Header::read(path) {
+        let generators = header.set.text();
+        anyhow::bail!("{path} already has a trailer: a table of the generators {generators}");
     }
     let progress = spinner(format!("stamping {path}"));
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).

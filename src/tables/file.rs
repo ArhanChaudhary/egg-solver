@@ -184,7 +184,7 @@ pub enum TableError {
     #[error("the table is for the generators {table}, not {asked}")]
     OtherGenerators { table: String, asked: String },
     /// Generators whose text is too long for a table's trailer.
-    #[error("the generators are too long to be written into a table file")]
+    #[error("the generators are too long: a table file has room for about 3900 characters")]
     LongGenerators,
     /// Table generation asked for something out of range.
     #[error("table generation: {0}")]
