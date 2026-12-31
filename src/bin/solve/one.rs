@@ -1,23 +1,27 @@
-//! One cube with all threads: the scramble on the command line, or those typed
-//! at a prompt.
+//! One cube with all threads: the scramble on the command line, or one of a
+//! session.
 
 use crate::engine::{with_engine, Engine, Run, Solution};
 use crate::interrupt::{catch_interrupt, final_status, release_interrupt, INTERRUPTED};
 use crate::listing::{check_listing, god, Listing};
+use crate::watch::{self, excluded, stopped_text, Watching, SEARCHED};
 use crate::{length_text, print_json, Args};
 use anyhow::Context as _;
+use egg_solver::cli::screen::{self, count, paint, time, Look};
 use egg_solver::cli::BadInput;
 use egg_solver::cubie::CubieCube;
 use egg_solver::generators::search::MAX_LENGTH;
 use egg_solver::generators::set::GeneratorSet;
 use egg_solver::metric::Metric;
-use egg_solver::solutions::Options;
+use egg_solver::progress::Watch;
+use egg_solver::solutions::{Options, Stopped};
 use egg_solver::solver::Stats;
 use egg_solver::tables::file::TuneMode;
 use std::io::BufRead;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// The one scramble on stdin (blank lines skipped).
 pub fn only_line() -> anyhow::Result<String> {
@@ -55,6 +59,14 @@ enum FoundReport {
         metric: Metric,
     },
     List(Listing),
+    /// A search for one solution that was stopped.
+    Stopped {
+        solution: Option<String>,
+        stopped: Stopped,
+        /// No solution is as short as this.
+        complete_length: Option<u8>,
+        metric: Metric,
+    },
 }
 
 impl Found {
@@ -86,23 +98,47 @@ impl Found {
         }
     }
 
-    /// Print the text lines (`OUTPUT_HELP`).
-    fn print(&self, metric: Metric, max_solutions: usize) {
+    /// The text lines (`OUTPUT_HELP`).
+    fn text(&self, metric: Metric, max_solutions: usize) -> String {
         match self {
             Found::Solution(solution) => {
-                println!("solution {}", solution.moves);
-                if let Some(turns) = &solution.turns {
-                    println!("turns    {turns}");
-                }
+                let mut lines = vec![format!("solution {}", solution.moves)];
+                lines.extend(
+                    solution
+                        .turns
+                        .iter()
+                        .map(|turns| format!("turns    {turns}")),
+                );
                 let length = length_text(metric, solution.length);
                 let note = match (metric, &solution.turns) {
                     (Metric::Htm, _) => String::new(),
                     (Metric::Cw, Some(_)) => "clockwise-turn metric; ".to_string(),
                     _ => format!("{}; ", metric.long_name()),
                 };
-                println!("length   {length} ({note}optimal, verified)");
+                lines.push(format!("length   {length} ({note}optimal, verified)"));
+                lines.join("\n")
             }
-            Found::List(list) => list.print(max_solutions),
+            Found::List(list) => list.text(max_solutions),
+        }
+    }
+
+    /// The same for a person, followed by `work`.
+    fn pretty(&self, metric: Metric, max_solutions: usize, work: &str) -> String {
+        match self {
+            Found::Solution(solution) => {
+                let moves = match solution.moves.as_str() {
+                    "" => "solved already",
+                    moves => moves,
+                };
+                let mut lines = vec![format!("  {}", paint(Look::Good, moves))];
+                let turns = solution.turns.iter();
+                lines.extend(turns.map(|turns| format!("  in face turns: {turns}")));
+                let length = length_text(metric, solution.length);
+                let length = paint(Look::Strong, &format!("{length}, optimal"));
+                lines.push(format!("  {length} · {work}"));
+                lines.join("\n")
+            }
+            Found::List(list) => format!("{}\n  {work}", list.pretty(max_solutions)),
         }
     }
 }
@@ -126,28 +162,50 @@ struct OneReport<'a> {
     nodes_per_second: f64,
 }
 
+/// What a search took, for a person.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "statistics"
+)]
+pub fn work_text(stats: Stats, seconds: f64) -> String {
+    let mut parts = vec![time(
+        Duration::try_from_secs_f64(seconds).unwrap_or_default(),
+    )];
+    if stats.nodes > 0 {
+        parts.push(format!("{} nodes", count(stats.nodes)));
+    }
+    // (The speed of a short search says little.)
+    if seconds > 0.01 && stats.nodes > 0 {
+        let speed = (stats.nodes as f64 / seconds) as u64;
+        parts.push(format!("{} nodes/s", count(speed)));
+    }
+    parts.join(" · ")
+}
+
 /// Cubes solved one at a time, with all threads on each.
-struct OneCube<'a> {
-    args: &'a Args,
-    set: Option<&'a GeneratorSet>,
-    table: Option<&'a str>,
-    engine: &'a dyn Engine,
-    lanes: usize,
-    listing: Option<&'a Options<'a>>,
+pub struct OneCube<'a> {
+    pub args: &'a Args,
+    pub set: Option<&'a GeneratorSet>,
+    pub table: Option<&'a str>,
+    pub engine: &'a dyn Engine,
+    pub lanes: usize,
+    pub listing: Option<&'a Options<'a>>,
 }
 
 impl OneCube<'_> {
     /// Solve `cube`, of `scramble`, or with `listing` list every solution
     /// within those limits, and print that. Before it, `warmup` is solved.
-    #[expect(clippy::cast_precision_loss, reason = "statistics")]
-    fn run(
+    /// `watched` is told how to see what the search does.
+    pub fn run(
         &self,
         scramble: &str,
         cube: CubieCube,
         warmup: Option<CubieCube>,
+        watched: impl FnOnce(Arc<Mutex<Watching>>),
     ) -> anyhow::Result<()> {
-        let (args, threads) = (self.args, self.args.threads);
-        let metric = args.metric.metric;
+        let metric = self.args.metric.metric;
         let god = god(metric, self.set);
         let cubes: Vec<CubieCube> = warmup.into_iter().chain([cube]).collect();
         let last = cubes.len() - 1;
@@ -160,28 +218,51 @@ impl OneCube<'_> {
             }
         };
         let run = Run {
-            threads,
+            threads: self.args.threads,
             lanes: self.lanes,
             max_active: 1,
+            watch: Watch {
+                stop: &INTERRUPTED,
+                progress: Some(&SEARCHED),
+            },
         };
-        if let Some(options) = self.listing {
+        let search = watch::Search {
+            metric,
+            generators: self.set.is_some(),
+            list: self.listing.is_some(),
+            longest: self.listing.and_then(|options| options.max_length).or(god),
+            plus: self.listing.and_then(|options| options.plus),
+            batch: None,
+            at_once: 1,
+        };
+        let watch = watch::Watch::start(search);
+        watched(watch.watching());
+        let searched = if let Some(options) = self.listing {
             let done = |i: usize, list: Listing, stats: Stats, seconds: f64| {
                 let found = (!list.unsolved(god)).then_some(Found::List(list));
                 keep(i, found, stats, seconds);
             };
             log::info!("listing, {metric}, {options:?}");
-            self.engine.list(&cubes, run, options, &done)?;
+            self.engine.list(&cubes, run, options, &done)
         } else {
             let done = |i: usize, solution: Option<Solution>, stats: Stats, seconds: f64| {
                 keep(i, solution.map(Found::Solution), stats, seconds);
             };
-            self.engine.solve(&cubes, run, &done)?;
-        }
+            self.engine.solve(&cubes, run, &done)
+        };
+        let seconds = watch.end().as_secs_f64();
+        searched?;
         let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
         let Some((found, stats, seconds)) = result else {
-            // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
             anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
-            return Ok(());
+            // (Stopped in the search of the cube, not in that of the warm-up.)
+            let view = Some(SEARCHED.read()).filter(|view| view.cube == last);
+            let view = view.unwrap_or_default();
+            let stats = Stats {
+                nodes: view.nodes,
+                ..Stats::default()
+            };
+            return self.print_stopped(scramble, excluded(&view, &search), stats, seconds);
         };
         let found = found.with_context(|| match god {
             Some(god) => {
@@ -192,37 +273,98 @@ impl OneCube<'_> {
             ),
         })?;
         found.check()?;
-        // Match the precision of the plain-text solve output.
-        let seconds: f64 = format!("{seconds:.6}").parse()?;
-        let ms = seconds * 1000.0;
-        let nodes_per_second = if seconds > 0.0 {
-            stats.nodes as f64 / seconds
+        self.print(scramble, found, stats, seconds)
+    }
+
+    /// Print what was found in `seconds`.
+    #[expect(clippy::cast_precision_loss, reason = "statistics")]
+    fn print(
+        &self,
+        scramble: &str,
+        found: Found,
+        stats: Stats,
+        seconds: f64,
+    ) -> anyhow::Result<()> {
+        let (metric, max_solutions) = (self.args.metric.metric, self.args.max_solutions);
+        if self.args.json {
+            return self.print_json(scramble, found.report(metric), stats, seconds);
+        }
+        if screen::is_pretty() {
+            let work = paint(Look::Faint, &work_text(stats, seconds));
+            screen::print(&found.pretty(metric, max_solutions, &work));
+            return Ok(());
+        }
+        let nodes = stats.nodes as f64 / 1e6;
+        screen::print(&format!(
+            "{}\ntime     {:.3} ms   ({nodes:.1} M nodes, {:.0} M nodes/s)",
+            found.text(metric, max_solutions),
+            seconds * 1000.0,
+            nodes_per_second(stats, seconds) / 1e6
+        ));
+        Ok(())
+    }
+
+    /// Print that the search was stopped after `seconds`, and has shown that no
+    /// solution has at most `excluded` moves.
+    fn print_stopped(
+        &self,
+        scramble: &str,
+        excluded: Option<u8>,
+        stats: Stats,
+        seconds: f64,
+    ) -> anyhow::Result<()> {
+        let metric = self.args.metric.metric;
+        if self.args.json {
+            let report = FoundReport::Stopped {
+                solution: None,
+                stopped: Stopped::Cancelled,
+                complete_length: excluded,
+                metric,
+            };
+            return self.print_json(scramble, report, stats, seconds);
+        }
+        let known = stopped_text(excluded, metric);
+        if screen::is_pretty() {
+            let work = paint(Look::Faint, &work_text(stats, seconds));
+            let stopped = paint(Look::Bad, "stopped");
+            screen::print(&format!("  {stopped}: {known} · {work}"));
         } else {
-            0.0
-        };
-        if args.json {
-            print_json(&OneReport {
-                table: self.table,
-                generators: self.set.map(GeneratorSet::text),
-                threads,
-                lanes: self.lanes,
-                scramble,
-                found: found.report(metric),
-                nodes: stats.nodes,
-                lookups: stats.lookups,
-                seconds,
-                ms,
-                nodes_per_second,
-            })?;
-        } else {
-            found.print(metric, args.max_solutions);
-            println!(
-                "time     {ms:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
-                stats.nodes as f64 / 1e6,
-                nodes_per_second / 1e6
-            );
+            screen::print(&format!("stopped  {known}"));
         }
         Ok(())
+    }
+
+    fn print_json(
+        &self,
+        scramble: &str,
+        found: FoundReport,
+        stats: Stats,
+        seconds: f64,
+    ) -> anyhow::Result<()> {
+        // (As precise as the text.)
+        let seconds: f64 = format!("{seconds:.6}").parse()?;
+        print_json(&OneReport {
+            table: self.table,
+            generators: self.set.map(GeneratorSet::text),
+            threads: self.args.threads,
+            lanes: self.lanes,
+            scramble,
+            found,
+            nodes: stats.nodes,
+            lookups: stats.lookups,
+            seconds,
+            ms: seconds * 1000.0,
+            nodes_per_second: nodes_per_second(stats, seconds),
+        })
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "statistics")]
+fn nodes_per_second(stats: Stats, seconds: f64) -> f64 {
+    if seconds > 0.0 {
+        stats.nodes as f64 / seconds
+    } else {
+        0.0
     }
 }
 
@@ -240,12 +382,11 @@ pub fn run_one(args: &Args, scramble: &str, listing: Option<&Options>) -> anyhow
     let cube = read(scramble)?;
     let table = args.table(set)?;
     let table = table.as_deref();
-    if listing.is_some() {
-        catch_interrupt();
-    }
     if !args.json {
-        print_setting(args, set, table);
-        println!("scramble {scramble}");
+        screen::print(&setting(args, set, table));
+        if !screen::is_pretty() {
+            screen::print(&format!("scramble {scramble}"));
+        }
     }
     with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
         let one = OneCube {
@@ -256,18 +397,32 @@ pub fn run_one(args: &Args, scramble: &str, listing: Option<&Options>) -> anyhow
             lanes,
             listing,
         };
-        one.run(scramble, cube, warmup)
+        if listing.is_some() || screen::is_live() {
+            catch_interrupt();
+        }
+        one.run(scramble, cube, warmup, drop)
     })?;
     Ok(final_status(false))
 }
 
-/// Print what solves one cube.
-fn print_setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) {
-    println!("table    {}", table.unwrap_or("none"));
-    if let Some(set) = set {
-        println!("generators {}", set.text());
+/// What solves one cube.
+pub fn setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) -> String {
+    let threads = args.threads;
+    if !screen::is_pretty() {
+        let mut lines = vec![format!("table    {}", table.unwrap_or("none"))];
+        lines.extend(set.map(|set| format!("generators {}", set.text())));
+        lines.push(format!("threads  {threads} (all on this one cube)"));
+        return lines.join("\n");
     }
-    println!("threads  {} (all on this one cube)", args.threads);
+    let mut parts = Vec::new();
+    parts.extend(set.map(|set| format!("generators {}", set.text())));
+    parts.push(args.metric.metric.long_name().to_string());
+    parts.push(table.map_or_else(|| "no table".to_string(), |table| format!("table {table}")));
+    parts.push(format!(
+        "{threads} thread{}",
+        if threads == 1 { "" } else { "s" }
+    ));
+    paint(Look::Faint, &parts.join(" · "))
 }
 
 /// Ask for scrambles on the terminal, and solve each with all threads.
@@ -278,7 +433,7 @@ pub fn run_prompt(args: &Args, listing: Option<&Options>) -> anyhow::Result<Exit
     let table = args.table(set)?;
     let table = table.as_deref();
     if !args.json {
-        print_setting(args, set, table);
+        screen::print(&setting(args, set, table));
     }
     with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
         let one = OneCube {
@@ -303,14 +458,12 @@ pub fn run_prompt(args: &Args, listing: Option<&Options>) -> anyhow::Result<Exit
             }
             match args.read_cube(&line, set) {
                 Ok(cube) => {
-                    // (Ctrl-C ends a list, but not the prompt after it.)
-                    if listing.is_some() {
-                        catch_interrupt();
-                    }
-                    one.run(line.trim(), cube, None)?;
+                    // (Ctrl-C ends a search, but not the prompt after it.)
+                    catch_interrupt();
+                    one.run(line.trim(), cube, None, drop)?;
                     release_interrupt();
                     if !args.json {
-                        println!();
+                        screen::print("");
                     }
                     left -= 1;
                 }

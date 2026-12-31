@@ -3,13 +3,13 @@
 
 use crate::engine::Solution;
 use crate::{length_mark, length_text, Args};
+use egg_solver::cli::screen::{paint, Look};
 use egg_solver::cli::BadInput;
 use egg_solver::generators::search::MAX_LENGTH;
 use egg_solver::generators::set::GeneratorSet;
 use egg_solver::metric::Metric;
 use egg_solver::solutions::{Options, Solutions, Stopped};
 use egg_solver::solver::Stats;
-use std::io::Write;
 
 /// The number of solutions of a length, in JSON.
 #[derive(serde::Serialize)]
@@ -81,85 +81,119 @@ impl Listing {
 
     /// The text lines of the list of cube `i` (`OUTPUT_HELP`): `solutions`,
     /// `truncated` or `stopped` if it is, and a `solution` line each.
-    pub fn write(
-        &self,
-        out: &mut impl Write,
-        i: usize,
-        stats: Stats,
-        seconds: f64,
-        options: &Options,
-    ) -> std::io::Result<()> {
+    pub fn lines(&self, i: usize, stats: Stats, seconds: f64, options: &Options) -> String {
         let optimal = self
             .optimal
             .map_or_else(|| "-".to_string(), |optimal| optimal.to_string());
-        writeln!(
-            out,
+        let mut lines = vec![format!(
             "solutions {i} {} {optimal} {} {} {seconds:.6}",
             self.count, self.max_length, stats.nodes
-        )?;
+        )];
         let complete = self.complete_length;
         if self.truncated {
-            writeln!(out, "truncated {i} {} {complete}", options.max_solutions)?;
+            lines.push(format!(
+                "truncated {i} {} {complete}",
+                options.max_solutions
+            ));
         }
         if let Some(stopped) = self.stopped {
-            writeln!(out, "stopped {i} {} {complete}", stopped.name())?;
+            lines.push(format!("stopped {i} {} {complete}", stopped.name()));
         }
-        for solution in &self.solutions {
-            writeln!(
-                out,
-                "solution {i} {} {}{}",
-                solution.length,
-                solution.moves,
-                length_mark(self.metric, solution.length)
-            )?;
-        }
-        Ok(())
+        lines.extend(self.solutions.iter().map(|solution| {
+            let Solution { moves, length, .. } = solution;
+            format!(
+                "solution {i} {length} {moves}{}",
+                length_mark(self.metric, *length)
+            )
+        }));
+        lines.join("\n")
     }
 
-    /// Print the text lines of one cube (`OUTPUT_HELP`): the optimal length, how
+    /// The text lines of one cube (`OUTPUT_HELP`): the optimal length, how
     /// many solutions are listed up to which length (and whether there are
     /// more, or the search was stopped), then the solutions under a line per
     /// length.
-    pub fn print(&self, max_solutions: usize) {
-        let metric = self.metric;
-        let limit = length_text(metric, usize::from(self.max_length));
-        let complete = length_text(metric, usize::from(self.complete_length));
+    pub fn text(&self, max_solutions: usize) -> String {
+        let limit = length_text(self.metric, usize::from(self.max_length));
+        let mut lines = vec![
+            format!("optimal  {}", self.optimal_text()),
+            format!(
+                "listed   {} of at most {limit} (verified)",
+                solutions(self.count)
+            ),
+        ];
+        lines.extend(self.cut_text(max_solutions));
+        self.for_each_length(|length, count, moves| {
+            lines.push(format!("{length}: {}", solutions(count)));
+            lines.extend(moves.iter().map(|moves| format!("  {moves}")));
+        });
+        lines.join("\n")
+    }
+
+    /// The same for a person.
+    pub fn pretty(&self, max_solutions: usize) -> String {
+        let mut lines = Vec::new();
+        self.for_each_length(|length, count, moves| {
+            let is_optimal = lines.is_empty() && self.optimal.is_some();
+            let optimal = if is_optimal { ", optimal" } else { "" };
+            let heading = format!("{length}{optimal}: {}", solutions(count));
+            lines.push(format!("  {}", paint(Look::Strong, &heading)));
+            let look = if is_optimal { Look::Good } else { Look::Strong };
+            lines.extend(
+                moves
+                    .iter()
+                    .map(|moves| format!("  {}", paint(look, moves))),
+            );
+        });
+        if self.optimal.is_none() {
+            lines.push(format!(
+                "  the shortest solution has {}",
+                self.optimal_text()
+            ));
+        }
+        let cut = self.cut_text(max_solutions);
+        lines.extend(cut.map(|cut| format!("  {}", paint(Look::Bad, &cut))));
+        lines.join("\n")
+    }
+
+    /// The optimal length. (A stopped search knows less: the lengths it
+    /// completed.)
+    fn optimal_text(&self) -> String {
+        let text = |length: u8| length_text(self.metric, usize::from(length));
         match self.optimal {
-            Some(optimal) => println!("optimal  {}", length_text(metric, usize::from(optimal))),
-            // (A stopped search knows less: the lengths it completed.)
-            None if self.stopped.is_some() => println!("optimal  more than {complete}"),
-            None => println!("optimal  more than {limit}"),
-        }
-        let plural = |count: usize| if count == 1 { "" } else { "s" };
-        println!(
-            "listed   {} solution{} of at most {limit} (verified)",
-            self.count,
-            plural(self.count)
-        );
-        if self.truncated {
-            println!(
-                "truncated: there are more than {max_solutions} (--max-solutions); complete up to {complete}"
-            );
-        }
-        match self.stopped {
-            Some(Stopped::Time) => {
-                println!("stopped: the time limit was reached; complete up to {complete}");
-            }
-            Some(Stopped::Cancelled) => println!("stopped: cancelled; complete up to {complete}"),
-            None => {}
-        }
-        let mut solutions = self.solutions.iter();
-        for &LengthCount { length, count } in &self.by_length {
-            println!(
-                "{}: {count} solution{}",
-                length_text(metric, length),
-                plural(count)
-            );
-            for solution in solutions.by_ref().take(count) {
-                println!("  {}", solution.moves);
-            }
+            Some(optimal) => text(optimal),
+            None if self.stopped.is_some() => format!("more than {}", text(self.complete_length)),
+            None => format!("more than {}", text(self.max_length)),
         }
     }
+
+    /// Why solutions may be missing, if they may.
+    fn cut_text(&self, max_solutions: usize) -> Option<String> {
+        let why = match self.stopped {
+            _ if self.truncated => {
+                format!("truncated: there are more than {max_solutions} (--max-solutions)")
+            }
+            Some(Stopped::Time) => "stopped: the time limit was reached".to_string(),
+            Some(Stopped::Cancelled) => "stopped: cancelled".to_string(),
+            None => return None,
+        };
+        let complete = length_text(self.metric, usize::from(self.complete_length));
+        Some(format!("{why}; complete up to {complete}"))
+    }
+
+    /// Call `tell` with each length, how many solutions have it, and those.
+    fn for_each_length(&self, mut tell: impl FnMut(&str, usize, &[&str])) {
+        let mut solutions = self.solutions.iter();
+        for &LengthCount { length, count } in &self.by_length {
+            let moves = solutions.by_ref().take(count);
+            let moves: Vec<&str> = moves.map(|solution| solution.moves.as_str()).collect();
+            tell(&length_text(self.metric, length), count, &moves);
+        }
+    }
+}
+
+fn solutions(count: usize) -> String {
+    format!("{count} solution{}", if count == 1 { "" } else { "s" })
 }
 
 /// The most moves that any cube needs, where that is known: of the face turns,

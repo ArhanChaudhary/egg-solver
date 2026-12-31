@@ -5,6 +5,7 @@ use crate::listing::Listing;
 use crate::Args;
 use anyhow::Context as _;
 use egg_solver::cli;
+use egg_solver::cli::progress::step;
 use egg_solver::cubie::{format_moves, CubieCube};
 use egg_solver::generators::positions::Positions;
 use egg_solver::generators::search::Search;
@@ -12,11 +13,12 @@ use egg_solver::generators::set::{GeneratorSet, MoveIndex};
 use egg_solver::generators::table::Table;
 use egg_solver::lanes::share::{all_solutions, Pool};
 use egg_solver::metric::Metric;
+use egg_solver::progress::Watch;
 use egg_solver::solutions::{Options, Solutions};
 use egg_solver::solver::{Solver, Stats};
 use egg_solver::tables::file::TuneMode;
 use egg_solver::tables::Cocsep;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// `share::solve_all` with `Pool::run_pinned`: each worker's state and stack
@@ -24,19 +26,18 @@ use std::time::Instant;
 fn solve_all_pinned(
     solver: &Solver,
     cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
-    threads: usize,
-    lanes: usize,
-    max_active: usize,
+    run: Run,
     done: &(dyn Fn(usize, Option<Vec<u8>>, Stats, f64) + Sync),
 ) -> anyhow::Result<()> {
-    let pool = Pool::new(cubes, max_active, threads);
-    let stop = AtomicBool::new(false);
+    let Run { threads, lanes, .. } = run;
+    let Watch { stop, progress } = run.watch;
+    let pool = Pool::new(cubes, run.max_active, threads).with_progress(progress);
     std::thread::scope(|scope| {
         let mut spawned = Vec::with_capacity(threads.max(1));
         let mut result = Ok(());
         for _ in 0..threads.max(1) {
             let thread = std::thread::Builder::new()
-                .spawn_scoped(scope, || pool.run_pinned(solver, lanes, &stop, done));
+                .spawn_scoped(scope, || pool.run_pinned(solver, lanes, stop, done));
             match thread {
                 Ok(thread) => spawned.push(thread),
                 Err(error) => {
@@ -73,12 +74,24 @@ pub struct Solution {
     pub ok: bool,
 }
 
-/// How many threads and lanes solve, and how many cubes at a time.
+/// How many threads and lanes solve, how many cubes at a time, and who watches.
 #[derive(Clone, Copy)]
-pub struct Run {
+pub struct Run<'a> {
     pub threads: usize,
     pub lanes: usize,
     pub max_active: usize,
+    pub watch: Watch<'a>,
+}
+
+impl Run<'_> {
+    /// `options`, watched.
+    fn listing<'a>(&'a self, options: &Options<'a>) -> Options<'a> {
+        Options {
+            cancel: Some(self.watch.stop),
+            progress: self.watch.progress,
+            ..*options
+        }
+    }
 }
 
 /// What finds the solutions: with the face turns, or with generators.
@@ -134,7 +147,7 @@ impl Engine for FaceTurns<'_> {
             let solution = solution.map(|moves| self.solution(cubes.get(i), &moves));
             done(i, solution, stats, seconds);
         };
-        solve_all_pinned(&self.0, &get, run.threads, run.lanes, run.max_active, &done)
+        solve_all_pinned(&self.0, &get, run, &done)
     }
 
     fn list(
@@ -151,13 +164,18 @@ impl Engine for FaceTurns<'_> {
             });
             done(i, list, stats, seconds);
         };
-        let Run {
+        let options = run.listing(options);
+        let Run { threads, lanes, .. } = run;
+        all_solutions(
+            &self.0,
+            &get,
             threads,
             lanes,
-            max_active,
-        } = run;
-        all_solutions(&self.0, &get, threads, lanes, max_active, options, &done)
-            .context("a thread panicked")
+            run.max_active,
+            &options,
+            &done,
+        )
+        .context("a thread panicked")
     }
 }
 
@@ -187,7 +205,8 @@ impl Engine for GeneratorSearch<'_> {
             let solution = solution.map(|moves| generated(self.0.set(), cubes.get(i), &moves));
             done(i, solution, stats, seconds);
         };
-        Search::new(self.0).solve(&get, run.threads, run.lanes, run.max_active, &done)?;
+        let search = Search::new(self.0).watched(run.watch);
+        search.solve(&get, run.threads, run.lanes, run.max_active, &done)?;
         Ok(())
     }
 
@@ -209,12 +228,9 @@ impl Engine for GeneratorSearch<'_> {
                 seconds,
             );
         };
-        let Run {
-            threads,
-            lanes,
-            max_active,
-        } = run;
-        Search::new(self.0).solve_all(&get, threads, lanes, max_active, options, &done)?;
+        let options = run.listing(options);
+        let Run { threads, lanes, .. } = run;
+        Search::new(self.0).solve_all(&get, threads, lanes, run.max_active, &options, &done)?;
         Ok(())
     }
 }
@@ -245,10 +261,11 @@ impl Engine for SmallGroup<'_> {
     fn list(
         &self,
         cubes: &[CubieCube],
-        _run: Run,
+        run: Run,
         options: &Options,
         done: &(dyn Fn(usize, Listing, Stats, f64) + Sync),
     ) -> anyhow::Result<()> {
+        let options = &run.listing(options);
         for (i, cube) in cubes.iter().enumerate() {
             if options.cancelled() {
                 break;
@@ -297,7 +314,9 @@ pub fn with_engine<T>(
             then(&GeneratorSearch(&table), lanes)
         }
         (Some(set), None) => {
+            let shown = step("listing the positions".to_string());
             let positions = Positions::new(set).context("the group is too large")?;
+            drop(shown);
             then(&SmallGroup { set, positions }, 1)
         }
     }

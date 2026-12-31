@@ -1643,10 +1643,9 @@ fn solve_scramble_arguments() {
     );
 }
 
-/// On a terminal `solve` asks for scrambles until the end of the input.
-#[test]
+/// A terminal: our end of it, and the one for a program.
 #[cfg(unix)]
-fn solve_asks_on_a_terminal() {
+fn terminal() -> (std::fs::File, std::os::fd::OwnedFd) {
     use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::ptr::null_mut;
     let (mut ours, mut theirs) = (0, 0);
@@ -1662,8 +1661,79 @@ fn solve_asks_on_a_terminal() {
     };
     assert_eq!(opened, 0);
     // SAFETY: two new descriptors of our own.
-    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-    let mut keyboard = std::fs::File::from(ours);
+    unsafe {
+        (
+            OwnedFd::from_raw_fd(ours).into(),
+            OwnedFd::from_raw_fd(theirs),
+        )
+    }
+}
+
+/// Run `solve` on h0 on a terminal. Each of `keys` is typed once the text before
+/// it was shown (an empty one: SIGINT). Returns what was shown and the exit
+/// status.
+#[cfg(unix)]
+fn solve_on_a_terminal(args: &[&str], keys: &[(&str, &str)]) -> (String, Option<i32>) {
+    use std::io::{Read as _, Write as _};
+    let (mut ours, theirs) = terminal();
+    let mut child = Command::new(SOLVE)
+        .args(["--table", h0(), "-t", "2"])
+        .args(args)
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm")
+        .stdin(theirs.try_clone().unwrap())
+        .stdout(theirs.try_clone().unwrap())
+        .stderr(theirs)
+        .spawn()
+        .unwrap();
+    let mut keys = keys.iter();
+    let mut next = keys.next();
+    let (mut shown, mut seen) = (String::new(), 0);
+    let mut bytes = [0; 4096];
+    // (Reading fails once the program has ended.)
+    while let Ok(read @ 1..) = ours.read(&mut bytes) {
+        shown.push_str(&String::from_utf8_lossy(&bytes[..read]));
+        while let Some((_, typed)) = next.filter(|(text, _)| shown[seen..].contains(text)) {
+            seen = shown.len();
+            if typed.is_empty() {
+                let pid = libc::pid_t::try_from(child.id()).unwrap();
+                // SAFETY: a signal to our own child process.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+            }
+            ours.write_all(typed.as_bytes()).unwrap();
+            next = keys.next();
+        }
+    }
+    assert_eq!(next, None, "{shown}");
+    (shown, child.wait().unwrap().code())
+}
+
+/// A cube that h0 solves in minutes.
+const HARD: &str = "D2 F2 U' L2 B2 U R2 F2 D' B2 U' R' D B' L F' U R2 D' F' L'";
+
+/// On a terminal, the lengths searched, the current one, the time left and the
+/// result are shown, and Ctrl-C ends the search with what is known.
+#[test]
+#[cfg(unix)]
+fn solve_shows_the_search_on_a_terminal() {
+    let (shown, status) = solve_on_a_terminal(&["R U F"], &[]);
+    assert_eq!(status, Some(0), "{shown}");
+    assert!(shown.contains("half-turn metric · table "), "{shown}");
+    assert!(shown.contains("\x1b[1;32mF' U' R'\x1b[0m"), "{shown}");
+    assert!(shown.contains("3 moves, optimal"), "{shown}");
+    let (shown, status) = solve_on_a_terminal(&[HARD], &[("nodes/s · if none, then depth ", "")]);
+    assert_eq!(status, Some(130), "{shown}");
+    for part in ["──", "%  up to ", " left", "stopped"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert!(shown.contains(": no solution of 1"), "{shown}");
+}
+
+/// On a terminal `solve` asks for scrambles until the end of the input.
+#[test]
+#[cfg(unix)]
+fn solve_asks_on_a_terminal() {
+    let (mut keyboard, theirs) = terminal();
     // (4 is Ctrl-D.)
     std::io::Write::write_all(&mut keyboard, b"R U F\nhello\n\nR2\n\x04").unwrap();
     let out = Command::new(SOLVE)

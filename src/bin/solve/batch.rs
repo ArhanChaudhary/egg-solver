@@ -4,20 +4,23 @@
 use crate::engine::{with_engine, Run, Solution};
 use crate::interrupt::{catch_interrupt, final_status, INTERRUPTED};
 use crate::listing::{check_listing, god, Listing};
-use crate::{length_mark, print_json, Args};
+use crate::one::work_text;
+use crate::watch::{self, SEARCHED, SOLVED};
+use crate::{length_mark, length_text, print_json, Args};
 use anyhow::Context as _;
+use egg_solver::cli::screen::{self, paint, time, Look};
 use egg_solver::cli::BadInput;
 use egg_solver::cubie::CubieCube;
 use egg_solver::generators::set::GeneratorSet;
 use egg_solver::metric::Metric;
+use egg_solver::progress::Watch;
 use egg_solver::solutions::Options;
 use egg_solver::solver::Stats;
 use egg_solver::tables::file::TuneMode;
-use std::io::{BufRead, Stdout, Write};
+use std::io::BufRead;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A line of `--json` output.
 #[derive(serde::Serialize)]
@@ -90,7 +93,7 @@ fn read_scrambles(
 /// summary needs.
 struct BatchOutput {
     json: bool,
-    stdout: Mutex<Stdout>,
+    metric: Metric,
     cubes: AtomicUsize,
     nodes: AtomicU64,
     /// Whether a solution was wrong or missing.
@@ -98,33 +101,78 @@ struct BatchOutput {
 }
 
 impl BatchOutput {
-    /// Print the result of cube `i`: `line` with `--json`, else what `text`
-    /// writes, after a `BAD` line if the result is not `ok`.
-    fn cube(
-        &self,
-        i: usize,
-        ok: bool,
-        nodes: u64,
-        line: impl FnOnce() -> Line,
-        text: impl FnOnce(&mut Stdout) -> std::io::Result<()>,
-    ) {
+    /// Print the result of cube `i`: `line` with `--json`, else `text`, after a
+    /// `BAD` line if the result is not `ok`.
+    fn cube(&self, i: usize, ok: bool, nodes: u64, line: &Line, text: &str) {
         self.cubes.fetch_add(1, Ordering::Relaxed);
+        SOLVED.fetch_add(1, Ordering::Relaxed);
         self.nodes.fetch_add(nodes, Ordering::Relaxed);
         if !ok {
             self.bad.store(true, Ordering::Relaxed);
         }
         // (A cube's lines together.)
-        let mut out = self.stdout.lock().unwrap_or_else(PoisonError::into_inner);
         if self.json {
-            let _ = serde_json::to_writer(&mut *out, &line());
-            let _ = writeln!(out);
-        } else {
-            if !ok {
-                let _ = writeln!(out, "BAD {i}");
+            if let Ok(line) = serde_json::to_string(line) {
+                screen::print(&line);
             }
-            let _ = text(&mut out);
+        } else if ok {
+            screen::print(text);
+        } else {
+            screen::print(&format!("BAD {i}\n{text}"));
         }
-        let _ = out.flush();
+    }
+
+    /// Print the solution of cube `index`.
+    fn solved(&self, index: usize, solution: Solution, stats: Stats, seconds: f64) {
+        let (metric, ok) = (self.metric, solution.ok);
+        let Solution { moves, length, .. } = &solution;
+        let text = if screen::is_pretty() {
+            let length = length_text(metric, *length);
+            let time = time(Duration::from_secs_f64(seconds));
+            let moves = paint(Look::Good, moves);
+            format!("{:>4}.  {length:>8}  {time:>10}  {moves}", index + 1)
+        } else {
+            let mark = length_mark(metric, *length);
+            let nodes = stats.nodes;
+            format!("solved {index} {length} {nodes} {seconds:.6} {moves}{mark}")
+        };
+        let line = Line::Solved {
+            index,
+            solution,
+            metric,
+            nodes: stats.nodes,
+            lookups: stats.lookups,
+            seconds,
+            ok,
+        };
+        self.cube(index, ok, stats.nodes, &line, &text);
+    }
+
+    /// Print the solutions of cube `index`, and whether they are `ok`.
+    fn listed(
+        &self,
+        index: usize,
+        listing: Listing,
+        stats: Stats,
+        seconds: f64,
+        ok: bool,
+        options: &Options,
+    ) {
+        let text = if screen::is_pretty() {
+            let heading = format!("{:>4}.  {}", index + 1, work_text(stats, seconds));
+            format!("{heading}\n{}", listing.pretty(options.max_solutions))
+        } else {
+            listing.lines(index, stats, seconds, options)
+        };
+        let line = Line::Solutions {
+            index,
+            listing,
+            nodes: stats.nodes,
+            lookups: stats.lookups,
+            seconds,
+            ok,
+        };
+        self.cube(index, ok, stats.nodes, &line, &text);
     }
 }
 
@@ -141,9 +189,6 @@ pub fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitC
     })?;
     let path = args.table(set)?;
     let path = path.as_deref();
-    if listing.is_some() {
-        catch_interrupt();
-    }
     let concurrency = args.concurrency;
     let mode = TuneMode::of_concurrency(concurrency);
     let max_active = if concurrency == 0 {
@@ -153,7 +198,7 @@ pub fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitC
     };
     let output = BatchOutput {
         json: args.json,
-        stdout: Mutex::new(std::io::stdout()),
+        metric,
         cubes: AtomicUsize::new(0),
         nodes: AtomicU64::new(0),
         bad: AtomicBool::new(false),
@@ -168,52 +213,40 @@ pub fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitC
             threads: args.threads,
             lanes,
             max_active,
+            watch: Watch {
+                stop: &INTERRUPTED,
+                progress: screen::is_live().then_some(&SEARCHED),
+            },
         };
+        if listing.is_some() || screen::is_live() {
+            catch_interrupt();
+        }
+        let shown = watch::Watch::start(watch::Search {
+            metric,
+            generators: set.is_some(),
+            list: listing.is_some(),
+            longest: listing.and_then(|options| options.max_length).or(god),
+            plus: listing.and_then(|options| options.plus),
+            batch: Some(cubes.len()),
+            at_once: max_active.min(cubes.len()),
+        });
         let start = Instant::now();
         if let Some(options) = listing {
-            let done = |index: usize, listing: Listing, stats: Stats, seconds: f64| {
-                let ok = listing.ok(god);
-                let mut text = Vec::new();
-                if !args.json {
-                    let _ = listing.write(&mut text, index, stats, seconds, options);
-                }
-                let line = || Line::Solutions {
-                    index,
-                    listing,
-                    nodes: stats.nodes,
-                    lookups: stats.lookups,
-                    seconds,
-                    ok,
-                };
-                output.cube(index, ok, stats.nodes, line, |out| out.write_all(&text));
+            let done = |i: usize, list: Listing, stats: Stats, seconds: f64| {
+                let ok = list.ok(god);
+                output.listed(i, list, stats, seconds, ok, options);
             };
             engine.list(&cubes, run, options, &done)?;
         } else {
-            let done = |index: usize, solution: Option<Solution>, stats: Stats, seconds: f64| {
+            let done = |i: usize, solution: Option<Solution>, stats: Stats, seconds: f64| {
                 // (No solution, or one that does not solve the cube: BAD.)
-                let solution = solution.unwrap_or_default();
-                let ok = solution.ok;
-                let text = format!(
-                    "solved {index} {} {} {seconds:.6} {}{}",
-                    solution.length,
-                    stats.nodes,
-                    solution.moves,
-                    length_mark(metric, solution.length)
-                );
-                let line = || Line::Solved {
-                    index,
-                    solution,
-                    metric,
-                    nodes: stats.nodes,
-                    lookups: stats.lookups,
-                    seconds,
-                    ok,
-                };
-                output.cube(index, ok, stats.nodes, line, |out| writeln!(out, "{text}"));
+                output.solved(i, solution.unwrap_or_default(), stats, seconds);
             };
             engine.solve(&cubes, run, &done)?;
         }
-        Ok((start.elapsed().as_secs_f64(), lanes))
+        let wall = start.elapsed().as_secs_f64();
+        shown.end();
+        Ok((wall, lanes))
     })?;
     let reported = output.cubes.into_inner();
     // (After Ctrl-C the cubes not started are not reported: the total is
@@ -254,12 +287,23 @@ fn print_total(
             generators: set.map(GeneratorSet::text),
         });
     }
+    if screen::is_pretty() {
+        let is_stopped = INTERRUPTED.load(Ordering::SeqCst);
+        screen::print(&format!(
+            "{cubes} cube{}{} in {}, {} each",
+            if cubes == 1 { "" } else { "s" },
+            if is_stopped { ", then stopped," } else { "" },
+            time(Duration::from_secs_f64(wall)),
+            time(Duration::from_secs_f64(wall_per_cube))
+        ));
+        return Ok(());
+    }
     let metric_note = match metric {
         Metric::Htm => String::new(),
         _ => format!(" metric {metric}"),
     };
-    println!(
+    screen::print(&format!(
         "total {cubes} cubes wall {wall:.6} wall/cube {wall_per_cube:.6} nodes/cube {nodes_per_cube:.0} threads {threads} lanes {lanes} concurrency {concurrency}{metric_note}"
-    );
+    ));
     Ok(())
 }

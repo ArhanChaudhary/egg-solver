@@ -41,11 +41,12 @@ mod engine;
 mod interrupt;
 mod listing;
 mod one;
+mod watch;
 
 use batch::run_batch;
 use clap::{parser::ValueSource, CommandFactory as _, FromArgMatches as _, Parser};
 use egg_solver::cli::tables::{self, Moves};
-use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
+use egg_solver::cli::{self, screen, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{parse_cube, CubeInputError, CubieCube};
 use egg_solver::generators::positions::MAX_ORDER;
 use egg_solver::generators::set::GeneratorSet;
@@ -284,9 +285,9 @@ the object of one SCRAMBLE, \"generators\". For one SCRAMBLE both are printed
 too, and table none (null in JSON) if the generators need none. Face turns are written as if the
 centres never moved: M as R L', whichever way the cube is held then.";
 
-/// Print `value` as one line of JSON (stdout flushes at the newline).
+/// Print `value` as one line of JSON.
 fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string(value)?);
+    screen::print(&serde_json::to_string(value)?);
     Ok(())
 }
 
@@ -324,12 +325,12 @@ fn run(args: &Args, scramble: Option<String>) -> anyhow::Result<ExitCode> {
                 .shm_remove(&tables::existing(table, faces, args.load)?)
         };
     }
+    let is_terminal = std::io::stdin().is_terminal();
     let listing = args.listing();
     let listing = listing.as_ref();
     if let Some(scramble) = scramble {
         return run_one(args, &scramble, listing);
     }
-    let is_terminal = std::io::stdin().is_terminal();
     if args.fast && !is_terminal {
         return run_one(args, &only_line()?, listing);
     }
