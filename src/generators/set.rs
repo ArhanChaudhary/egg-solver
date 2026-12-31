@@ -543,6 +543,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn groups_of_moves() {
         const FACES: &str = "U, D, R, L, F, B";
         let sizes = |text: &str, metric| {
@@ -571,6 +572,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn slice_half_turns() {
         for (text, metric, expected) in [
             ("U, D, R, L, F, B, M, E, S", Metric::Htm, true),
@@ -585,6 +587,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn symmetries_of_sets() {
         const FACES: &str = "U, D, R, L, F, B";
         const IDENTITY: Option<u8> = Some(0);

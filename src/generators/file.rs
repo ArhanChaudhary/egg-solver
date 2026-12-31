@@ -271,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn long_generators_are_refused() {
         let fits = |n: usize| {
             let text = format!("{} , R", "U L ".repeat(n));
