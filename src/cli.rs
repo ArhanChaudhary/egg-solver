@@ -30,8 +30,7 @@ use std::time::Instant;
 /// `--completions`.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct Common {
-    /// Log diagnostics to stderr (table loading and pages, threads, lanes);
-    /// -vv for more. `RUST_LOG` (e.g. `debug`) overrides it.
+    /// Log diagnostics to stderr; -vv for more. `RUST_LOG` overrides it.
     #[arg(short, long, action = clap::ArgAction::Count, global = true, display_order = 101)]
     verbose: u8,
     /// Print a shell completion script.
@@ -90,12 +89,12 @@ impl Common {
 /// `--metric`: how solution lengths are counted.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct MetricArgs {
-    /// What counts as one move: `htm` any turn of a face, `qtm` a quarter turn,
-    /// `atm` turns of two opposite faces together, `stm` any turn of a face or
-    /// a slice, `cw` a clockwise quarter turn, the only moves then.
+    /// What counts as one move: `htm` any face turn, `qtm` a quarter turn,
+    /// `atm` turns of opposite faces together, `stm` any face or slice turn,
+    /// `cw` a clockwise quarter turn (no other moves).
     ///
-    /// A table of the same metric bounds a search best. One of a metric before
-    /// it in this order can be named too: ATM, STM, HTM, QTM, CW.
+    /// Tables of the same metric are the fastest. Tables of an earlier metric
+    /// in the order atm, stm, htm, qtm, cw also work.
     #[arg(
         long,
         value_name = "htm|qtm|atm|stm|cw",
@@ -213,26 +212,40 @@ pub fn generators_cube(
     Ok(cube)
 }
 
-/// The value parser of a count of at least 1 (threads, lanes).
-#[must_use]
-pub fn positive() -> clap::builder::RangedU64ValueParser<usize> {
-    clap::builder::RangedU64ValueParser::new().range(1..)
+/// The value parser of a number.
+///
+/// # Errors
+/// What is wrong with `text`.
+pub fn number<T: TryFrom<u64>>(text: &str) -> Result<T, String> {
+    let number = text.parse::<u64>().map_err(|_| "expected a number")?;
+    T::try_from(number).map_err(|_| "number too large".to_string())
+}
+
+/// The value parser of a number of at least 1 (threads, lanes).
+///
+/// # Errors
+/// What is wrong with `text`.
+pub fn positive<T: TryFrom<u64>>(text: &str) -> Result<T, String> {
+    if text.parse::<u64>().is_ok_and(|number| number > 0) {
+        number(text)
+    } else {
+        Err("expected a number, 1 or more".to_string())
+    }
 }
 
 /// The help heading of the options for loading tables.
-pub const LOADING: &str = "Loading the table";
+pub const LOADING: &str = "Table loading";
 
 /// How a table file is brought into memory.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct LoadArgs {
-    /// How to load the table: `map` the file, `copy` it into memory, attach
-    /// its shared memory (`shm`), or the best of these (`auto`).
+    /// How to load the table: `map` the file, `copy` it into memory, `shm` for
+    /// shared memory, or `auto`.
     ///
-    /// `copy` uses transparent huge pages. `shm` makes the shared memory
-    /// segment from the file first if there is none (Linux; it stays until
-    /// reboot or `solve --shm-remove`, see "Shared memory" in the user guide).
-    /// `auto` is the table's segment if one is there, else `map` on hugetlbfs,
-    /// /dev/shm and other systems than Linux, else `copy`.
+    /// `copy` uses transparent huge pages. `shm` (Linux) creates a shared
+    /// memory segment that stays until reboot or `solve --shm-remove`. `auto`
+    /// attaches to that segment if loaded, else uses `map` on hugetlbfs,
+    /// /dev/shm and systems other than Linux, else `copy`.
     #[arg(
         long,
         value_name = "auto|map|copy|shm",
@@ -243,11 +256,11 @@ pub struct LoadArgs {
         help_heading = LOADING
     )]
     pub load: LoadMode,
-    /// The same as `--load shm` (and overrides it).
+    /// Same as `--load shm`.
     #[arg(long, display_order = 91, help_heading = LOADING)]
     pub shm: bool,
-    /// With `map` and `shm`: read (map) the whole table at start (1), or each
-    /// page on first use (0).
+    /// With `map` and `shm`: read the whole table at start (1) or on demand
+    /// (0).
     #[arg(
         long,
         value_name = "0|1",
@@ -259,8 +272,8 @@ pub struct LoadArgs {
         help_heading = LOADING
     )]
     pub prefault: bool,
-    /// With `shm`: the page sizes a new segment may get, tried largest first
-    /// (1g and 2m pages come from the kernel's hugetlb pool).
+    /// With `shm`: allowed page sizes, tried largest first. 1g and 2m need free
+    /// pages in the hugetlb pool.
     #[arg(
         long,
         value_name = "LIST",
@@ -271,8 +284,7 @@ pub struct LoadArgs {
         help_heading = LOADING
     )]
     pub shm_pages: ShmPages,
-    /// The shared memory segment's key [default: 0x636f (ASCII "co"), then
-    /// the table's k and base, a byte each: 0x636f0709 for h7 base 9].
+    /// Shared memory key [default: from K and base, 0x636f0709 for h7 base 9].
     #[arg(
         long,
         value_name = "KEY",
@@ -297,12 +309,12 @@ fn parse_load_mode(text: &str) -> Result<LoadMode, String> {
 
 /// `--shm-pages`.
 fn parse_shm_pages(text: &str) -> Result<ShmPages, String> {
-    ShmPages::parse(text).ok_or_else(|| "expected a list of 1g, 2m and 4k, e.g. 2m,4k".to_string())
+    ShmPages::parse(text).ok_or_else(|| "expected a list of 1g, 2m, 4k".to_string())
 }
 
 /// `--shm-key`.
 fn parse_shm_key(text: &str) -> Result<u32, String> {
-    shm::parse_key(text).ok_or_else(|| "expected a key other than 0, e.g. 0x636f0709".to_string())
+    shm::parse_key(text).ok_or_else(|| "expected a nonzero number, e.g. 0x636f0709".to_string())
 }
 
 /// `--prefault` (an empty `EGG_SOLVER_PREFAULT` is 1).

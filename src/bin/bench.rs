@@ -325,14 +325,14 @@ fn tune_threads(all: usize) -> Vec<usize> {
     counts
 }
 
-/// Optimal-solve throughput benchmark: solves per second, nodes and
-/// lookups per cube, solution lengths.
+/// Benchmark optimal solving: solves per second, nodes and lookups per cube,
+/// solution lengths.
 #[derive(Parser, Debug)]
 #[command(name = "bench", version, after_long_help = LEGACY_HELP)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Print the result as JSON (one object per result).
+    /// Print JSON, one object per result.
     #[arg(long, global = true, display_order = 100)]
     json: bool,
     #[command(flatten)]
@@ -340,32 +340,28 @@ struct Cli {
 }
 
 const LEGACY_HELP: &str = "\
-The form before subcommands still works (scripts use it):
+Old form, without subcommands:
   bench <table> stream [warmup] [window] [threads] [lanes] [seed] [share[:C]]
   bench <table> <scramble file | random:N:SEED> [count] [threads] [lanes] [share[:C]]
   bench <table> tune [seconds]";
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// An endless stream of uniformly random states (cube i from its own
-    /// seed): solves per second in the window after the warm-up.
+    /// Solve random cubes for a fixed time.
     Stream(StreamArgs),
-    /// Solve a fixed set of cubes, verify every solution: solves per second
-    /// and solve times.
+    /// Solve a fixed set of cubes.
     Batch(BatchArgs),
-    /// Measure the search speed of `solve` over lane counts (a batch and
-    /// one cube at a time; at 1 thread, half the threads and all threads);
-    /// save the best next to the table (`<TABLE>.tune`, the default of
-    /// `solve` and `bench`; for a table on hugetlbfs, which holds no small
-    /// files, `tables/<NAME>.hugemeta.tune` in the build folder).
+    /// Find the fastest number of lanes per thread.
+    ///
+    /// Saved as <TABLE>.tune, the default of `solve` and `bench`. For a table
+    /// on hugetlbfs: tables/<NAME>.hugemeta.tune in the build folder.
     Tune(TuneArgs),
 }
 
 /// The table and how to load it.
 #[derive(Args, Debug)]
 struct TableArgs {
-    /// The table: a file made by `gen`, or a folder to look for one in, or
-    /// make one, as `solve --table` does [default: the folder tables].
+    /// Table file, or folder of tables [default: tables].
     #[arg(env = egg_solver::env::name("EGG_SOLVER_TABLE"))]
     table: Option<String>,
     #[command(flatten)]
@@ -377,30 +373,28 @@ struct TableArgs {
 /// Threads, lanes and the mode of a run.
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Threads.
+    /// Number of threads.
     #[arg(
         short,
         long,
         env = egg_solver::env::name("EGG_SOLVER_THREADS"),
         default_value_t = egg_solver::thread_count(),
-        value_parser = cli::positive(),
+        value_parser = cli::positive::<usize>,
     )]
     threads: usize,
-    /// Interleaved lanes per thread (0: the recursive single-cube solver)
-    /// [default: with --share from `<TABLE>.tune` if `bench tune` made
-    /// one, else 24, or 16 with `--metric cw`; without, a default for the
-    /// table's size].
-    #[arg(short, long)]
+    /// Lanes per thread, 0 for the recursive solver [default: by table size;
+    /// with --share from `bench tune`, else 24, 16 with --metric cw].
+    #[arg(short, long, value_parser = cli::number::<usize>)]
     lanes: Option<usize>,
-    /// The work-sharing mode, with at most C cubes in progress at once
-    /// (`--share` alone: threads * lanes; 1: one cube at a time with all
-    /// threads).
+    /// Share the work between threads, with at most C cubes in progress
+    /// [default C: threads * lanes].
     #[arg(
         long,
         value_name = "C",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "0"
+        default_missing_value = "0",
+        value_parser = cli::number::<usize>
     )]
     share: Option<usize>,
 }
@@ -409,14 +403,14 @@ struct RunArgs {
 struct StreamArgs {
     #[command(flatten)]
     table: TableArgs,
-    /// Seconds of warm-up (not counted).
+    /// Warm-up in seconds, not measured.
     #[arg(long, value_name = "S", default_value_t = 3.0, value_parser = seconds)]
     warmup: f64,
-    /// Seconds counted.
+    /// Measured time in seconds.
     #[arg(long, value_name = "S", default_value_t = 15.0, value_parser = seconds)]
     window: f64,
-    /// Seed of the stream (the same seed gives the same cubes).
-    #[arg(long, default_value_t = 2026)]
+    /// Random seed.
+    #[arg(long, default_value_t = 2026, value_parser = cli::number::<u64>)]
     seed: u64,
     #[command(flatten)]
     run: RunArgs,
@@ -427,12 +421,11 @@ struct StreamArgs {
 struct BatchArgs {
     #[command(flatten)]
     table: TableArgs,
-    /// The cubes: a file of scrambles (one per line), or `random:N:SEED`
-    /// for N uniformly random states.
+    /// File of scrambles, one per line, or random:N:SEED for N random cubes.
     #[arg(value_name = "FILE|random:N:SEED")]
     set: String,
     /// Solve only the first COUNT cubes.
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, value_parser = cli::number::<usize>)]
     count: Option<usize>,
     #[command(flatten)]
     run: RunArgs,
@@ -442,7 +435,7 @@ struct BatchArgs {
 struct TuneArgs {
     #[command(flatten)]
     table: TableArgs,
-    /// Seconds measured per lane count (in two halves).
+    /// Measured time per number of lanes, in seconds.
     #[arg(long, value_name = "S", default_value_t = 4.0, value_parser = seconds)]
     window: f64,
 }

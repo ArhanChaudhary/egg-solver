@@ -78,10 +78,9 @@ core::arch::global_asm!(
 );
 /// Solve Rubik's cubes in the fewest moves.
 ///
-/// SCRAMBLE is solved with all threads. Without one, scrambles are read from
-/// stdin, one per line, or on a terminal asked for (type help there for the
-/// commands). The table that the search needs is made at the first run, in the
-/// folder tables.
+/// Without SCRAMBLE, solves the scrambles on stdin, one per line. On a
+/// terminal, starts the interactive mode. The table needed is generated on the
+/// first run.
 #[derive(Clone, Parser, Debug)]
 #[command(
     name = "solve",
@@ -93,20 +92,19 @@ core::arch::global_asm!(
 )]
 #[expect(clippy::struct_excessive_bools, reason = "options without a value")]
 struct Args {
-    /// The cube to solve: moves such as "R U2 F'", or its 54 stickers.
+    /// Moves such as "R U2 F'", or 54 stickers.
     ///
-    /// Moves are those of faces (`R`), wide moves (`r` or `Rw`) and slices
-    /// (`M`, `E`, `S`), each alone or with `2` or `'`. The stickers are those
-    /// of the faces U, R, F, D, L and B, in any six symbols. If the first
-    /// word is neither, it is the table (as with --table).
+    /// Moves: faces (U, D, R, L, F, B), wide moves (`r` or `Rw`) and slices (M,
+    /// E, S), each with an optional `2` or `'`. Stickers: faces in the order U,
+    /// R, F, D, L, B, in any six symbols. If the first word is neither, it is
+    /// the table (as with --table).
     #[arg(value_name = "SCRAMBLE")]
     words: Vec<String>,
-    /// The table to solve with: a file made by `gen`, or a folder to look for
-    /// one in, or make one [default: the folder tables].
+    /// Table file, or folder of tables [default: tables].
     ///
-    /// In a folder, that is the largest table of the metric or the generators
-    /// that there is memory for. If there is none, one of about 0.5 GiB is
-    /// made there, in seconds. `gen 7` makes a larger one, for faster solves.
+    /// From a folder, the largest table is used that matches the metric or the
+    /// generators and fits in memory. If there is none, one of about 0.5 GiB is
+    /// generated. `gen 7` generates a larger, faster one.
     #[arg(
         long = "table",
         id = "table_flag",
@@ -114,71 +112,65 @@ struct Args {
         env = egg_solver::env::name("EGG_SOLVER_TABLE")
     )]
     table: Option<String>,
-    /// Threads.
+    /// Number of threads.
     #[arg(
         short,
         long,
         env = egg_solver::env::name("EGG_SOLVER_THREADS"),
         default_value_t = egg_solver::thread_count(),
-        value_parser = cli::positive(),
+        value_parser = cli::positive::<usize>,
     )]
     threads: usize,
-    /// Ask for scrambles and commands, after SCRAMBLE if it is given.
+    /// Interactive mode: read scrambles and commands from stdin.
     ///
-    /// A terminal is asked without this if there is no SCRAMBLE. From a file or
-    /// a pipe, stdin is read as if it were typed. `help` lists the commands.
+    /// Default on a terminal without SCRAMBLE. `help` lists the commands.
     #[arg(short, long, conflicts_with_all = ["fast", "warmup", "concurrency"])]
     interactive: bool,
-    /// Print JSON lines: one object per cube, then the total (for one
-    /// SCRAMBLE: one object).
+    /// Print JSON lines: one object per cube, then a total. With SCRAMBLE: one
+    /// object.
     #[arg(long)]
     json: bool,
-    /// Cubes of stdin in progress at once: 0 all of them (the most cubes per
-    /// second), 1 one at a time with all threads (the least time per cube).
-    #[arg(short, long, default_value_t = 0, help_heading = SPEED)]
+    /// Maximum cubes in progress: 0 for no limit (highest throughput), 1 for
+    /// one at a time (lowest latency).
+    #[arg(short, long, default_value_t = 0, value_parser = cli::number::<usize>, help_heading = SPEED)]
     concurrency: usize,
-    /// Solve only the first COUNT scrambles of stdin.
-    #[arg(short = 'n', long, help_heading = SPEED)]
+    /// Solve only the first COUNT scrambles.
+    #[arg(short = 'n', long, value_parser = cli::number::<usize>, help_heading = SPEED)]
     count: Option<usize>,
-    /// Interleaved lanes per thread [default: what `bench tune` found for the
-    /// table, else 24, or 16 with `--metric cw` and 8 with `--generators`].
-    #[arg(short, long, value_parser = cli::positive(), help_heading = SPEED)]
+    /// Lanes per thread [default: from `bench tune`, else 24, 16 with --metric
+    /// cw, 8 with --generators].
+    #[arg(short, long, value_parser = cli::positive::<usize>, help_heading = SPEED)]
     lanes: Option<usize>,
-    /// Read exactly one scramble from stdin, and print it as SCRAMBLE is.
+    /// Read one scramble from stdin and solve it like SCRAMBLE.
     #[arg(long, conflicts_with_all = ["concurrency", "count"], help_heading = SPEED)]
     fast: bool,
-    /// For one scramble: a cube solved before it, to warm up threads, caches
-    /// and TLBs. (The time printed is without it, and without the loading of
-    /// the table.)
+    /// Solve this scramble first, untimed. Requires SCRAMBLE or --fast.
     #[arg(long, value_name = "SCRAMBLE", help_heading = SPEED)]
     warmup: Option<String>,
-    /// List every distinct optimal solution of each cube, not just one (the
-    /// same as --plus 0).
+    /// List all optimal solutions (same as --plus 0).
     #[arg(long, group = "listing", conflicts_with = "plus", help_heading = LISTS)]
     all_optimal: bool,
-    /// List every distinct solution of at most K moves more than an optimal
-    /// one (0: the optimal ones).
-    #[arg(long, value_name = "K", group = "listing", help_heading = LISTS)]
+    /// List all solutions up to K moves longer than optimal.
+    #[arg(long, value_name = "K", value_parser = cli::number::<u8>, group = "listing", help_heading = LISTS)]
     plus: Option<u8>,
-    /// List every distinct solution of at most N moves.
+    /// List all solutions up to N moves.
     ///
-    /// With --plus K: of at most K above optimal and at most N. N is at most
-    /// 20 (with --metric qtm: 26, with cw: 60; with --generators: 250).
-    #[arg(long, value_name = "N", group = "listing", help_heading = LISTS)]
+    /// With --plus, the smaller limit applies. Maximum: 20 with --metric htm,
+    /// atm or stm, 26 with qtm, 60 with cw, 250 with --generators.
+    #[arg(long, value_name = "N", value_parser = cli::number::<u8>, group = "listing", help_heading = LISTS)]
     max_length: Option<u8>,
-    /// List at most M solutions per cube. If a cube has more, its search
-    /// stops and its list is marked truncated.
+    /// Maximum number of solutions per cube. Longer lists are marked truncated.
     #[arg(
         long,
         value_name = "M",
         requires = "listing",
         default_value_t = DEFAULT_MAX_SOLUTIONS,
-        value_parser = cli::positive(),
+        value_parser = cli::positive::<usize>,
         help_heading = LISTS
     )]
     max_solutions: usize,
-    /// Stop a cube's search after SECONDS, and list what was found until then,
-    /// marked as stopped. (So does Ctrl-C, with exit status 130.)
+    /// Time limit per cube. The solutions found so far are listed, marked
+    /// stopped.
     #[arg(
         long,
         value_name = "SECONDS",
@@ -189,20 +181,18 @@ struct Args {
     time_limit: Option<std::time::Duration>,
     #[command(flatten)]
     metric: MetricArgs,
-    /// Solve with moves of your own instead of the face turns: sequences
-    /// separated by commas, such as "U L, F R B" or "r, U, M".
+    /// Custom moves: sequences separated by commas, such as "U L, F R B" or "r,
+    /// U, M".
     ///
-    /// With `--metric qtm` a move is one of these generators or its inverse,
-    /// with `htm` a generator repeated any number of times, in either
-    /// direction, and with `cw` (or `ctm`) a generator as it is written.
-    /// Generators that reach at most 2 million positions need no table.
+    /// One move is, with --metric htm, a generator repeated any number of times
+    /// in either direction; with qtm, a generator or its inverse; with cw, a
+    /// generator as written. No table is needed if the generators reach at most
+    /// 2 million positions.
     #[arg(long, value_name = "LIST", display_order = 1)]
     generators: Option<String>,
     #[command(flatten)]
     load: LoadArgs,
-    /// Load TABLE into its shared memory segment (as `--shm` does, if it is
-    /// not there yet), print the segment and exit: later runs on TABLE
-    /// attach it at once.
+    /// Load TABLE into shared memory and exit. Later runs attach to it.
     #[arg(
         long,
         value_name = "TABLE",
@@ -211,8 +201,7 @@ struct Args {
         help_heading = cli::LOADING
     )]
     shm_load: Option<String>,
-    /// Remove TABLE's shared memory segment (as `ipcrm -M KEY`) and exit: its
-    /// memory is freed once no process has it attached.
+    /// Remove TABLE from shared memory and exit (same as `ipcrm -M KEY`).
     #[arg(
         long,
         value_name = "TABLE",
@@ -225,82 +214,77 @@ struct Args {
     common: Common,
 }
 
-const SPEED: &str = "Many cubes, and speed";
+const SPEED: &str = "Batches and speed";
 
 const LISTS: &str = "All solutions";
 
 const EXAMPLES: &str = "\
 Examples:
   solve \"R U R' U' F2\"                      one cube
-  solve --metric qtm < scrambles.txt          a file of them, one per line
-  solve --generators \"U L, F R B\"            with moves of your own; asks for cubes
-  solve --all-optimal \"R L' F2\"              every optimal solution";
+  solve --metric qtm < scrambles.txt          a file, one scramble per line
+  solve --generators \"U L, F R B\"            custom moves, interactive
+  solve --all-optimal \"R L' F2\"              all optimal solutions";
 
 const OUTPUT_HELP: &str = "\
-On a terminal the results are laid out to be read, and while a cube is solved
-there are lines about the search: each length that is done, how far the current
-one is, and how long it takes at most. Ctrl-C ends the search with what is
-known by then, and exit status 130. NO_COLOR=1 leaves the colours out. In files
-and pipes the output is as follows.
+Terminal output:
+Shows each depth searched, the progress of the current one and an upper bound
+of its time. Ctrl-C stops the search and prints the depths ruled out (exit
+status 130). NO_COLOR=1 disables colors. Files and pipes get the output below.
 
-Output, one line per cube in completion order, then a summary:
+Batch output, one line per cube in completion order, then a total:
   solved <index> <length> <nodes> <seconds> <solution>
   total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> concurrency <c>
-<seconds> is the cube's time from its start to its solution (with -c 1, its
-latency). Every solution is verified: a wrong one is reported as BAD <index>
-and makes the exit status 1. With --metric qtm, atm, stm or cw, <length> is of
-that metric, each solution is followed by it as (<length>q), (<length>a),
-(<length>s) or (<length>c), and the summary ends with metric qtm, atm, stm or
-cw. With --json, the same as JSON lines (\"length\" in the metric):
+<seconds> is the time from the start of the cube to its solution. Every
+solution is verified. A wrong one is reported as BAD <index>, with exit status
+1. With --metric qtm, atm, stm or cw, <length> is in that metric and follows
+the solution as (<length>q), (<length>a), (<length>s) or (<length>c), and the
+total ends with metric qtm, atm, stm or cw. JSON:
   {\"type\":\"solved\",\"index\":..,\"moves\":..,\"length\":..,\"metric\":\"htm\",\"nodes\":..,\"lookups\":..,\"seconds\":..,\"ok\":true}
   {\"type\":\"total\",\"cubes\":..,\"wall\":..,\"wall_per_cube\":..,\"nodes_per_cube\":..,\"threads\":..,\"lanes\":..,\"concurrency\":..,\"metric\":\"htm\"}
 
-For one SCRAMBLE, and with --fast:
+Output for SCRAMBLE and --fast:
   table    <path>
-  threads  <t> (all on this one cube)
+  threads  <t>
   scramble <moves>
   solution <moves>
   length   <n> moves (optimal, verified)
   time     <ms> ms   (<n> M nodes, <rate> M nodes/s)
-(with --metric qtm: length <n>q, atm: <n>a, stm: <n>s, cw: <n>c; with --json one
-object: table, threads, lanes, scramble, solution, length, metric, nodes,
-lookups, seconds, ms, nodes_per_second).
+The length is <n>q with --metric qtm, <n>a with atm, <n>s with stm and <n>c
+with cw. JSON: one object with table, threads, lanes, scramble, solution,
+length, metric, nodes, lookups, seconds, ms, nodes_per_second.
 
-With --all-optimal, --plus K or --max-length N, every distinct solution of
-each cube up to that length (commuting moves in one order, U D not D U; no
-sequence that only adds a loop to a shorter solution), by length:
+Lists (--all-optimal, --plus K, --max-length N), sorted by length. Commuting
+moves are listed in one order only (U D, not D U), and sequences that add a
+loop to a shorter solution are left out:
   solutions <index> <count> <optimal> <max> <nodes> <seconds>
   solution <index> <length> <solution>
   total <cubes> cubes wall <s> ... (as above)
-<count> solutions follow; <max> is the length limit (optimal + K, or N) and
-<optimal> the optimal length (- if the cube has no solution of <max> moves).
-A cube with more than --max-solutions M solutions gets, after its first line,
+<count> is the number of solution lines, <max> the length limit and <optimal>
+the optimal length (- if longer than <max>).
+With more than --max-solutions M solutions, the first line is followed by
   truncated <index> <M> <complete>
-and M solutions: all of at most <complete> moves, some of the longer ones.
-A cube whose search was stopped by --time-limit or by Ctrl-C gets
+and after --time-limit or Ctrl-C by
   stopped <index> <time|cancelled> <complete>
-and the solutions found until then: all of at most <complete> moves, maybe
-some longer ones (<optimal> is - if none was found). After Ctrl-C the cubes
-not started are left out and the exit status is 130; a second Ctrl-C ends
-the program at once.
-With --json: {\"type\":\"solutions\",\"index\":..,\"count\":..,\"optimal\":..,
+Such a list has all solutions up to <complete> moves and possibly some longer
+ones. After Ctrl-C the cubes not started are left out (exit status 130). A
+second Ctrl-C ends the program at once.
+JSON: {\"type\":\"solutions\",\"index\":..,\"count\":..,\"optimal\":..,
 \"max_length\":..,\"truncated\":false,\"stopped\":null,\"complete_length\":..,
 \"metric\":\"htm\",\"by_length\":[{\"length\":..,\"count\":..}],
 \"solutions\":[{\"moves\":..,\"length\":..}],\"nodes\":..,\"lookups\":..,\"seconds\":..,
-\"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\"). For one SCRAMBLE:
-optimal, listed and (if so) truncated or stopped lines, then the solutions
-under a line per length.
+\"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\").
+For SCRAMBLE: optimal, listed and truncated or stopped lines, then the
+solutions grouped by length.
 
-With --metric stm, turns of slices are written M, E and S, and the moves after
-them as the cube is held then: M U for R L' B. JSON and the output for one
-SCRAMBLE also have the face turns, as with --generators.
+With --metric stm, slice turns are written M, E and S, and later moves refer to
+the cube as it is held then: M U for R L' B. JSON and the output for SCRAMBLE
+also have the face turns.
 
-With --generators, solutions are written in the generators, a count and a
-prime meaning repeats and the inverse: (U L)2' (F R B). JSON also has their
-face turns (\"turns\", after \"moves\" or \"solution\") and, in the total or
-the object of one SCRAMBLE, \"generators\". For one SCRAMBLE both are printed
-too, and table none (null in JSON) if the generators need none. Face turns are written as if the
-centres never moved: M as R L', whichever way the cube is held then.";
+With --generators, solutions are written in the generators, with a count for
+repeats and a prime for the inverse: (U L)2' (F R B). JSON and the output for
+SCRAMBLE also have the face turns (\"turns\") and the generators; the table is
+none (null in JSON) if not needed. Face turns are written as if the centers
+never moved: M as R L'.";
 
 /// Print `value` as one line of JSON.
 fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {

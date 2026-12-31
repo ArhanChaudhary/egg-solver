@@ -29,13 +29,12 @@ use egg_solver::tables::Cocsep;
 use std::io::BufRead;
 use std::process::ExitCode;
 
-/// Solve scrambles from stdin, one per line, with the plain recursive
-/// solver (the reference search; `solve` is much faster).
+/// Solve scrambles from stdin, one per line, with the recursive reference
+/// solver. `solve` is much faster.
 #[derive(Parser, Debug)]
 #[command(name = "egg-solver", version)]
 struct Args {
-    /// The table: a file made by `gen`, or a folder to look for one in, or
-    /// make one, as `solve --table` does [default: the folder tables].
+    /// Table file, or folder of tables [default: tables].
     #[arg(env = egg_solver::env::name("EGG_SOLVER_TABLE"))]
     table: Option<String>,
     #[command(flatten)]

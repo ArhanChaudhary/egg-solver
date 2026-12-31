@@ -1474,7 +1474,10 @@ fn generators_refused() {
         "--generators cannot be used with --parts",
     );
     // (Larger tables than those for face turns.)
-    let sizes = [("12", "reach only 12 positions"), ("18", "18 is not in")];
+    let sizes = [
+        ("12", "reach only 12 positions"),
+        ("18", "expected 0..11 (0..17 with --generators)"),
+    ];
     for (k, message) in sizes {
         let args = [k, "auto", &table, "--generators", "U2, R2"];
         check_refused(&run(GEN, &args, ""), message);
@@ -1874,7 +1877,7 @@ fn gen_commands_with_threads_set() {
     let out = scratch_file("never-made");
     check_refused(
         &run_env(GEN, &["0", "6", &out], "", &bad),
-        "expected 1 or more",
+        "expected a number, 1 or more",
     );
 }
 

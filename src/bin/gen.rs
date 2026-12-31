@@ -70,7 +70,7 @@ use std::time::Instant;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// (`gen [K] [BASE] [OUT]`: the same as `gen generate [K] [BASE] [OUT]`.)
+    /// `gen [K] [BASE] [OUT]` is short for `gen generate [K] [BASE] [OUT]`.
     #[command(flatten)]
     generate: GenerateArgs,
     #[command(flatten)]
@@ -79,125 +79,109 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Generate hK into a file (the default command).
+    /// Generate a table (default command).
     Generate(GenerateArgs),
-    /// Add a trailer to a table file made before trailers (in place: the
-    /// trailer goes after the data, which is never written).
+    /// Add a trailer to a table file without one.
     Stamp {
-        /// The table file.
+        /// Table file.
         path: String,
-        /// Its K (0..11).
-        #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
+        /// K of the table (0..11).
+        #[arg(value_parser = at_most::<u32, 11>)]
         k: u32,
-        /// Its base (0..12, of a CW table 0..16).
-        #[arg(value_parser = clap::value_parser!(u8).range(0..=16))]
+        /// Base of the table (0..12, with --metric cw 0..16).
+        #[arg(value_parser = at_most::<u8, 16>)]
         base: u8,
-        /// The metric of its distances (what `gen --metric` was when it was
-        /// made).
+        /// Metric of the table.
         #[arg(long, value_name = "htm|qtm|atm|stm|cw", default_value = "htm")]
         metric: Metric,
     },
-    /// Recompute a table's distribution and checksum and compare them with
-    /// its trailer.
+    /// Verify the distribution and checksum of a table.
     Check {
-        /// The table file.
+        /// Table file.
         path: String,
-        /// Print the result as JSON.
+        /// Print JSON.
         #[arg(long)]
         json: bool,
     },
-    /// hK of the source's base from a table of a larger k (min-collapse).
+    /// Derive a table with a smaller K from a larger one.
     Derive {
-        /// The table file to derive from.
+        /// Source table.
         source: String,
-        /// The K of the new table (at most the source's).
-        #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
+        /// K of the new table, at most that of the source.
+        #[arg(value_parser = at_most::<u32, 11>)]
         k: u32,
-        /// The table file to write.
+        /// Output file.
         out: String,
-        /// Skip the checks of disk space and memory before the run.
+        /// Skip the disk space and memory checks.
         #[arg(long)]
         force: bool,
     },
-    /// Compare table A with table B (of the same base; B's k at least A's,
-    /// collapsed to A's k on the fly).
+    /// Compare two tables with the same base. K of B must be at least K of A.
     Compare {
-        /// A table file.
+        /// First table.
         a: String,
-        /// A table file of the same base and at least A's K.
+        /// Second table.
         b: String,
     },
 }
 
 #[derive(Args, Debug)]
 struct GenerateArgs {
-    /// The size: each K more is twice as large and about twice as fast to
-    /// solve with (4: 0.5 GiB, 7: 3.6 GiB, 8: 7.2 GiB, 11: 58 GiB) [default: a
-    /// table of 0.5 GiB that is made in seconds].
+    /// Table size. K + 1 is twice the size and about twice the speed (4: 0.5
+    /// GiB, 7: 3.6 GiB, 8: 7.2 GiB, 11: 58 GiB) [default: 0.5 GiB].
     ///
-    /// K is 0..11, with `--generators` 0..17.
-    #[arg(value_parser = clap::value_parser!(u32).range(0..=i64::from(generator_table::MAX_K)))]
+    /// 0..11, with --generators 0..17.
+    #[arg(value_parser = parse_k)]
     k: Option<u32>,
-    /// The base of the distances, or `auto` for the best one for K [default:
-    /// auto].
+    /// Base of the distances, or `auto` for the fastest [default: auto].
     ///
-    /// A higher base gives tighter bounds and takes longer to make, but above
-    /// the best one searches get slower. It is 0..12, with `--metric cw` 0..16
-    /// and with `--generators` 0..200, where `auto` is an estimate.
+    /// A higher base takes longer to generate. Above the best base, searches
+    /// get slower. 0..12, with --metric cw 0..16, with --generators 0..200
+    /// (`auto` is an estimate).
     #[arg(value_name = "BASE|auto", value_parser = parse_base)]
     base: Option<Base>,
-    /// The file to write, or a folder: the file gets a name there that says
-    /// what the table is, such as htm-h7-base9 [default: the folder tables].
+    /// Output file or folder [default: tables].
     ///
-    /// The name of a file in a folder is printed on stdout. If the table is
-    /// there already it is not made again.
+    /// In a folder, the file is named after the table, such as htm-h7-base9,
+    /// and its path is printed on stdout. An existing table is not generated
+    /// again.
     out: Option<String>,
-    /// The metric of the distances: `htm` (any face turn is one move),
-    /// `qtm` (the quarter-turn metric: a half turn is two moves) for `solve
-    /// --metric qtm`, `atm` (the axial-turn metric: turns of two opposite
-    /// faces together are one move) for `solve --metric atm`, `stm` (the
-    /// slice-turn metric: any turn of a face or slice is one move) for `solve
-    /// --metric stm`, or `cw` (clockwise quarter turns are the only moves) for `solve --metric cw`.
+    /// Metric to solve in, as in `solve --metric`.
     // (A field, not `cli::MetricArgs` flattened: clap's optional flattened
     // `GenerateArgs` would not see its arguments.)
     #[arg(long, value_name = "htm|qtm|atm|stm|cw", default_value = "htm")]
     metric: Metric,
-    /// Make a table for `solve --generators`, of the number of moves with
-    /// generators of your own: move sequences separated by commas, such as
-    /// "U L, F R B" or "r, U, M". The moves are, with `--metric qtm`, each generator and its
-    /// inverse, with `htm`, each generator repeated any number of times, and
-    /// with `ctm` (or `cw`), each generator as it is written. Of the options
-    /// below only `--threads` and `--force` go with it. The table has 19 MiB x
-    /// 2^K, twice as much if the inverses of the moves are no moves, and as
-    /// many times less as the set has symmetries (48 with all faces alike).
+    /// Custom moves, as in `solve --generators`: sequences separated by commas,
+    /// such as "U L, F R B" or "r, U, M".
+    ///
+    /// Size: 19 MiB x 2^K, doubled if the inverses are not moves, divided by
+    /// the number of symmetries of the set. Cannot be used with --parts, --dfs,
+    /// --codes and derived tables.
     #[arg(long, value_name = "LIST")]
     generators: Option<String>,
-    /// The table's layout: `dense` (only with `--metric atm` and `stm`, up to
-    /// h10), a stronger table of the same size, but for `solve` with these two
-    /// metrics alone, or `min`, which other searches, `derive` and `compare` can read too.
-    /// `auto`: `dense` wherever there is one.
+    /// Table layout: `dense` (faster, only for --metric atm and stm, K 0..10),
+    /// `min` (works with other metrics, `derive` and `compare`) or `auto`
+    /// (`dense` if available).
     #[arg(long, value_name = "auto|dense|min", default_value = "auto", value_parser = parse_codes)]
     codes: ChosenCodes,
-    /// Threads [default: `EGG_SOLVER_THREADS`, else all of the machine].
+    /// Number of threads [default: `EGG_SOLVER_THREADS`, else all].
     // (Clap would take the variable for an argument, which goes with no
     // subcommand.)
-    #[arg(short, long, value_parser = cli::positive())]
+    #[arg(short, long, value_parser = cli::positive::<usize>)]
     threads: Option<usize>,
-    /// Generate N row ranges one after the other (memory: 1/N of the table;
-    /// time: up to N times; depth-first generation only).
-    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Generate in N parts: 1/N of the memory, up to N times the time.
+    /// Depth-first generation only (K 1..10).
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = cli::positive::<u64>)]
     parts: u64,
-    /// Generate h0 by depth-first passes (as h1..h10), not by BFS: a check
-    /// of one generator against the other. (With `--metric cw` and `--codes
-    /// dense` always.)
+    /// Generate K 0 with depth-first passes instead of BFS, to verify the
+    /// generators.
     #[arg(long)]
     dfs: bool,
-    /// Smaller tables to derive in the same run (BFS only: K 0 or 11, and
-    /// not with `--metric cw` or `--codes dense`).
+    /// Smaller tables to derive in the same run. Requires K 0 or 11, not
+    /// --metric cw or --codes dense.
     #[arg(value_name = "K:BASE:PATH", value_parser = parse_derived)]
     derived: Vec<(u32, u8, String)>,
-    /// Skip the checks before the run: room for the files (free space, or
-    /// free huge pages on hugetlbfs) and memory (`MemAvailable`).
+    /// Skip the disk space and memory checks.
     #[arg(long)]
     force: bool,
 }
@@ -207,10 +191,8 @@ impl GenerateArgs {
         let set = egg_solver::env::var("EGG_SOLVER_THREADS").ok();
         match (self.threads, set) {
             (Some(threads), _) => Ok(threads),
-            (None, Some(text)) => match text.parse() {
-                Ok(threads @ 1..) => Ok(threads),
-                _ => Err(BadInput(format!("EGG_SOLVER_THREADS={text}: expected 1 or more")).into()),
-            },
+            (None, Some(text)) => cli::positive(&text)
+                .map_err(|error| BadInput(format!("EGG_SOLVER_THREADS={text}: {error}")).into()),
             (None, None) => Ok(egg_solver::thread_count()),
         }
     }
@@ -240,6 +222,21 @@ const MAX_K: u32 = 11;
 enum Base {
     Auto,
     Fixed(u8),
+}
+
+/// A number of at most `MAX`.
+fn at_most<T: TryFrom<u64>, const MAX: u64>(text: &str) -> Result<T, String> {
+    let number = cli::number(text).ok().filter(|&number| number <= MAX);
+    let number = number.and_then(|number| T::try_from(number).ok());
+    number.ok_or_else(|| format!("expected 0..{MAX}"))
+}
+
+/// `K`.
+fn parse_k(text: &str) -> Result<u32, String> {
+    let k = cli::number(text)
+        .ok()
+        .filter(|&k| k <= generator_table::MAX_K);
+    k.ok_or_else(|| "expected 0..11 (0..17 with --generators)".to_string())
 }
 
 /// `BASE|auto`.
