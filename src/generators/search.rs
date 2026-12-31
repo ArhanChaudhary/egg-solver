@@ -30,7 +30,7 @@ pub struct Search<'a> {
     /// Of each side, the order in a search for all solutions.
     all_paths: [Order; 2],
     /// Whether every move can be undone by one move.
-    pub(super) is_symmetric: bool,
+    pub(super) has_inverses: bool,
     /// Whether all repeats of a generator are moves (HTM), and of each move,
     /// the first and the last one with its generator.
     pub(super) any_repeat: bool,
@@ -64,7 +64,7 @@ impl<'a> Search<'a> {
         let all_paths = [0, 1]
             .map(|side| Order::of_all_paths(&sides[side].moved, any_repeat.then_some(&generators)));
         Search {
-            is_symmetric: set.is_symmetric(),
+            has_inverses: set.has_inverses(),
             any_repeat,
             first_repeat: ends(|all, one| all.partition_point(|&generator| generator < one)),
             last_repeat: ends(|all, one| all.partition_point(|&generator| generator <= one) - 1),

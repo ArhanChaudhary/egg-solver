@@ -1,6 +1,6 @@
 //! What a move sequence does to a cube.
 
-use crate::cubie::{conjugate, symmetries, CubieCube};
+use crate::cubie::{conjugate, symmetries, CubieCube, Symmetry};
 use crate::layers::{face_turns, Grip, Turn};
 
 /// Turns of the faces, and then one of the whole cube.
@@ -54,6 +54,15 @@ impl Effect {
         from_first(&cube.compose(&self.cube), self.grip.inverse())
     }
 
+    /// This as `sym` shows it.
+    #[must_use]
+    pub fn conjugate(&self, sym: &Symmetry) -> Effect {
+        Effect {
+            cube: conjugate(&self.cube, sym),
+            grip: self.grip.conjugate(sym),
+        }
+    }
+
     /// What undoes this.
     #[must_use]
     pub fn inverse(&self) -> Effect {
@@ -86,5 +95,32 @@ mod tests {
             let [first, second] = [first, second].map(Effect::of);
             assert_eq!(second.on(&first.on(&cube)), whole.on(&cube));
         }
+    }
+
+    /// Symmetries of effects: of their turns, of one after another, and of
+    /// cubes that they are applied to.
+    #[test]
+    fn conjugates() {
+        let mut rng = Rng(8);
+        let turns: Vec<Turn> = (0..10).map(|_| rng.below_u8(45)).collect();
+        let cube = CubieCube::random(&mut rng);
+        let [first, second] = [&turns[..4], &turns[4..]].map(Effect::of);
+        for sym in symmetries() {
+            let [a, b] = [first, second].map(|effect| effect.conjugate(sym));
+            assert_eq!(a.then(&b), first.then(&second).conjugate(sym));
+            assert_eq!(a.inverse(), first.inverse().conjugate(sym));
+            let seen = conjugate(&cube, sym);
+            assert_eq!(a.on(&seen), conjugate(&first.on(&cube), sym));
+            for turn in 0..18 {
+                let image = sym.move_map[usize::from(turn)];
+                let image = Effect::of(&[image]);
+                assert_eq!(Effect::of(&[turn]).conjugate(sym), image);
+            }
+        }
+        // (A mirror takes `r` to `l'`: a turn of the whole cube too.)
+        let [r, l] = [6 + 2, 6 + 3].map(|layer| Effect::of(&[3 * layer]));
+        let swaps = |sym: &&Symmetry| [0, 6, 12].map(|mv| sym.move_map[mv]) == [2, 11, 14];
+        let mirror = symmetries().iter().find(swaps).unwrap();
+        assert_eq!(r.conjugate(mirror), l.inverse());
     }
 }

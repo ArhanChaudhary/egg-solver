@@ -584,7 +584,7 @@ impl Node {
             largest = largest.max(bound * is_asked.to_le_bytes()[0]);
         }
         self.open = open;
-        if search.is_symmetric && largest > self.remaining + 1 {
+        if search.has_inverses && largest > self.remaining + 1 {
             (self.open, self.next) = (0, self.end);
         } else if search.any_repeat && far != 0 {
             self.rule_repeats_out(search, once, far);

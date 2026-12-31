@@ -13,7 +13,7 @@
 use super::effect::{from_first, Effect};
 use super::group::Solvable;
 use super::word::{repeated, Word, WordError};
-use crate::cubie::{format_moves, CubieCube};
+use crate::cubie::{format_moves, symmetries, CubieCube};
 use crate::layers::{face_turns, layer, Grip};
 use crate::metric::Metric;
 use std::collections::HashSet;
@@ -97,6 +97,18 @@ pub struct Move {
     /// How often. (Negative: its inverse as often.)
     pub power: i32,
     pub effect: Effect,
+}
+
+/// The symmetries of a set of generators, by their numbers in
+/// `cubie::symmetries`: a cube and what it is seen as through one of them are
+/// equally far from solved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symmetries {
+    /// Those that take the moves to one another, the identity first.
+    pub same: Vec<u8>,
+    /// The first one that takes the moves to what undoes them: the identity if
+    /// every move can be undone by one, or none.
+    pub undoing: Option<u8>,
 }
 
 /// A set of generators with its moves in a metric.
@@ -235,9 +247,30 @@ impl GeneratorSet {
 
     /// Whether every move can be undone by one move.
     #[must_use]
-    pub fn is_symmetric(&self) -> bool {
+    pub fn has_inverses(&self) -> bool {
         let effects = self.effects();
         effects.iter().all(|mv| effects.contains(&mv.inverse()))
+    }
+
+    /// See `Symmetries`.
+    #[must_use]
+    pub fn symmetries(&self) -> Symmetries {
+        let effects = self.effects();
+        let takes_them_to = |undone: bool| {
+            let effects = &effects;
+            (0..).zip(symmetries()).filter_map(move |(i, sym)| {
+                let mut images = effects.iter().map(|mv| mv.conjugate(sym));
+                let is_one = images.all(|image| {
+                    let image = if undone { image.inverse() } else { image };
+                    effects.contains(&image)
+                });
+                is_one.then_some(i)
+            })
+        };
+        Symmetries {
+            same: takes_them_to(false).collect(),
+            undoing: takes_them_to(true).next(),
+        }
     }
 
     /// Whether every move is an odd permutation of the corners, so that the
@@ -430,13 +463,43 @@ mod tests {
             assert!(texts.iter().any(|text| text == expected), "{expected}");
         }
         for set in [&qtm, &htm] {
-            assert!(set.is_symmetric());
+            assert!(set.has_inverses());
         }
-        assert!(!set(text, Metric::Cw).is_symmetric());
+        assert!(!set(text, Metric::Cw).has_inverses());
         assert_eq!(
             GeneratorSet::parse(text, Metric::Atm).unwrap_err(),
             SetError::Metric(Metric::Atm)
         );
+    }
+
+    #[test]
+    fn symmetries_of_sets() {
+        const FACES: &str = "U, D, R, L, F, B";
+        const IDENTITY: Option<u8> = Some(0);
+        for (text, metric, count, undoing) in [
+            (FACES, Metric::Htm, 48, IDENTITY),
+            ("U, D, R, L, F, B, M, E, S", Metric::Htm, 48, IDENTITY),
+            (FACES, Metric::Cw, 24, Some(1)),
+            ("U, R, F", Metric::Qtm, 6, IDENTITY),
+            ("U, R", Metric::Htm, 4, IDENTITY),
+            ("U2, D2, R, L, F, B", Metric::Htm, 16, IDENTITY),
+            // (The mirror that swaps U and R takes `U R` to `R' U'`, its undoing.)
+            ("U R", Metric::Qtm, 2, IDENTITY),
+            ("U R2", Metric::Qtm, 1, IDENTITY),
+            ("U L, F R B", Metric::Cw, 1, None),
+            // (The half turn that swaps U and R takes `U R'` to `R U'`, its undoing.)
+            ("U R'", Metric::Cw, 1, Some(1)),
+            ("r, u", Metric::Qtm, 4, IDENTITY),
+            ("r U", Metric::Cw, 1, None),
+        ] {
+            let Symmetries {
+                same,
+                undoing: found,
+            } = set(text, metric).symmetries();
+            assert_eq!((same.len(), same[0]), (count, 0), "{text} {metric:?}");
+            let kind = |found: Option<u8>| found.map(|sym| sym > 0);
+            assert_eq!(kind(found), kind(undoing), "{text} {metric:?}");
+        }
     }
 
     /// Every move does what its text and its face turns say.

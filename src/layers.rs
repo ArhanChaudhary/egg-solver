@@ -7,7 +7,7 @@
 //! faces and one of the whole cube. The moves after it are made with the cube
 //! held another way: a `Grip`.
 
-use crate::cubie::{symmetries, FACE_NAMES};
+use crate::cubie::{symmetries, Symmetry, FACE_NAMES};
 use std::sync::LazyLock;
 
 /// The names of the slices, and the faces that they turn with.
@@ -113,6 +113,17 @@ impl Grip {
             inverse.0[usize::from(face)] = at;
         }
         inverse
+    }
+
+    /// This one as `sym` shows it.
+    #[must_use]
+    pub fn conjugate(self, sym: &Symmetry) -> Grip {
+        let image = |face: u8| sym.move_map[usize::from(3 * face)] / 3;
+        let mut conjugate = self;
+        for (at, face) in (0..).zip(self.0) {
+            conjugate.0[usize::from(image(at))] = image(face);
+        }
+        conjugate
     }
 
     /// The turn of a face, as it is called with the cube held as at first.

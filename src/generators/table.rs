@@ -60,7 +60,7 @@ pub fn table_bytes(set: &GeneratorSet, k: u32) -> u64 {
 
 /// The halves of the tables of `set`.
 fn halves(set: &GeneratorSet) -> usize {
-    if set.is_symmetric() {
+    if set.has_inverses() {
         1
     } else {
         2
