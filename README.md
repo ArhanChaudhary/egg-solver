@@ -31,55 +31,55 @@ Requires Rust and Cargo. The release build targets the CPU it is built on.
 
 ```sh
 cargo build --release --locked
-mkdir -p tables
-target/release/gen 0 auto tables/h0
-# Optionally tune the lanes per thread for your machine
-target/release/bench tables/h0 tune
-printf '%s\n' "R U R' U' F2" | target/release/solve --table tables/h0
+target/release/solve "R U R' U' F2"
 ```
 
-h0 is suitable for short examples. For arbitrary states, generate the largest
-table that fits comfortably in RAM: h7 = 3.6 GiB, h8 = 7.3 GiB,
-h10 = 29 GiB, h11 = 58 GiB. For example: `gen 7 auto tables/h7`.
+The first run makes the table that the search needs, about half a GiB, in the
+folder `tables`: 4 to 20 seconds on an Apple M2. Later runs find it there.
 
 ```sh
-# One cube, all selected threads:
-target/release/solve --fast --table tables/h7 "R U R' U' F2"
-# Batch: one scramble per line:
-target/release/solve --table tables/h7 < scrambles.txt
-# Check a table:
-target/release/gen check tables/h7
+# Many cubes, one scramble per line:
+target/release/solve < scrambles.txt
+# On a terminal, without a scramble: asks for them
+target/release/solve
+# A larger table, for faster solves:
+target/release/gen 7
 ```
 
-`-t N` selects threads; `-c 1` processes stdin one cube at a time;
-`--json` emits JSON. `--fast` requires `--table` and one scramble from
-arguments or stdin. Empty input is an error. `--warmup SCRAMBLE` is optional.
-A cube can also be given as its 54 stickers (faces U R F D L B, as the web
-page shows a random cube) instead of a scramble.
+A random cube takes about a second on that laptop with the first table, and
+about half as long with each size up. Make the largest one that fits
+comfortably in RAM: `gen 7` = 3.6 GiB, `gen 8` = 7.3 GiB, `gen 10` = 29 GiB,
+`gen 11` = 58 GiB. `solve` uses the largest one of the folder that there is
+memory for. File names say what a table is: `htm-h7-base9`,
+`cw-UL_FRB-k4-base26`.
+
+`--table` names a file or another folder, and so does the last argument of
+`gen`: `gen 7 auto /data/tables`. `-t N` selects threads, `-c 1` solves the
+cubes of stdin one at a time, and `--json` prints JSON. A cube can also be
+given as its 54 stickers (faces U R F D L B, as the web page shows a random
+cube) instead of a scramble. `gen check FILE` checks a table, and `bench tune
+FILE` finds the best number of lanes per thread for your machine.
 
 `--metric qtm` solves in the quarter-turn metric, where a half turn counts as
-two moves. It works with an HTM table; a QTM table (`gen 7 auto tables/h7q
---metric qtm`) gives it tighter bounds. See the
+two moves. See the
 [user guide](docs/reference/USER_GUIDE.md#quarter-turn-metric).
 
 `--metric atm` solves in the axial-turn metric, where turns of two opposite
-faces together (`U D'`, `R2 L`) count as one move. It needs a table of its
-own (`gen 7 auto tables/h7a --metric atm`). See the
+faces together (`U D'`, `R2 L`) count as one move. See the
 [user guide](docs/reference/USER_GUIDE.md#axial-turn-metric).
 
 `--metric stm` solves in the slice-turn metric, where turns of the slices
-(`M`, `E`, `S`) are moves too, and writes solutions with them. It needs a
-table of its own (`gen 7 auto tables/h7s --metric stm`). See the
+(`M`, `E`, `S`) are moves too, and writes solutions with them. See the
 [user guide](docs/reference/USER_GUIDE.md#slice-turn-metric).
 
 `--metric cw` solves with clockwise quarter turns only: `U'` is `U U U`,
-three moves. It works with an HTM or QTM table, and best with one of its own
-(`gen 7 auto tables/h7c --metric cw`). See the
+three moves. See the
 [user guide](docs/reference/USER_GUIDE.md#clockwise-turns-only).
 
 `--generators "U L, F R B"` solves with move sequences of your own as the
-moves, on a table made for them:
-`gen 7 auto tables/two --generators "U L, F R B" --metric qtm`.
+moves. Each metric and each set of generators has tables of its own, which
+`solve` makes as it does the first one; for a larger one, give `gen` the same
+options: `gen 7 --generators "U L, F R B" --metric qtm`.
 With `--metric qtm` a move is a generator or its inverse, with `htm` any number
 of repeats of one, and with `ctm` a generator as it is written. A random cube
 can take minutes or longer with these two. Slices and wide moves can be

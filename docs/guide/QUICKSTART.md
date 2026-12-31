@@ -8,27 +8,26 @@ Run these commands from a source checkout containing `Cargo.toml`. Rust and Carg
 
 ```sh
 cargo build --release --locked
-mkdir -p tables
-target/release/gen 0 auto tables/h0 -t 2
-target/release/solve --fast --table tables/h0 -t 2 "R U R' U' F2"
+target/release/solve "R U R' U' F2"
 ```
 
-h0 contains about 29 MiB of pruning data and keeps this example small. A possible shortest solution is `F2 U R U' R'`; a different shortest sequence is also valid. The solver verifies the returned moves.
+The first run makes the table that the search needs, about half a GiB, in the folder `tables`: 4 to 20 seconds on an Apple M2. Later runs find it there. A possible shortest solution is `F2 U R U' R'`; a different shortest sequence is also valid. The solver verifies the returned moves.
+
+Without a scramble, `solve` on a terminal asks for them, one after the other, until Ctrl-D.
 
 ## Arbitrary states and batches
 
-Choose a [larger table that fits in RAM](OVERVIEW.md#tables-and-memory) for arbitrary random states. Generate it once, then reuse it:
+Make a [larger table that fits in RAM](OVERVIEW.md#tables-and-memory) for many random states. It is made once, and `solve` then uses the largest one in the folder:
 
 ```sh
-target/release/gen 7 auto tables/h7
-target/release/gen check tables/h7
-target/release/solve --table tables/h7 < testdata/random_state.txt
+target/release/gen 7
+target/release/solve < testdata/random_state.txt
 ```
 
 Each input line is a scramble. The default batch mode allows workers to share searches across the input. Add `-c 1` to finish one cube before starting the next. `-t N` chooses worker threads; `-l N` chooses interleaved lanes per worker. `--json` emits one result per cube and a final total.
 
-## One solve and table loading
+## Other tables and folders
 
-`--fast` requires an explicit `--table` and one scramble, either as arguments or as exactly one nonblank stdin line. Empty input is an error; there is no random fallback or automatic warm-up. `--warmup SCRAMBLE` explicitly adds a warm-up solve.
+`--table` names a table file, or a folder to use instead of `tables`. `gen 7 auto FOLDER` puts a table there, and `gen 7 auto FILE` gives it a name of your own. See [choosing and making tables](../reference/USER_GUIDE.md#choose-and-generate-a-table).
 
-`--load copy` reads the table into private RAM before searching. Mapping and Linux shared-memory modes are also available. See [load modes](../reference/USER_GUIDE.md#table-files) for residency, page size and backing-file requirements. Search timers exclude table loading; startup is a separate cost.
+`--load copy` reads the table into private RAM before searching. Mapping and Linux shared-memory modes are also available. See [load modes](../reference/USER_GUIDE.md#table-files) for residency, page size and backing-file requirements. The time printed for a cube excludes table loading; startup is a separate cost.

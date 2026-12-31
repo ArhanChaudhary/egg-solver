@@ -89,11 +89,11 @@ svg { max-width:100%; height:auto; }
 <tr><td>h11</td><td align="right">57.99 GiB</td></tr>
 </tbody>
 </table></div>
-<p>Choose a table that fits comfortably in <strong>available</strong> RAM. The same table data can be moved between supported machines and backends. Generation, loading and search are separate operations. The <a href="../reference/USER_GUIDE.html">user guide</a> explains generation and loading options.</p>
+<p>Choose a table that fits comfortably in <strong>available</strong> RAM. The same table data can be moved between supported machines and backends. <code>solve</code> makes one of about half a GiB if the folder <code>tables</code> has none for its metric, and <code>gen K</code> makes hK there. The <a href="../reference/USER_GUIDE.html">user guide</a> explains generation and loading options.</p>
 <p>A 1 GiB-page benchmark rounds each table allocation to whole GiB pages. That is why the h6–h10 benchmark lists 2, 4, 8, 15 and 29 GiB of mapped table RAM. It is not a different data size. <a href="../comparisons/METHODS.html#units-and-configuration">Benchmark units</a> explains GB versus GiB.</p>
 <h2 id="one-cube-or-many">One cube or many</h2>
 <ul>
-<li><strong>One cube:</strong> use <code>solve --fast --table PATH SCRAMBLE</code>, or <code>-c 1</code> for sequential stdin. Workers cooperate within each search.</li>
+<li><strong>One cube:</strong> use <code>solve SCRAMBLE</code>, or <code>-c 1</code> for sequential stdin. Workers cooperate within each search.</li>
 <li><strong>A finite batch:</strong> use the default concurrency (<code>-c 0</code>). The reported batch wall time includes waiting for the last cube.</li>
 <li><strong>A stream:</strong> use the benchmark stream mode to measure completed work over a declared window. Its warm-up/window metrics differ from a fixed 500-state batch.</li>
 </ul>

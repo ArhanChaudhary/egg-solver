@@ -66,24 +66,22 @@ svg { max-width:100%; height:auto; }
 <main id="docs-content"><h1 id="build-and-solve-a-cube">Build and solve a cube</h1>
 <p><a href="../index.html">Documentation</a> · <a href="OVERVIEW.html">Tables and memory</a> · <a href="../reference/USER_GUIDE.html">Full command reference</a></p>
 <p>Run these commands from a source checkout containing <code>Cargo.toml</code>. Rust and Cargo are required. The release build targets the build machine's CPU by default.</p>
-<details class="contents"><summary>On this page</summary><ul><li><a href="#first-solve">First solve</a></li><li><a href="#arbitrary-states-and-batches">Arbitrary states and batches</a></li><li><a href="#one-solve-and-table-loading">One solve and table loading</a></li></ul></details>
+<details class="contents"><summary>On this page</summary><ul><li><a href="#first-solve">First solve</a></li><li><a href="#arbitrary-states-and-batches">Arbitrary states and batches</a></li><li><a href="#other-tables-and-folders">Other tables and folders</a></li></ul></details>
 <h2 id="first-solve">First solve</h2>
 <pre><code class="language-sh">cargo build --release --locked
-mkdir -p tables
-target/release/gen 0 auto tables/h0 -t 2
-target/release/solve --fast --table tables/h0 -t 2 &quot;R U R' U' F2&quot;
+target/release/solve &quot;R U R' U' F2&quot;
 </code></pre>
-<p>h0 contains about 29 MiB of pruning data and keeps this example small. A possible shortest solution is <code>F2 U R U' R'</code>; a different shortest sequence is also valid. The solver verifies the returned moves.</p>
+<p>The first run makes the table that the search needs, about half a GiB, in the folder <code>tables</code>: 4 to 20 seconds on an Apple M2. Later runs find it there. A possible shortest solution is <code>F2 U R U' R'</code>; a different shortest sequence is also valid. The solver verifies the returned moves.</p>
+<p>Without a scramble, <code>solve</code> on a terminal asks for them, one after the other, until Ctrl-D.</p>
 <h2 id="arbitrary-states-and-batches">Arbitrary states and batches</h2>
-<p>Choose a <a href="OVERVIEW.html#tables-and-memory">larger table that fits in RAM</a> for arbitrary random states. Generate it once, then reuse it:</p>
-<pre><code class="language-sh">target/release/gen 7 auto tables/h7
-target/release/gen check tables/h7
-target/release/solve --table tables/h7 &lt; testdata/random_state.txt
+<p>Make a <a href="OVERVIEW.html#tables-and-memory">larger table that fits in RAM</a> for many random states. It is made once, and <code>solve</code> then uses the largest one in the folder:</p>
+<pre><code class="language-sh">target/release/gen 7
+target/release/solve &lt; testdata/random_state.txt
 </code></pre>
 <p>Each input line is a scramble. The default batch mode allows workers to share searches across the input. Add <code>-c 1</code> to finish one cube before starting the next. <code>-t N</code> chooses worker threads; <code>-l N</code> chooses interleaved lanes per worker. <code>--json</code> emits one result per cube and a final total.</p>
-<h2 id="one-solve-and-table-loading">One solve and table loading</h2>
-<p><code>--fast</code> requires an explicit <code>--table</code> and one scramble, either as arguments or as exactly one nonblank stdin line. Empty input is an error; there is no random fallback or automatic warm-up. <code>--warmup SCRAMBLE</code> explicitly adds a warm-up solve.</p>
-<p><code>--load copy</code> reads the table into private RAM before searching. Mapping and Linux shared-memory modes are also available. See <a href="../reference/USER_GUIDE.html#table-files">load modes</a> for residency, page size and backing-file requirements. Search timers exclude table loading; startup is a separate cost.</p>
+<h2 id="other-tables-and-folders">Other tables and folders</h2>
+<p><code>--table</code> names a table file, or a folder to use instead of <code>tables</code>. <code>gen 7 auto FOLDER</code> puts a table there, and <code>gen 7 auto FILE</code> gives it a name of your own. See <a href="../reference/USER_GUIDE.html#choose-and-generate-a-table">choosing and making tables</a>.</p>
+<p><code>--load copy</code> reads the table into private RAM before searching. Mapping and Linux shared-memory modes are also available. See <a href="../reference/USER_GUIDE.html#table-files">load modes</a> for residency, page size and backing-file requirements. The time printed for a cube excludes table loading; startup is a separate cost.</p>
 
 <p class="source-link"><a href="QUICKSTART.md">Markdown source</a></p></main></div>
 <footer><a href="../PROVENANCE.html">Sources and evidence scope</a></footer>

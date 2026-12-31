@@ -18,25 +18,40 @@ The default x86 release targets the build machine's CPU. Build on the machine th
 
 See [table sizes](../guide/OVERVIEW.md#tables-and-memory). Choose a table that fits available RAM with room for the process and operating system. Generation and solve speed depend on CPU, memory and storage; server measurements are not laptop performance predictions.
 
+`solve` makes its first table itself, of about half a GiB. For faster solves, make a larger one:
+
 ```sh
-mkdir -p tables
-target/release/gen 7 auto tables/h7
-target/release/gen check tables/h7
+target/release/gen 7
+target/release/gen check tables/htm-h7-base9
 ```
 
-`auto` chooses the program's recommended compression base. The base changes pruning bounds, not data capacity. Generate once and reuse the file. The `--parts N` option generates row ranges sequentially to reduce peak memory in depth-first generation; it does not apply to h11's BFS generation. Memory and disk preflight checks run before generation; on hugetlbfs the disk check counts free huge pages, and `--force` skips the checks.
+**Where tables are.** Without a table on the command line, `solve`, `bench` and `gen` use the folder `tables` in the current one. `--table FOLDER`, the environment variable `EGG_SOLVER_TABLE` and the third argument of `gen` (`gen 7 auto FOLDER`) name another one. A folder that does not exist yet is named with a slash at the end, `new/`; any other name is that of a table file. Set `EGG_SOLVER_TABLE` to an absolute path to have the same tables wherever you run the programs.
+
+**Which one is used.** `solve` takes the largest table in the folder that is of its metric, or for its generators, and that there is memory for. It goes by what is written at the end of each file, not by the names, so files can be renamed. If there is no table of about half a GiB or more, it makes one, with a base that takes seconds, not minutes. If there is no room for that, it uses a smaller one from the folder and says so. A table of another metric is used only if `--table` names its file.
+
+**Names.** `gen` prints the path of the table that it makes in a folder, and does not make one again that is there. The names say what tells a table from others:
+
+| Name | Table |
+|---|---|
+| `htm-h7-base9` | h7 with base 9 for `--metric htm` |
+| `atm-h4-base6-dense` | For `--metric atm`, in the dense layout (`-min` for `--codes min`) |
+| `cw-UL_FRB-k4-base26` | K 4 for `--metric cw --generators "U L, F R B"` |
+
+In the names of generators `R3` is `R'`, and `Rw` is the wide move `r`, as some file systems do not tell `r` from `R`. Lists of more than 100 characters are cut and end with a checksum. A table that is being made has a name that ends in `.partial`. If several runs need the same one, one makes it and the others wait. If a run is killed, such a file can be left; the next run that makes the table reuses it, and it can be deleted.
+
+`auto`, also the default, chooses the program's recommended compression base. The base changes pruning bounds, not data capacity. Generate once and reuse the file. The `--parts N` option generates row ranges sequentially to reduce peak memory in depth-first generation; it does not apply to h11's BFS generation. Memory and disk preflight checks run before generation; on hugetlbfs the disk check counts free huge pages, and `--force` skips the checks.
 
 ## Solve scrambles
 
 ```sh
 # One cube, using all selected threads:
-target/release/solve --fast --table tables/h7 "R U R' U' F2"
-# The same scramble from stdin:
-printf '%s\n' "R U R' U' F2" | target/release/solve --fast --table tables/h7
+target/release/solve "R U R' U' F2"
+# Asks for scrambles, on a terminal:
+target/release/solve
 # Batch: one scramble per input line:
-target/release/solve --table tables/h7 < testdata/random_state.txt
+target/release/solve < testdata/random_state.txt
 # Complete one cube before starting the next:
-target/release/solve --table tables/h7 -c 1 < testdata/random_state.txt
+target/release/solve -c 1 < testdata/random_state.txt
 ```
 
 The moves of a scramble are:
@@ -53,7 +68,7 @@ Slices and wide moves take centres along. The solution is for the cube as you ho
 
 A cube can also be given as its 54 stickers instead of a scramble, wherever a scramble is read (`solve`, `bench` scramble files, `--warmup`): faces in the order U R F D L B, each read row by row as seen from outside (U with B at the top, D with F at the top, the side faces with U at the top), in any six symbols. This is what the web page shows for a random cube. A line of 54 symbols of six kinds without move suffixes is always read as stickers, also when the symbols are the face letters; if they are not the stickers of a cube that can be solved, it is an input error and nothing is solved. So a scramble of 54 moves of all six faces with no suffix at all must have one move written with the suffix `1` (`U1` is `U`).
 
-`--fast` requires an explicit `--table`. It does not search directories for tables. With no scramble arguments it reads exactly one nonblank stdin line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: `--warmup SCRAMBLE` adds one solve before the measured solve.
+A scramble on the command line can be one argument or several. If the first argument is no scramble, it is the table, as with `--table`: `solve tables/htm-h7-base9 "R U"`. Without a scramble, `solve` reads stdin, or asks for scrambles if that is a terminal, until Ctrl-D; Ctrl-C stops a [list](#all-solutions) there, and otherwise the program. `--fast` reads exactly one nonblank stdin line and prints the result as for a scramble on the command line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: `--warmup SCRAMBLE` adds one solve before the measured solve.
 
 | Option | Meaning |
 |---|---|
@@ -62,16 +77,17 @@ A cube can also be given as its 54 stickers instead of a scramble, wherever a sc
 | `-c 0` | Allow the complete input batch in progress; the default |
 | `-c 1` | Complete one input before starting the next; workers still cooperate within a cube |
 | `-n N` | Read at most N scrambles in batch mode |
-| `--json` | Per-cube JSON and a batch total; `--fast` emits one JSON result |
+| `--table FILE` or `FOLDER` | The [table](#choose-and-generate-a-table); the default is the folder `tables` |
+| `--json` | Per-cube JSON and a batch total; one JSON result for one scramble |
 | `--metric qtm` | Solve in the [quarter-turn metric](#quarter-turn-metric); the default `htm` counts every face turn as one move |
-| `--metric atm` | Solve in the [axial-turn metric](#axial-turn-metric), on a table made for it |
-| `--metric stm` | Solve in the [slice-turn metric](#slice-turn-metric), on a table made for it |
+| `--metric atm` | Solve in the [axial-turn metric](#axial-turn-metric) |
+| `--metric stm` | Solve in the [slice-turn metric](#slice-turn-metric) |
 | `--metric cw` | Solve with [clockwise quarter turns only](#clockwise-turns-only); `ctm` is another name |
 | `--generators LIST` | Solve with [move sequences of your own](#generators-of-your-own) as the moves, such as `"U L, F R B"` |
 | `--all-optimal`, `--plus K`, `--max-length N` | List [every distinct solution](#all-solutions) up to a length instead of one optimal solution |
 | `-v` | Loading and configuration diagnostics on stderr |
 
-Batch mode also accepts a positional table path. `EGG_SOLVER_TABLE` can supply it in batch mode, and `EGG_SOLVER_THREADS` can supply the thread count. `--fast` still requires a command-line `--table`. Each `EGG_SOLVER_*` setting also accepts the matching `CUBEOPT_*` name from the project's earlier name as a fallback; an explicitly set `EGG_SOLVER_*` name takes precedence.
+`EGG_SOLVER_TABLE` can supply the table, a file or a folder, and `EGG_SOLVER_THREADS` the thread count. Each `EGG_SOLVER_*` setting also accepts the matching `CUBEOPT_*` name from the project's earlier name as a fallback; an explicitly set `EGG_SOLVER_*` name takes precedence.
 
 Search timing excludes table loading. The batch total measures completion of the whole batch; individual cube durations can overlap. See [timing definitions](../comparisons/METHODS.md) before interpreting them as throughput.
 
@@ -81,24 +97,24 @@ By default every face turn counts as one move: the half-turn metric (HTM). With 
 
 ```sh
 # QTM with an HTM table (valid bounds, weaker):
-target/release/solve --fast --table tables/h7 --metric qtm "R U R' U' F2"
+target/release/solve --table tables/htm-h7-base9 --metric qtm "R U R' U' F2"
 # A QTM table gives tighter bounds for QTM solves:
-target/release/gen 7 auto tables/h7q --metric qtm
-target/release/solve --table tables/h7q --metric qtm < testdata/random_state.txt
+target/release/gen 7 --metric qtm
+target/release/solve --metric qtm < testdata/random_state.txt
 ```
 
 | Table | `--metric htm` (default) | `--metric qtm` | `--metric atm` | `--metric stm` | `--metric cw` |
 |---|---|---|---|---|---|
-| HTM table (`gen K BASE OUT`) | Yes | Yes: an HTM distance is at most the QTM distance | Refused | Refused | Yes, but much weaker than a CW table |
-| QTM table (`gen K BASE OUT --metric qtm`) | Refused | Yes | Refused | Refused | Yes, but much weaker |
-| ATM table (`gen K BASE OUT --metric atm`) | Refused | Refused | Yes | Yes, but much weaker than an STM table | Refused |
-| STM table (`gen K BASE OUT --metric stm`) | Refused | Refused | Refused | Yes | Refused |
+| HTM table (`gen K`) | Yes | Yes: an HTM distance is at most the QTM distance | Refused | Refused | Yes, but much weaker than a CW table |
+| QTM table (`gen K --metric qtm`) | Refused | Yes | Refused | Refused | Yes, but much weaker |
+| ATM table (`gen K --metric atm`) | Refused | Refused | Yes | Yes, but much weaker than an STM table | Refused |
+| STM table (`gen K --metric stm`) | Refused | Refused | Refused | Yes | Refused |
 | ATM or STM table with `--codes min` | Yes, but much weaker than an HTM table | Yes, but much weaker | ATM table: yes, but weaker. STM table: refused | Yes, but weaker | Yes, but much weaker |
-| CW table (`gen K BASE OUT --metric cw`) | Refused | Refused | Refused | Refused | Yes |
+| CW table (`gen K --metric cw`) | Refused | Refused | Refused | Refused | Yes |
 
 A QTM table is generated with the same tools and has the same size as the HTM table of its k. `auto` picks a base two above the HTM one for the same k (h0: 9, h7: 11), from the QTM depth distributions; it was not tuned by solve speed. Its trailer records the metric as the layout `h48-qtm`, so a build without QTM support refuses the table instead of treating its values as HTM bounds. A metadata sidecar for a QTM table reads `k base qtm`. `gen check`, `gen derive` and `gen compare` keep and compare the metric.
 
-In QTM, each `solved` line reports the QTM length and ends with it, for example `(22q)`, and the summary line ends with `metric qtm`; `--fast` prints the length as `22q`. JSON output reports `length` in the search's metric and adds a `metric` field (`"htm"`, `"qtm"`, `"atm"`, `"stm"` or `"cw"`) in every metric. The search keeps the 18 face turns in canonical order, charges a half turn two moves, and tries only lengths of the parity of the cube's corner permutation. A solution is printed in canonical form: two equal quarter turns where the two search directions meet become one half turn of the same QTM length.
+In QTM, each `solved` line reports the QTM length and ends with it, for example `(22q)`, and the summary line ends with `metric qtm`; for one scramble the length is printed as `22q`. JSON output reports `length` in the search's metric and adds a `metric` field (`"htm"`, `"qtm"`, `"atm"`, `"stm"` or `"cw"`) in every metric. The search keeps the 18 face turns in canonical order, charges a half turn two moves, and tries only lengths of the parity of the cube's corner permutation. A solution is printed in canonical form: two equal quarter turns where the two search directions meet become one half turn of the same QTM length.
 
 God's number is 20 in HTM and 26 in QTM: the superflip needs 24 quarter turns, and the superflip composed with the four-spot pattern needs 26.
 
@@ -109,8 +125,8 @@ Measured on the 48-core server (2026-11-16, h7 tables copied into RAM with trans
 With `--metric atm`, `solve` and `bench` count axial turns (ATM): turns of two opposite faces, by any amounts, are one move together. `U`, `U D'` and `U2 D` are one move each, `R L' F` is two. There are 45 such moves, 15 for each of the three axes, and the length of a solution is the number of its runs of turns about one axis.
 
 ```sh
-target/release/gen 7 auto tables/h7a --metric atm
-target/release/solve --fast --table tables/h7a --metric atm "R U R' U' F2"
+target/release/gen 7 --metric atm
+target/release/solve --metric atm "R U R' U' F2"
 ```
 
 An ATM search needs an ATM table. ATM distances are at most the HTM distances, so an HTM or QTM table would claim too much and miss solutions; `solve` refuses it. An ATM table has the size of the HTM table of its k. Up to h10, `gen` packs it more densely (`--codes dense`, the trailer layout `h48-atm-dense-halves`): in 5 bits it has four entries, not two and a half, and each stands for fewer positions. On an h7 that made ATM solves of random cubes 2.5 times as fast (73% fewer table lookups). A few kinds of cubes take about twice as long instead: those with all edges solved, and those that a half turn of the whole cube leaves as they are. Only ATM and [STM](#slice-turn-metric) solves can use such a table, and `gen derive` and `gen compare` cannot. With `--codes min` (or for h11) `gen` makes the layout of the other metrics (`h48-atm`): it also bounds every other search, since an ATM distance is at most that of any other metric, only less tightly than a table of that metric. Files made before the dense layout are of this kind and remain usable; programs from before it refuse a dense table. `auto` picks base 6 for h0 to h4, 7 for h5 to h9 and 8 for h10 and h11: each length has about 28 times the positions of the one before, so a base one higher takes much longer to generate (8 times at h7, 15 to 30 times for small tables). The bases for h0 to h4 were chosen by counting table lookups, those for h5 to h7 by solve time (base 7 took 12%, 23% and 46% less than base 6), all on the `min` layout; those above are extrapolated. On a dense h4, base 7 takes 27% less time per solve than base 6, but 58 s to generate instead of 3 s (16 threads).
@@ -128,11 +144,11 @@ The ATM search (`src/atm.rs`) tries the 45 axial turns, not single faces. It was
 With `--metric stm`, `solve` and `bench` count slice turns (STM): every turn of a face or of a slice (`M`, `E`, `S`) is one move, half turns too. There are 27 such moves. `M` turns the slice between `L` and `R` the way `L` turns, `E` that between `U` and `D` the way `D` does, and `S` that between `F` and `B` the way `F` does.
 
 ```sh
-target/release/gen 7 auto tables/h7s --metric stm
-target/release/solve --fast --table tables/h7s --metric stm "R U M' U2 S E"
+target/release/gen 7 --metric stm
+target/release/solve --metric stm "R U M' U2 S E"
 ```
 
-A solution has one name for each move, so that it has as many moves as its length: `U' F2 M U' R' (5s)`. A slice takes the centres along, and the moves after it are named as the cube is held then: `M U` turns the face that was at the back before `M`. That is how you would do them, and how a scramble with slices is read. `--fast` and JSON (`turns`) also give the solution in face turns, written as if the centres never moved: `R L' B` for `M U`. The cube is solved when each face has one colour, whichever way it is held at the end.
+A solution has one name for each move, so that it has as many moves as its length: `U' F2 M U' R' (5s)`. A slice takes the centres along, and the moves after it are named as the cube is held then: `M U` turns the face that was at the back before `M`. That is how you would do them, and how a scramble with slices is read. The text for one scramble and JSON (`turns`) also give the solution in face turns, written as if the centres never moved: `R L' B` for `M U`. The cube is solved when each face has one colour, whichever way it is held at the end.
 
 An STM search needs an STM or an ATM table: its distances are at least those of ATM and at most those of HTM, so that an HTM table would claim too much. An STM table has the size of the HTM table of its k and, up to h10, the dense layout of ATM tables (`h48-stm-dense-halves`; `--codes min` makes `h48-stm`, which HTM, QTM and CW searches can read too). On an h3 with base 8, the dense layout made STM solves of random cubes 2.4 times as fast. `auto` picks base 7 for h0 to h2, 8 for h3 to h8 and 9 above: each length has about 19 times the positions of the one before, so that a base one higher takes 10 to 30 times as long to generate. Those for h1 to h5 and h7 were the fastest to search on random cubes; those for the others are extrapolated. (An h7 with base 9 took 16 minutes to generate instead of 35 s, and 25% longer per solve.)
 
@@ -147,8 +163,8 @@ The STM search is the ATM search (`src/atm.rs`) with 18 of the 45 axial turns ch
 With `--metric cw`, `solve` and `bench` use the six clockwise quarter turns `U D R L F B` and nothing else: a half turn is two moves (`U U`), a counterclockwise turn three (`U U U`), and the solution has the fewest such turns.
 
 ```sh
-target/release/gen 7 auto tables/h7c --metric cw
-target/release/solve --fast --table tables/h7c --metric cw "R U R' U' F2"
+target/release/gen 7 --metric cw
+target/release/solve --metric cw "R U R' U' F2"
 ```
 
 This is not a metric in the mathematical sense: the way from one position to another is not as long as the way back. The scramble `U` needs three turns, `U'` one. So a CW table is generated with counterclockwise turns from the solved cube, and holds the number of clockwise turns back to it. A cube and its inverse are not equally far from solved here, but a cube and the mirror image of its inverse are, which lets the search still work from both ends.
@@ -170,8 +186,8 @@ The CW search (`src/cw.rs`) was checked against brute force: lengths up to 14, a
 With `--generators`, the moves are not face turns but any move sequences you give, separated by commas. `U L` and `F R B`, for example, generate the whole cube group, so every cube can be solved with these two alone:
 
 ```sh
-target/release/gen 7 auto tables/two --generators "U L, F R B" --metric qtm
-target/release/solve --fast --table tables/two --generators "U L, F R B" --metric qtm "U L U L F R B"
+target/release/gen 7 --generators "U L, F R B" --metric qtm
+target/release/solve --generators "U L, F R B" --metric qtm "U L U L F R B"
 ```
 
 `--metric` says what counts as one move:
@@ -184,7 +200,7 @@ target/release/solve --fast --table tables/two --generators "U L, F R B" --metri
 
 The turns of the faces and slices, `U, D, R, L, F, B, M, E, S` in `htm`, count as [`--metric stm`](#slice-turn-metric) does, but take 1.4 to 1.8 times as long as it with a table of the same size and base. There is no axial-turn metric for generators, but the turns of an axis can be generators themselves: `U, D, U D, U D', U D2, U2 D` and the same for `R L` and `F B`, in `htm`, count as [`--metric atm`](#axial-turn-metric) does. That is about 1.7 times slower than `--metric atm` with a table of the same size.
 
-The solution has the fewest such moves, not the fewest face turns. A `solved` line writes it in the generators, `(U L)2' (F R B)`, where a count and a prime mean repeats and the inverse; `--fast` and JSON (`turns`) also give its face turns. JSON also has the `generators` in its last line, or in the object of `--fast`.
+The solution has the fewest such moves, not the fewest face turns. A `solved` line writes it in the generators, `(U L)2' (F R B)`, where a count and a prime mean repeats and the inverse; the text for one scramble and JSON (`turns`) also give its face turns. JSON also has the `generators` in its last line, or in the object of one scramble.
 
 A generator is a sequence of [the moves of a scramble](#solve-scrambles), `U R2 F'` or `r U`, with groups in parentheses if you like: `(R U R' U')3`. A scramble can have groups too when `--generators` is given. Generators that do the same as another move of the set, or nothing, are left out. If the moves are those of the six faces, the usual tables and searches are used, and solutions are written as usual.
 
@@ -198,10 +214,10 @@ Generators need not reach every position. A cube that they cannot solve is an in
 
 ```sh
 # Three faces, and the slice between R and L.
-target/release/gen 7 auto tables/rufm --generators "R, U, F, M"
-target/release/solve --fast --table tables/rufm --generators "R, U, F, M" "R U M' U2 F M"
+target/release/gen 7 --generators "R, U, F, M"
+target/release/solve --generators "R, U, F, M" "R U M' U2 F M"
 # M and U alone need no table:
-target/release/solve --fast --generators "M, U" --metric qtm "M' U M U2"
+target/release/solve --generators "M, U" --metric qtm "M' U M U2"
 ```
 
 They turn the centres, so that the moves after them are made with the cube held another way: after `M`, `U` turns the face that was at the back. The solution is written that way, move by move as you do it. Its face turns (`turns`) are written as if the centres never moved, `M` as `R L'`. The cube is solved when each face has one colour, whichever way it is held at the end.
@@ -252,11 +268,11 @@ By default `solve` prints one optimal solution per cube. The shortest algorithm 
 
 ```sh
 # Every optimal solution:
-target/release/solve --fast --table tables/h7 --all-optimal "R U R' U' F2 D L2 B"
+target/release/solve --all-optimal "R U R' U' F2 D L2 B"
 # Every solution of at most one move more than optimal:
-target/release/solve --fast --table tables/h7 --plus 1 "R U R' U' F2 D L2 B"
+target/release/solve --plus 1 "R U R' U' F2 D L2 B"
 # Every solution of at most 12 moves, for each scramble of a file:
-target/release/solve --table tables/h7 --max-length 12 < scrambles.txt
+target/release/solve --max-length 12 < scrambles.txt
 ```
 
 | Option | Lists |
@@ -267,7 +283,7 @@ target/release/solve --table tables/h7 --max-length 12 < scrambles.txt
 | `--max-solutions M` | At most M solutions per cube; the default is 100000 |
 | `--time-limit SECONDS` | Stop a cube's search after that time and list what was found; see [stopping a list](#stopping-a-list) |
 
-The options work in batch mode and with `--fast`, with `-t`, `-c`, `--json` and `--metric qtm`. Without them the output is what it was before.
+The options work for one scramble and in batch mode, with `-t`, `-c`, `--json` and `--metric qtm`. Without them the output is what it was before.
 
 ### What a distinct solution is
 
@@ -290,7 +306,7 @@ total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> 
 
 `<max>` is the length limit that was searched: the optimal length plus K, or N. `<optimal>` is `-` when the cube has no solution of at most `<max>` moves, which can only happen with `--max-length`. `<seconds>` runs from the cube's start to the end of its search. Every listed solution is replayed; a wrong one is reported as `BAD <index>` and makes the exit status 1.
 
-With `--fast` the solutions are grouped under one line per length:
+For one scramble the solutions are grouped under one line per length:
 
 ```text
 optimal  6 moves
@@ -304,7 +320,7 @@ listed   18 solutions of at most 8 moves (verified)
 time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 ```
 
-With `--json`, each cube is one object; `--fast --json` prints the same fields with `table`, `threads`, `lanes`, `scramble`, `ms` and `nodes_per_second`, without `type`, `index` and `ok`:
+With `--json`, each cube is one object; for one scramble it has the same fields with `table`, `threads`, `lanes`, `scramble`, `ms` and `nodes_per_second`, without `type`, `index` and `ok`:
 
 ```json
 {"type":"solutions","index":0,"count":2,"optimal":4,"max_length":4,"truncated":false,"stopped":null,"complete_length":4,"metric":"htm","by_length":[{"length":4,"count":2}],"solutions":[{"moves":"U2 D2 R2 L2","length":4},{"moves":"R2 L2 U2 D2","length":4}],"nodes":1380,"lookups":192,"seconds":0.000451741,"ok":true}
@@ -317,7 +333,7 @@ The number of solutions grows about 13 times per extra move, so a list is capped
 | Output | A truncated list |
 |---|---|
 | Batch text | A line `truncated <index> <M> <complete>` after the cube's `solutions` line |
-| `--fast` text | A line `truncated: there are more than M (--max-solutions); complete up to L moves` |
+| Text for one scramble | A line `truncated: there are more than M (--max-solutions); complete up to L moves` |
 | JSON | `"truncated":true` and `"complete_length":L` |
 
 A truncated list holds M solutions: all those of at most `<complete>` moves, and some of the next length. Raise `--max-solutions` or lower the length limit to get a complete list.
@@ -334,13 +350,13 @@ A stopped list is marked like a truncated one, with the reason and the largest l
 | Output | A stopped list |
 |---|---|
 | Batch text | A line `stopped <index> time <complete>` or `stopped <index> cancelled <complete>` after the cube's `solutions` line |
-| `--fast` text | A line `stopped: the time limit was reached; complete up to L moves` or `stopped: cancelled; complete up to L moves` |
+| Text for one scramble | A line `stopped: the time limit was reached; complete up to L moves` or `stopped: cancelled; complete up to L moves` |
 | JSON | `"stopped":"time"` or `"stopped":"cancelled"` (otherwise `null`) and `"complete_length":L` |
 
-It holds every solution of at most `<complete>` moves and whatever was found of the longer ones. If no solution was found yet, the count is 0, `<optimal>` is `-` (`null` in JSON; with `--fast`, `optimal  more than L moves`), and `<max>` is the limit as far as it is known. The search looks at the clock when a job of the cube ends and at the Ctrl-C flag once per round of its lanes, so it stops within milliseconds, not inside its inner loop.
+It holds every solution of at most `<complete>` moves and whatever was found of the longer ones. If no solution was found yet, the count is 0, `<optimal>` is `-` (`null` in JSON; for one scramble, `optimal  more than L moves`), and `<max>` is the limit as far as it is known. The search looks at the clock when a job of the cube ends and at the Ctrl-C flag once per round of its lanes, so it stops within milliseconds, not inside its inner loop.
 
 ```text
-$ solve --fast --table tables/h0 -t 4 --max-length 15 --time-limit 0.3 "R U F2 D L' B"
+$ solve --table tables/h0 -t 4 --max-length 15 --time-limit 0.3 "R U F2 D L' B"
 optimal  6 moves
 listed   7145 solutions of at most 15 moves (verified)
 stopped: the time limit was reached; complete up to 14 moves
@@ -362,7 +378,7 @@ A list costs more than one solution, because the search cannot stop at the first
 
 Times per cube, measured on the 48-core server with nothing else running (2026-11-20, h7 copied into RAM with transparent huge pages, 48 threads, `-c 1`, one run per cell): the 17-move scrambles took 3.8 ms for one solution, 12 ms for all optimal ones and 113 ms with `--plus 1`; the 18-move scrambles 21 ms, 107 ms and 1.41 s. The 16-move row was timed only with 16 threads while other work ran on the machine, so it is indicative: 1.5 ms, 5 ms, 33 ms and 0.37 s with `--plus 2`.
 
-All threads work on one cube, as for a single solution (`-c 1`, `--fast`), or on the cubes of a batch. A search for a list does not use the solution-first job order, which only serves to find one solution sooner; pruning by table bounds is unchanged.
+All threads work on one cube, as for a single solution (`-c 1`), or on the cubes of a batch. A search for a list does not use the solution-first job order, which only serves to find one solution sooner; pruning by table bounds is unchanged.
 
 ### Symmetric cubes
 
@@ -375,7 +391,7 @@ The lists were checked against brute force on short scrambles and on symmetric p
 ## Tune and benchmark
 
 ```sh
-target/release/bench tables/h7 tune
+target/release/bench tune tables/htm-h7-base9
 target/release/bench --help
 ```
 
@@ -405,9 +421,9 @@ Table files and shared-memory segments created before the project was renamed re
 ## Shared memory on Linux
 
 ```sh
-target/release/solve --shm-load tables/h7
-target/release/solve --shm --table tables/h7 < testdata/random_state.txt
-target/release/solve --shm-remove tables/h7
+target/release/solve --shm-load tables/htm-h7-base9
+target/release/solve --shm < testdata/random_state.txt
+target/release/solve --shm-remove tables/htm-h7-base9
 ```
 
 A segment persists until removal or reboot. An existing matching segment avoids reloading the table into a fresh private allocation. Metadata is checked on attachment; a mismatched segment is rejected by explicit shared mode. Keep the segment and table immutable during use.

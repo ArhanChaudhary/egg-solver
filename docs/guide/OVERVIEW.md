@@ -25,13 +25,13 @@ These are logical egg pruning-data sizes, rounded for display. Files add a 4 KiB
 | h10 | 28.99 GiB |
 | h11 | 57.99 GiB |
 
-Choose a table that fits comfortably in **available** RAM. The same table data can be moved between supported machines and backends. Generation, loading and search are separate operations. The [user guide](../reference/USER_GUIDE.md) explains generation and loading options.
+Choose a table that fits comfortably in **available** RAM. The same table data can be moved between supported machines and backends. `solve` makes one of about half a GiB if the folder `tables` has none for its metric, and `gen K` makes hK there. The [user guide](../reference/USER_GUIDE.md) explains generation and loading options.
 
 A 1 GiB-page benchmark rounds each table allocation to whole GiB pages. That is why the h6–h10 benchmark lists 2, 4, 8, 15 and 29 GiB of mapped table RAM. It is not a different data size. [Benchmark units](../comparisons/METHODS.md#units-and-configuration) explains GB versus GiB.
 
 ## One cube or many
 
-- **One cube:** use `solve --fast --table PATH SCRAMBLE`, or `-c 1` for sequential stdin. Workers cooperate within each search.
+- **One cube:** use `solve SCRAMBLE`, or `-c 1` for sequential stdin. Workers cooperate within each search.
 - **A finite batch:** use the default concurrency (`-c 0`). The reported batch wall time includes waiting for the last cube.
 - **A stream:** use the benchmark stream mode to measure completed work over a declared window. Its warm-up/window metrics differ from a fixed 500-state batch.
 
