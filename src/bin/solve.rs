@@ -1,7 +1,12 @@
-//! Solve scrambles read from stdin (one per line, e.g. `R3 B1 F2 L2 U3`)
-//! optimally with the work-sharing lanes (`lanes::share`): `run_batch`, or
-//! with `--fast` one scramble with all threads: `run_fast`. Every solution is
-//! verified. `solve --help` has the options and the output (`OUTPUT_HELP`).
+//! Solve cubes optimally with the work-sharing lanes (`lanes::share`): a
+//! scramble on the command line with all threads (`run_one`), those on stdin,
+//! one per line (`run_batch`), or those typed at a prompt (`run_prompt`). Every
+//! solution is verified. `solve --help` has the options and the output
+//! (`OUTPUT_HELP`).
+//!
+//! The table is the file that `--table` names, or the best one for the metric
+//! or the generators in the folder that it names (`tables` if none), where one
+//! is made if there is none (`cli::tables`).
 //!
 //! `--all-optimal`, `--plus K` and `--max-length N` list every distinct
 //! solution of each cube up to a length instead of one optimal solution
@@ -33,12 +38,14 @@
 
 use anyhow::Context as _;
 use clap::{parser::ValueSource, CommandFactory as _, FromArgMatches as _, Parser};
+use egg_solver::cli::tables::{self, Moves};
 use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
-use egg_solver::cubie::{format_moves, CubieCube};
+use egg_solver::cubie::{format_moves, parse_cube, CubeInputError, CubieCube};
 use egg_solver::generators::positions::{Positions, MAX_ORDER};
 use egg_solver::generators::search::{Search, MAX_LENGTH};
 use egg_solver::generators::set::{GeneratorSet, MoveIndex};
 use egg_solver::generators::table::Table;
+use egg_solver::generators::word::Word;
 use egg_solver::lanes::share::{all_solutions, Pool};
 use egg_solver::metric::Metric;
 use egg_solver::solutions::{Options, Solutions, Stopped, DEFAULT_MAX_SOLUTIONS};
@@ -351,41 +358,42 @@ fn with_engine<T>(
     }
 }
 
-/// Solve Rubik's cube scrambles from stdin optimally (fewest moves: any
-/// face turn is one move; with --metric qtm a quarter turn is one and a half
-/// turn two; with --metric atm turns of two opposite faces together are one;
-/// with --metric stm turns of slices are moves too; with --metric cw clockwise
-/// quarter turns are the only moves).
+/// Solve Rubik's cubes in the fewest moves.
+///
+/// SCRAMBLE is solved with all threads. Without one, scrambles are read from
+/// stdin, one per line, or asked for on a terminal. The table that the search
+/// needs is made at the first run, in the folder tables.
 #[derive(Parser, Debug)]
 #[command(
     name = "solve",
     version,
-    after_long_help = OUTPUT_HELP,
+    after_help = EXAMPLES,
+    after_long_help = format!("{EXAMPLES}\n\n{OUTPUT_HELP}"),
     // (--all-optimal, --plus, --max-length: any of them asks for a list.)
     group = clap::ArgGroup::new("listing").multiple(true),
-    // (What --fast needs: a table, or generators, some of which need none.)
-    group = clap::ArgGroup::new("engine").multiple(true).args(["table_flag", "generators"])
 )]
 struct Args {
-    /// The table file (made by `gen`, e.g. `gen 8 auto h8`). With --fast,
-    /// this position starts the scramble instead; supply --table explicitly.
-    #[arg(required_unless_present_any = [
-        "completions",
-        "fast",
-        "table_flag",
-        "generators",
-        "shm_load",
-        "shm_remove",
-    ])]
-    table: Option<String>,
-    /// The table file (as TABLE).
+    /// The cube to solve: moves such as "R U2 F'", or its 54 stickers.
+    ///
+    /// Moves are those of faces (`R`), wide moves (`r` or `Rw`) and slices
+    /// (`M`, `E`, `S`), each alone or with `2` or `'`. The stickers are those
+    /// of the faces U, R, F, D, L and B, in any six symbols. If the first
+    /// word is neither, it is the table (as with --table).
+    #[arg(value_name = "SCRAMBLE")]
+    words: Vec<String>,
+    /// The table to solve with: a file made by `gen`, or a folder to look for
+    /// one in, or make one [default: the folder tables].
+    ///
+    /// In a folder, that is the largest table of the metric or the generators
+    /// that there is memory for. If there is none, one of about 0.5 GiB is
+    /// made there, in seconds. `gen 7` makes a larger one, for faster solves.
     #[arg(
         long = "table",
         id = "table_flag",
-        value_name = "TABLE",
+        value_name = "FILE|FOLDER",
         env = egg_solver::env::name("EGG_SOLVER_TABLE")
     )]
-    table_flag: Option<String>,
+    table: Option<String>,
     /// Threads.
     #[arg(
         short,
@@ -395,83 +403,74 @@ struct Args {
         value_parser = cli::positive(),
     )]
     threads: usize,
-    /// Interleaved lanes per thread [default: from `<TABLE>.tune` if `bench
-    /// tune` made one, else 24, or 16 with `--metric cw`; 8 with
-    /// `--generators`].
-    #[arg(short, long, value_parser = cli::positive())]
-    lanes: Option<usize>,
-    /// Cubes in progress at once: 1 solves one cube at a time with all
-    /// threads (lowest latency); 0 the whole input as a batch (highest
-    /// throughput).
-    #[arg(short, long, default_value_t = 0)]
-    concurrency: usize,
-    /// Solve only the first COUNT scrambles.
-    #[arg(short = 'n', long)]
-    count: Option<usize>,
-    /// Print JSON lines: one object per cube, then the total (with --fast:
-    /// one object).
+    /// Print JSON lines: one object per cube, then the total (for one
+    /// SCRAMBLE: one object).
     #[arg(long)]
     json: bool,
-    /// Solve one scramble from arguments or stdin with all selected threads.
-    /// Requires an explicit --table, or --generators that need none. Time
-    /// excludes table loading and any optional --warmup solve.
-    #[arg(long, requires = "engine", conflicts_with_all = ["concurrency", "count"])]
+    /// Cubes of stdin in progress at once: 0 all of them (the most cubes per
+    /// second), 1 one at a time with all threads (the least time per cube).
+    #[arg(short, long, default_value_t = 0, help_heading = SPEED)]
+    concurrency: usize,
+    /// Solve only the first COUNT scrambles of stdin.
+    #[arg(short = 'n', long, help_heading = SPEED)]
+    count: Option<usize>,
+    /// Interleaved lanes per thread [default: what `bench tune` found for the
+    /// table, else 24, or 16 with `--metric cw` and 8 with `--generators`].
+    #[arg(short, long, value_parser = cli::positive(), help_heading = SPEED)]
+    lanes: Option<usize>,
+    /// Read exactly one scramble from stdin, and print it as SCRAMBLE is.
+    #[arg(long, conflicts_with_all = ["concurrency", "count"], help_heading = SPEED)]
     fast: bool,
-    /// With --fast: the scramble (moves as arguments, or one quoted
-    /// string). If omitted, read exactly one nonblank line from stdin. Moves
-    /// are those of faces (`R`), wide moves (`r` or `Rw`) and slices (`M`,
-    /// `E`, `S`), each alone or with `2` or `'`.
-    #[arg(value_name = "SCRAMBLE", requires = "fast")]
-    scramble: Vec<String>,
-    /// With --fast: the cube solved first, to warm up threads, caches and
-    /// TLBs. No warm-up solve by default.
-    #[arg(long, value_name = "SCRAMBLE", requires = "fast")]
+    /// For one scramble: a cube solved before it, to warm up threads, caches
+    /// and TLBs. (The time printed is without it, and without the loading of
+    /// the table.)
+    #[arg(long, value_name = "SCRAMBLE", help_heading = SPEED)]
     warmup: Option<String>,
     /// List every distinct optimal solution of each cube, not just one (the
     /// same as --plus 0).
-    #[arg(long, group = "listing", conflicts_with = "plus", display_order = 70)]
+    #[arg(long, group = "listing", conflicts_with = "plus", help_heading = LISTS)]
     all_optimal: bool,
     /// List every distinct solution of at most K moves more than an optimal
     /// one (0: the optimal ones).
-    #[arg(long, value_name = "K", group = "listing", display_order = 71)]
+    #[arg(long, value_name = "K", group = "listing", help_heading = LISTS)]
     plus: Option<u8>,
-    /// List every distinct solution of at most N moves (with --plus K: of at
-    /// most K above optimal and at most N). At most 20 (with --metric qtm:
-    /// 26, with cw: 60; with --generators: 250).
-    #[arg(long, value_name = "N", group = "listing", display_order = 72)]
+    /// List every distinct solution of at most N moves.
+    ///
+    /// With --plus K: of at most K above optimal and at most N. N is at most
+    /// 20 (with --metric qtm: 26, with cw: 60; with --generators: 250).
+    #[arg(long, value_name = "N", group = "listing", help_heading = LISTS)]
     max_length: Option<u8>,
-    /// With the three options above: list at most M solutions per cube. If
-    /// a cube has more, its search stops and its list is marked truncated.
+    /// List at most M solutions per cube. If a cube has more, its search
+    /// stops and its list is marked truncated.
     #[arg(
         long,
         value_name = "M",
         requires = "listing",
         default_value_t = DEFAULT_MAX_SOLUTIONS,
         value_parser = cli::positive(),
-        display_order = 73
+        help_heading = LISTS
     )]
     max_solutions: usize,
-    /// With the three options above: stop a cube's search after SECONDS and
-    /// list what was found until then, marked as stopped. (Ctrl-C stops a
-    /// list the same way, with exit status 130.)
+    /// Stop a cube's search after SECONDS, and list what was found until then,
+    /// marked as stopped. (So does Ctrl-C, with exit status 130.)
     #[arg(
         long,
         value_name = "SECONDS",
         requires = "listing",
         value_parser = parse_time_limit,
-        display_order = 74
+        help_heading = LISTS
     )]
     time_limit: Option<std::time::Duration>,
     #[command(flatten)]
     metric: MetricArgs,
-    /// Solve with generators of your own instead of the face turns: move
-    /// sequences separated by commas, such as "U L, F R B" or "r, U, M"
-    /// (moves as in a scramble). With `--metric qtm` a move is a generator or
-    /// its inverse, with `htm` a generator repeated any number of times, in
-    /// either direction, and with `ctm` (or `cw`) a generator as it is
-    /// written. TABLE is one of `gen --generators` with the same moves;
-    /// generators of at most 2 million positions need none.
-    #[arg(long, value_name = "LIST", display_order = 81)]
+    /// Solve with moves of your own instead of the face turns: sequences
+    /// separated by commas, such as "U L, F R B" or "r, U, M".
+    ///
+    /// With `--metric qtm` a move is one of these generators or its inverse,
+    /// with `htm` a generator repeated any number of times, in either
+    /// direction, and with `cw` (or `ctm`) a generator as it is written.
+    /// Generators that reach at most 2 million positions need no table.
+    #[arg(long, value_name = "LIST", display_order = 1)]
     generators: Option<String>,
     #[command(flatten)]
     load: LoadArgs,
@@ -482,7 +481,8 @@ struct Args {
         long,
         value_name = "TABLE",
         conflicts_with_all = ["fast", "shm_remove"],
-        display_order = 95
+        display_order = 95,
+        help_heading = cli::LOADING
     )]
     shm_load: Option<String>,
     /// Remove TABLE's shared memory segment (as `ipcrm -M KEY`) and exit: its
@@ -491,12 +491,23 @@ struct Args {
         long,
         value_name = "TABLE",
         conflicts_with = "fast",
-        display_order = 96
+        display_order = 96,
+        help_heading = cli::LOADING
     )]
     shm_remove: Option<String>,
     #[command(flatten)]
     common: Common,
 }
+
+const SPEED: &str = "Many cubes, and speed";
+const LISTS: &str = "All solutions";
+
+const EXAMPLES: &str = "\
+Examples:
+  solve \"R U R' U' F2\"                      one cube
+  solve --metric qtm < scrambles.txt          a file of them, one per line
+  solve --generators \"U L, F R B\"            with moves of your own; asks for cubes
+  solve --all-optimal \"R L' F2\"              every optimal solution";
 
 const OUTPUT_HELP: &str = "\
 Output, one line per cube in completion order, then a summary:
@@ -511,7 +522,7 @@ cw. With --json, the same as JSON lines (\"length\" in the metric):
   {\"type\":\"solved\",\"index\":..,\"moves\":..,\"length\":..,\"metric\":\"htm\",\"nodes\":..,\"lookups\":..,\"seconds\":..,\"ok\":true}
   {\"type\":\"total\",\"cubes\":..,\"wall\":..,\"wall_per_cube\":..,\"nodes_per_cube\":..,\"threads\":..,\"lanes\":..,\"concurrency\":..,\"metric\":\"htm\"}
 
-With --fast:
+For one SCRAMBLE, and with --fast:
   table    <path>
   threads  <t> (all on this one cube)
   scramble <moves>
@@ -543,19 +554,19 @@ With --json: {\"type\":\"solutions\",\"index\":..,\"count\":..,\"optimal\":..,
 \"max_length\":..,\"truncated\":false,\"stopped\":null,\"complete_length\":..,
 \"metric\":\"htm\",\"by_length\":[{\"length\":..,\"count\":..}],
 \"solutions\":[{\"moves\":..,\"length\":..}],\"nodes\":..,\"lookups\":..,\"seconds\":..,
-\"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\"). With --fast: optimal,
-listed and (if so) truncated or stopped lines, then the solutions under a
-line per length.
+\"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\"). For one SCRAMBLE:
+optimal, listed and (if so) truncated or stopped lines, then the solutions
+under a line per length.
 
 With --metric stm, turns of slices are written M, E and S, and the moves after
-them as the cube is held then: M U for R L' B. JSON and --fast also have the
-face turns, as with --generators.
+them as the cube is held then: M U for R L' B. JSON and the output for one
+SCRAMBLE also have the face turns, as with --generators.
 
 With --generators, solutions are written in the generators, a count and a
 prime meaning repeats and the inverse: (U L)2' (F R B). JSON also has their
 face turns (\"turns\", after \"moves\" or \"solution\") and, in the total or
-the object of --fast, \"generators\". --fast also prints both, and table none
-(null in JSON) if the generators need none. Face turns are written as if the
+the object of one SCRAMBLE, \"generators\". For one SCRAMBLE both are printed
+too, and table none (null in JSON) if the generators need none. Face turns are written as if the
 centres never moved: M as R L', whichever way the cube is held then.";
 
 /// A line of `--json` output.
@@ -613,30 +624,51 @@ fn main() -> ExitCode {
     if args.common.print_completions::<Args>() {
         return ExitCode::SUCCESS;
     }
-    if args.fast && matches.value_source("table_flag") != Some(ValueSource::CommandLine) {
-        if args.generators.is_none() {
-            return cli::exit_status("solve", Err(no_table().into()));
-        }
-        args.table_flag = None;
-    }
     args.common.start();
-    let result = if let Some(path) = &args.shm_load {
-        // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
-        unsafe { args.load.shm_load(path) }
-    } else if let Some(path) = &args.shm_remove {
-        // SAFETY: the table segment follows the documented storage contract.
-        unsafe { args.load.shm_remove(path) }
-    } else if args.fast {
-        run_fast(&args, args.listing().as_ref())
-    } else {
-        run_batch(&args, args.listing().as_ref())
-    };
+    let table_named = matches.value_source("table_flag") == Some(ValueSource::CommandLine);
+    let result = args
+        .table_and_scramble(table_named)
+        .and_then(|(table, scramble)| {
+            args.table = table.or(args.table.take());
+            run(&args, scramble)
+        });
     cli::exit_status("solve", result)
 }
 
-/// `--fast` without `--table`.
-fn no_table() -> BadInput {
-    BadInput("--fast requires an explicit --table PATH".into())
+/// What `args` ask for, with the scramble on the command line if there is one.
+fn run(args: &Args, scramble: Option<String>) -> anyhow::Result<ExitCode> {
+    let faces = Moves::Faces(args.metric.metric);
+    if let Some(table) = &args.shm_load {
+        // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
+        return unsafe {
+            args.load
+                .shm_load(&tables::existing(table, faces, args.load)?)
+        };
+    }
+    if let Some(table) = &args.shm_remove {
+        // SAFETY: the table segment follows the documented storage contract.
+        return unsafe {
+            args.load
+                .shm_remove(&tables::existing(table, faces, args.load)?)
+        };
+    }
+    let listing = args.listing();
+    let listing = listing.as_ref();
+    if let Some(scramble) = scramble {
+        return run_one(args, &scramble, listing);
+    }
+    let is_terminal = std::io::stdin().is_terminal();
+    if args.fast && !is_terminal {
+        return run_one(args, &only_line()?, listing);
+    }
+    if args.warmup.is_some() {
+        return Err(BadInput("--warmup is for one SCRAMBLE, or --fast".into()).into());
+    }
+    if is_terminal {
+        run_prompt(args, listing)
+    } else {
+        run_batch(args, listing)
+    }
 }
 
 /// The cubes of the scrambles on stdin, one per line (blank lines skipped),
@@ -645,9 +677,6 @@ fn read_scrambles(
     count: usize,
     read: impl Fn(&str) -> Result<CubieCube, String>,
 ) -> anyhow::Result<Vec<CubieCube>> {
-    if std::io::stdin().is_terminal() {
-        return Err(BadInput("provide scrambles on stdin, one per line".into()).into());
-    }
     let mut cubes = Vec::new();
     for (n, line) in std::io::stdin().lock().lines().enumerate() {
         let line = line.context("cannot read stdin")?;
@@ -714,14 +743,16 @@ fn run_batch(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode>
     let metric = args.metric.metric;
     let set = args.generators()?;
     let set = set.as_ref();
-    let path = args.table_path(set)?;
     let god = god(metric, set);
-    if let Some(options) = listing {
-        start_listing(options, metric, god)?;
-    }
+    check_listing(args, set, listing)?;
     let cubes = read_scrambles(args.count.unwrap_or(usize::MAX), |line| {
         args.read_cube(line, set)
     })?;
+    let path = args.table(set)?;
+    let path = path.as_deref();
+    if listing.is_some() {
+        catch_interrupt();
+    }
     let concurrency = args.concurrency;
     let mode = TuneMode::of_concurrency(concurrency);
     let max_active = if concurrency == 0 {
@@ -842,20 +873,8 @@ fn print_total(
     Ok(())
 }
 
-/// Read one explicit scramble, rejecting empty or multi-cube input before
-/// loading a table. An explicitly supplied empty argument represents the
-/// solved cube; a blank stdin line is ignored, as in batch mode.
-fn fast_scramble(args: &Args) -> anyhow::Result<String> {
-    // (`TABLE`'s position starts the scramble.)
-    let words: Vec<&str> = (args.table.iter().chain(&args.scramble))
-        .map(String::as_str)
-        .collect();
-    if !words.is_empty() {
-        return Ok(words.join(" "));
-    }
-    if std::io::stdin().is_terminal() {
-        return Err(BadInput("provide a scramble as arguments or on stdin".into()).into());
-    }
+/// The one scramble on stdin (blank lines skipped).
+fn only_line() -> anyhow::Result<String> {
     let mut scramble = None;
     for line in std::io::stdin().lock().lines() {
         let line = line.context("cannot read stdin")?;
@@ -863,16 +882,12 @@ fn fast_scramble(args: &Args) -> anyhow::Result<String> {
             continue;
         }
         if scramble.is_some() {
-            return Err(BadInput(
-                "--fast accepts exactly one scramble; use batch mode for multiple lines".into(),
-            )
-            .into());
+            let message = "--fast is for exactly one scramble: leave it out for more";
+            return Err(BadInput(message.into()).into());
         }
         scramble = Some(line);
     }
-    scramble.ok_or_else(|| {
-        BadInput("no scramble provided; pass one as arguments or on stdin".into()).into()
-    })
+    scramble.ok_or_else(|| BadInput("no scramble on stdin".into()).into())
 }
 
 /// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,
@@ -893,13 +908,13 @@ fn length_mark(metric: Metric, length: usize) -> String {
     }
 }
 
-/// What `--fast` found.
+/// What was found for one cube.
 enum Found {
     Solution(Solution),
     List(Listing),
 }
 
-/// `Found` in `--fast`'s JSON object.
+/// `Found` in the JSON object of one cube.
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum FoundReport {
@@ -964,9 +979,9 @@ impl Found {
     }
 }
 
-/// `--fast`'s JSON object.
+/// The JSON object of one cube.
 #[derive(serde::Serialize)]
-struct FastReport<'a> {
+struct OneReport<'a> {
     /// (None: for a small group of generators.)
     table: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -983,110 +998,199 @@ struct FastReport<'a> {
     nodes_per_second: f64,
 }
 
-/// Solve the supplied scramble with all selected threads, or with `listing`
-/// list every solution within those limits. Table loading and an explicitly
-/// requested warm-up are excluded from the reported time.
-#[expect(clippy::cast_precision_loss, reason = "statistics")]
-fn run_fast(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
-    let metric = args.metric.metric;
-    let set = args.generators()?;
-    let set = set.as_ref();
-    let path = args.table_path(set)?;
-    let god = god(metric, set);
-    if let Some(options) = listing {
-        start_listing(options, metric, god)?;
-    }
-    let scramble = fast_scramble(args)?;
-    let parse = |text: &str| args.read_cube(text, set).map_err(BadInput);
-    // The warm-up cube if any, then the scramble's.
-    let mut cubes = Vec::new();
-    let warmup = args.warmup.as_deref().unwrap_or("");
-    if !warmup.trim().is_empty() {
-        cubes.push(parse(warmup)?);
-    }
-    let last = cubes.len();
-    cubes.push(parse(&scramble)?);
-    let threads = args.threads;
-    if !args.json {
-        println!("table    {}", path.unwrap_or("none"));
-        if let Some(set) = set {
-            println!("generators {}", set.text());
-        }
-        println!("threads  {threads} (all on this one cube)");
-        println!("scramble {scramble}");
-    }
-    // (`found`: None for a cube without a solution.)
-    let result = Mutex::new(None);
-    let keep = |i: usize, found: Option<Found>, stats: Stats, seconds: f64| {
-        if i == last {
-            *result.lock().unwrap_or_else(PoisonError::into_inner) = Some((found, stats, seconds));
-        }
-    };
-    let lanes = with_engine(args, set, path, TuneMode::OneCube, |engine, lanes| {
+/// Cubes solved one at a time, with all threads on each.
+struct OneCube<'a> {
+    args: &'a Args,
+    set: Option<&'a GeneratorSet>,
+    table: Option<&'a str>,
+    engine: &'a dyn Engine,
+    lanes: usize,
+    listing: Option<&'a Options<'a>>,
+}
+
+impl OneCube<'_> {
+    /// Solve `cube`, of `scramble`, or with `listing` list every solution
+    /// within those limits, and print that. Before it, `warmup` is solved.
+    #[expect(clippy::cast_precision_loss, reason = "statistics")]
+    fn run(
+        &self,
+        scramble: &str,
+        cube: CubieCube,
+        warmup: Option<CubieCube>,
+    ) -> anyhow::Result<()> {
+        let (args, threads) = (self.args, self.args.threads);
+        let metric = args.metric.metric;
+        let god = god(metric, self.set);
+        let cubes: Vec<CubieCube> = warmup.into_iter().chain([cube]).collect();
+        let last = cubes.len() - 1;
+        // (`found`: None for a cube without a solution.)
+        let result = Mutex::new(None);
+        let keep = |i: usize, found: Option<Found>, stats: Stats, seconds: f64| {
+            if i == last {
+                *result.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((found, stats, seconds));
+            }
+        };
         let run = Run {
             threads,
-            lanes,
+            lanes: self.lanes,
             max_active: 1,
         };
-        if let Some(options) = listing {
+        if let Some(options) = self.listing {
             let done = |i: usize, list: Listing, stats: Stats, seconds: f64| {
                 let found = (!list.unsolved(god)).then_some(Found::List(list));
                 keep(i, found, stats, seconds);
             };
             log::info!("listing, {metric}, {options:?}");
-            engine.list(&cubes, run, options, &done)?;
+            self.engine.list(&cubes, run, options, &done)?;
         } else {
             let done = |i: usize, solution: Option<Solution>, stats: Stats, seconds: f64| {
                 keep(i, solution.map(Found::Solution), stats, seconds);
             };
-            engine.solve(&cubes, run, &done)?;
+            self.engine.solve(&cubes, run, &done)?;
         }
-        Ok(lanes)
-    })?;
-    let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let Some((found, stats, seconds)) = result else {
-        // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
-        anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
-        return Ok(final_status(false));
-    };
-    let found = found.with_context(|| match god {
-        Some(god) => format!("no solution within {god} moves ({metric}): is the table damaged?"),
-        None => {
-            format!("no solution within {MAX_LENGTH} moves ({metric}), and searches go no further")
-        }
-    })?;
-    found.check()?;
-    // Match the precision of the plain-text solve output.
-    let seconds: f64 = format!("{seconds:.6}").parse()?;
-    let ms = seconds * 1000.0;
-    let nodes_per_second = if seconds > 0.0 {
-        stats.nodes as f64 / seconds
-    } else {
-        0.0
-    };
-    if args.json {
-        print_json(&FastReport {
-            table: path,
-            generators: set.map(GeneratorSet::text),
-            threads,
-            lanes,
-            scramble: &scramble,
-            found: found.report(metric),
-            nodes: stats.nodes,
-            lookups: stats.lookups,
-            seconds,
-            ms,
-            nodes_per_second,
+        let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let Some((found, stats, seconds)) = result else {
+            // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
+            anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
+            return Ok(());
+        };
+        let found = found.with_context(|| match god {
+            Some(god) => {
+                format!("no solution within {god} moves ({metric}): is the table damaged?")
+            }
+            None => format!(
+                "no solution within {MAX_LENGTH} moves ({metric}), and searches go no further"
+            ),
         })?;
-    } else {
-        found.print(metric, args.max_solutions);
-        println!(
-            "time     {ms:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
-            stats.nodes as f64 / 1e6,
-            nodes_per_second / 1e6
-        );
+        found.check()?;
+        // Match the precision of the plain-text solve output.
+        let seconds: f64 = format!("{seconds:.6}").parse()?;
+        let ms = seconds * 1000.0;
+        let nodes_per_second = if seconds > 0.0 {
+            stats.nodes as f64 / seconds
+        } else {
+            0.0
+        };
+        if args.json {
+            print_json(&OneReport {
+                table: self.table,
+                generators: self.set.map(GeneratorSet::text),
+                threads,
+                lanes: self.lanes,
+                scramble,
+                found: found.report(metric),
+                nodes: stats.nodes,
+                lookups: stats.lookups,
+                seconds,
+                ms,
+                nodes_per_second,
+            })?;
+        } else {
+            found.print(metric, args.max_solutions);
+            println!(
+                "time     {ms:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
+                stats.nodes as f64 / 1e6,
+                nodes_per_second / 1e6
+            );
+        }
+        Ok(())
     }
+}
+
+/// Solve `scramble` with all threads.
+fn run_one(args: &Args, scramble: &str, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let set = args.generators()?;
+    let set = set.as_ref();
+    check_listing(args, set, listing)?;
+    let read = |text: &str| args.read_cube(text, set).map_err(BadInput);
+    let warmup = args
+        .warmup
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
+    let warmup = warmup.map(read).transpose()?;
+    let cube = read(scramble)?;
+    let table = args.table(set)?;
+    let table = table.as_deref();
+    if listing.is_some() {
+        catch_interrupt();
+    }
+    if !args.json {
+        print_setting(args, set, table);
+        println!("scramble {scramble}");
+    }
+    with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
+        let one = OneCube {
+            args,
+            set,
+            table,
+            engine,
+            lanes,
+            listing,
+        };
+        one.run(scramble, cube, warmup)
+    })?;
     Ok(final_status(false))
+}
+
+/// Print what solves one cube.
+fn print_setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) {
+    println!("table    {}", table.unwrap_or("none"));
+    if let Some(set) = set {
+        println!("generators {}", set.text());
+    }
+    println!("threads  {} (all on this one cube)", args.threads);
+}
+
+/// Ask for scrambles on the terminal, and solve each with all threads.
+fn run_prompt(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let set = args.generators()?;
+    let set = set.as_ref();
+    check_listing(args, set, listing)?;
+    let table = args.table(set)?;
+    let table = table.as_deref();
+    if !args.json {
+        print_setting(args, set, table);
+    }
+    with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
+        let one = OneCube {
+            args,
+            set,
+            table,
+            engine,
+            lanes,
+            listing,
+        };
+        eprintln!("Type a scramble, such as R U2 F', and press Enter (Ctrl-D ends).");
+        let mut lines = std::io::stdin().lines();
+        let mut left = args.count.unwrap_or(usize::MAX);
+        while left > 0 {
+            eprint!("> ");
+            let Some(line) = lines.next().transpose().context("cannot read stdin")? else {
+                eprintln!();
+                break;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match args.read_cube(&line, set) {
+                Ok(cube) => {
+                    // (Ctrl-C ends a list, but not the prompt after it.)
+                    if listing.is_some() {
+                        catch_interrupt();
+                    }
+                    one.run(line.trim(), cube, None)?;
+                    release_interrupt();
+                    if !args.json {
+                        println!();
+                    }
+                    left -= 1;
+                }
+                Err(message) => eprintln!("{message}"),
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 impl Args {
@@ -1109,35 +1213,53 @@ impl Args {
         }
     }
 
-    /// The table to solve with the generators `set` (none: the face turns), or
-    /// `None` if they need none.
-    fn table_path(&self, set: Option<&GeneratorSet>) -> anyhow::Result<Option<&str>> {
-        // (With --fast, `TABLE`'s position starts the scramble.)
-        let positional = self.table.as_deref().filter(|_| !self.fast);
-        let path = positional.or(self.table_flag.as_deref());
-        match set {
+    /// The table and the scramble that the words of the command line are: a
+    /// scramble, or a table and maybe a scramble after it (unless
+    /// `table_named`, by --table).
+    fn table_and_scramble(
+        &self,
+        table_named: bool,
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+        let Some((first, rest)) = self.words.split_first() else {
+            return Ok((None, None));
+        };
+        let all = self.words.join(" ");
+        if table_named || self.is_scramble(&all) || self.is_scramble(first) {
+            return Ok((None, Some(all)));
+        }
+        if !tables::is_folder(first) {
+            std::fs::metadata(first).map_err(|error| {
+                BadInput(format!("{first:?} is no scramble, and no table: {error}"))
+            })?;
+        }
+        let scramble = (!rest.is_empty()).then(|| rest.join(" "));
+        Ok((Some(first.clone()), scramble))
+    }
+
+    /// Whether `text` is meant as a scramble or stickers.
+    fn is_scramble(&self, text: &str) -> bool {
+        match parse_cube(text) {
+            Ok(_) | Err(CubeInputError::Facelets(_)) => true,
+            Err(_) => self.generators.is_some() && Word::parse(text).is_ok(),
+        }
+    }
+
+    /// The table to solve with the generators `set` (none: the face turns),
+    /// made first if there is none, or `None` if they need none.
+    fn table(&self, set: Option<&GeneratorSet>) -> anyhow::Result<Option<String>> {
+        let given = self.table.as_deref();
+        let moves = match set {
             Some(set) if set.solvable().count() <= MAX_ORDER => {
-                if let Some(path) = path {
+                if let Some(path) = given {
                     log::info!("table {path}: not used, these generators need none");
                 }
-                Ok(None)
+                return Ok(None);
             }
-            Some(set) if path.is_none() => Err(BadInput(format!(
-                "these generators need a table: give {}, made with `gen --generators \"{}\" \
-                 --metric {} 4 auto TABLE`",
-                if self.fast {
-                    "--table TABLE"
-                } else {
-                    "a TABLE"
-                },
-                set.text(),
-                set.metric()
-            ))
-            .into()),
-            None if path.is_none() && self.fast => Err(no_table().into()),
-            None if path.is_none() => Err(BadInput("the face turns need a TABLE".into()).into()),
-            _ => Ok(path),
-        }
+            Some(set) => Moves::Generators(set),
+            None => Moves::Faces(self.metric.metric),
+        };
+        // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
+        unsafe { tables::table(given, moves, self.load, self.threads) }.map(Some)
     }
 
     /// What to list, if all solutions up to a length are asked for
@@ -1192,6 +1314,16 @@ fn catch_interrupt() {
         // SAFETY: the handler is async-signal-safe (see `interrupt`).
         unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
     }
+}
+
+/// Undo `catch_interrupt`, and forget a Ctrl-C.
+fn release_interrupt() {
+    #[cfg(unix)]
+    // SAFETY: the default handling.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+    }
+    INTERRUPTED.store(false, Ordering::SeqCst);
 }
 
 /// The exit status after the output: 130 if Ctrl-C ended a list (as a process
@@ -1307,7 +1439,7 @@ impl Listing {
         Ok(())
     }
 
-    /// Print `--fast`'s text lines (`OUTPUT_HELP`): the optimal length, how
+    /// Print the text lines of one cube (`OUTPUT_HELP`): the optimal length, how
     /// many solutions are listed up to which length (and whether there are
     /// more, or the search was stopped), then the solutions under a line per
     /// length.
@@ -1359,13 +1491,18 @@ fn god(metric: Metric, set: Option<&GeneratorSet>) -> Option<u8> {
     set.is_none().then(|| metric.max_target())
 }
 
-/// Before a listing: check its limits against the longest solutions searched
-/// for (`--max-length` above them is refused): `god`, or `MAX_LENGTH`. And let
-/// Ctrl-C stop it (also one while the table loads: the search then stops as it
-/// starts).
-fn start_listing(options: &Options, metric: Metric, god: Option<u8>) -> anyhow::Result<()> {
+/// Check the limits of `listing` against the longest solutions searched for
+/// (`--max-length` above them is refused).
+fn check_listing(
+    args: &Args,
+    set: Option<&GeneratorSet>,
+    listing: Option<&Options>,
+) -> anyhow::Result<()> {
+    let metric = args.metric.metric;
+    let god = god(metric, set);
     let longest = god.unwrap_or(MAX_LENGTH);
-    if options.max_length.is_some_and(|n| n > longest) {
+    let max_length = listing.and_then(|options| options.max_length);
+    if max_length.is_some_and(|n| n > longest) {
         let why = match god {
             Some(_) => "no position needs more moves, and searches go no further",
             None => "searches go no further",
@@ -1375,6 +1512,5 @@ fn start_listing(options: &Options, metric: Metric, god: Option<u8>) -> anyhow::
         ))
         .into());
     }
-    catch_interrupt();
     Ok(())
 }

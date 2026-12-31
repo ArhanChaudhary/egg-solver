@@ -48,10 +48,12 @@ pub fn in_folder(folder: &str, name: &str) -> String {
 }
 
 /// The table to solve `moves` with: the file `given`, or the best one for them
-/// in the folder `given` (none: `FOLDER`). If there is none, it is made.
+/// in the folder `given` (none: `FOLDER`). If that is smaller than the one
+/// that is made in seconds (`Recipe::first`), or there is none, this one is
+/// made, if there is room for it.
 ///
 /// # Errors
-/// If a table cannot be made.
+/// If there is no table and none can be made.
 /// # Safety
 /// As `LoadArgs::open`.
 pub unsafe fn table(
@@ -65,17 +67,23 @@ pub unsafe fn table(
         Some(path) if !is_folder(path) => return Ok(path.to_string()),
         folder => folder.unwrap_or(FOLDER),
     };
-    // SAFETY: the caller's contract.
-    match unsafe { find(folder, moves, load) } {
-        Some(path) => {
-            log::info!(
-                "table {path}: the best one in {folder} for {}",
-                moves.describe()
-            );
-            Ok(path)
-        }
-        None => make_first(folder, &Recipe::first(moves), threads),
+    if matches!(moves, Moves::Generators(_)) {
+        load.check_generators()?;
     }
+    // SAFETY: the caller's contract.
+    let found = unsafe { find(folder, moves, load) };
+    let path = match found {
+        Some(Found { path, rank }) if rank.0 >= first_bytes(moves) => path,
+        found => match (make_first(folder, &Recipe::first(moves), threads), found) {
+            (Err(error), Some(found)) if error.is::<BadInput>() => {
+                eprintln!("{} is used, a small table: {error:#}", found.path);
+                found.path
+            }
+            (made, _) => made?,
+        },
+    };
+    log::info!("table {path}: for {} in {folder}", moves.describe());
+    Ok(path)
 }
 
 /// `table`, but an error if there is none.
@@ -89,20 +97,24 @@ pub unsafe fn existing(given: &str, moves: Moves<'_>, load: LoadArgs) -> anyhow:
         return Ok(given.to_string());
     }
     // SAFETY: the caller's contract.
-    unsafe { find(given, moves, load) }
-        .ok_or_else(|| BadInput(format!("no table for {} in {given}", moves.describe())).into())
+    let found = unsafe { find(given, moves, load) };
+    let none = || BadInput(format!("no table for {} in {given}", moves.describe()));
+    Ok(found.ok_or_else(none)?.path)
 }
 
 /// A table in a folder.
 struct Found {
     path: String,
-    /// The better one of two is greater.
-    rank: (u64, Reverse<u8>, bool, u8),
+    rank: Rank,
 }
+
+/// How good a table is, the better one of two the greater: its bytes, how far
+/// its base is from the best one, whether it is dense, and its base.
+type Rank = (u64, Reverse<u8>, bool, u8);
 
 /// The best table of `moves` in `folder` that there is memory for: the largest,
 /// of those of a size the one with the base that is the best for it.
-unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<String> {
+unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<Found> {
     let files = std::fs::read_dir(folder).ok()?;
     let mut found: Vec<Found> = files
         .filter_map(|file| {
@@ -113,7 +125,7 @@ unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<String>
         })
         .collect();
     found.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.path.cmp(&b.path)));
-    let fits = |table: &&Found| {
+    let fits = |table: &Found| {
         // SAFETY: the caller's contract.
         let there = unsafe { load.has_memory(&table.path, moves) };
         if let Err(error) = &there {
@@ -121,13 +133,12 @@ unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<String>
         }
         there.is_ok()
     };
-    let best = found.iter().find(fits)?;
-    Some(best.path.clone())
+    found.into_iter().find(fits)
 }
 
 /// How good the file at `path` is as a table of `moves`, or `None` if it is
 /// none.
-fn rank(path: &str, moves: Moves<'_>) -> Option<(u64, Reverse<u8>, bool, u8)> {
+fn rank(path: &str, moves: Moves<'_>) -> Option<Rank> {
     if !Path::new(path).is_file() {
         return None;
     }
@@ -159,14 +170,15 @@ pub fn new_file(folder: &str, recipe: &Recipe<'_>) -> anyhow::Result<String> {
 /// Make the table `recipe` in `folder`, telling so.
 fn make_first(folder: &str, recipe: &Recipe<'_>, threads: usize) -> anyhow::Result<String> {
     let path = new_file(folder, recipe)?;
+    let bytes = recipe.bytes();
+    let smaller =
+        "make a smaller table first, e.g. `gen 2` with the same --metric and --generators";
+    let hint = format!("free space, use another folder (--table FOLDER) or {smaller}");
+    preflight::files(&[("the table", &path, bytes)], &hint)?;
+    let hint = format!("free memory or {smaller}");
+    let needed = bytes + preflight::GENERATOR_OVERHEAD;
+    preflight::memory("making and using the table", needed, &hint)?;
     once(&path, recipe, |partial| {
-        let bytes = recipe.bytes();
-        let smaller = "or make a smaller table first, e.g. `gen 2` with the same --metric and \
-                       --generators";
-        let hint = format!("free space, use another folder (--table DIR) {smaller}");
-        preflight::files(&[("the table", partial, bytes)], &hint)?;
-        let hint = format!("free memory {smaller}");
-        preflight::memory("the table", bytes + preflight::GENERATOR_OVERHEAD, &hint)?;
         eprintln!(
             "making the table {path} ({:.2} GiB), for later runs too",
             gib(bytes)
@@ -247,14 +259,27 @@ impl<'a> Recipe<'a> {
     }
 }
 
+/// The size of `Recipe::first` in bytes.
+fn first_bytes(moves: Moves<'_>) -> u64 {
+    match moves {
+        Moves::Faces(metric) => h48_bytes(FaceTable::first(metric).meta.k),
+        Moves::Generators(set) => table_bytes(set, first_k(set)),
+    }
+}
+
+/// The largest K for a table of `set` of at most 640 MiB, and of no more bytes
+/// than there are positions.
+fn first_k(set: &GeneratorSet) -> u32 {
+    let most = set.solvable().count().min(640 << 20);
+    let fits = |k: &u32| u128::from(table_bytes(set, *k)) <= most;
+    (0..=MAX_K).rev().find(fits).unwrap_or(0)
+}
+
 impl<'a> GeneratorTable<'a> {
-    /// The largest one of at most 640 MiB, and of no more bytes than there are
-    /// positions.
+    /// One of about half a GiB that is made in seconds.
     #[must_use]
     pub fn first(set: &'a GeneratorSet) -> Self {
-        let most = set.solvable().count().min(640 << 20);
-        let fits = |k: &u32| u128::from(table_bytes(set, *k)) <= most;
-        let k = (0..=MAX_K).rev().find(fits).unwrap_or(0);
+        let k = first_k(set);
         let base = quick_base(set, k);
         GeneratorTable { set, k, base }
     }

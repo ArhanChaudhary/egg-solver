@@ -34,7 +34,7 @@ pub struct Common {
     #[arg(short, long, action = clap::ArgAction::Count, global = true, display_order = 101)]
     verbose: u8,
     /// Print a shell completion script.
-    #[arg(long, value_name = "SHELL", exclusive = true, hide = true)]
+    #[arg(long, value_name = "SHELL", hide = true)]
     completions: Option<clap_complete::Shell>,
 }
 
@@ -88,18 +88,17 @@ impl Common {
 /// `--metric`: how solution lengths are counted.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct MetricArgs {
-    /// The metric of the search: `htm` (any face turn is one move), `qtm`
-    /// (quarter-turn metric: a half turn is two moves), `atm` (axial-turn
-    /// metric: turns of two opposite faces together are one move), `stm`
-    /// (slice-turn metric: any turn of a face or of a slice is one move) or
-    /// `cw` (clockwise quarter turns are the only moves). A search can use a
-    /// table of its own metric (which bounds it best) and those of the ones
-    /// before it in this order: ATM, STM, HTM, QTM, CW (`gen --metric ...`).
+    /// What counts as one move: `htm` any turn of a face, `qtm` a quarter turn,
+    /// `atm` turns of two opposite faces together, `stm` any turn of a face or
+    /// a slice, `cw` a clockwise quarter turn, the only moves then.
+    ///
+    /// A table of the same metric bounds a search best. One of a metric before
+    /// it in this order can be named too: ATM, STM, HTM, QTM, CW.
     #[arg(
         long,
         value_name = "htm|qtm|atm|stm|cw",
         default_value = "htm",
-        display_order = 80
+        display_order = 1
     )]
     pub metric: Metric,
 }
@@ -190,26 +189,32 @@ pub fn positive() -> clap::builder::RangedU64ValueParser<usize> {
     clap::builder::RangedU64ValueParser::new().range(1..)
 }
 
+/// The help heading of the options for loading tables.
+pub const LOADING: &str = "Loading the table";
+
 /// How a table file is brought into memory.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct LoadArgs {
-    /// How to load the table: `map` the file, `copy` it into memory (with
-    /// transparent huge pages), `shm`: attach its shared memory segment,
-    /// made from the file first if there is none (Linux; the segment stays
-    /// until reboot or `solve --shm-remove`, see README.md "Shared memory"),
-    /// or `auto`: the table's segment if one is there, else map on
-    /// hugetlbfs, /dev/shm and other systems than Linux, else copy.
+    /// How to load the table: `map` the file, `copy` it into memory, attach
+    /// its shared memory (`shm`), or the best of these (`auto`).
+    ///
+    /// `copy` uses transparent huge pages. `shm` makes the shared memory
+    /// segment from the file first if there is none (Linux; it stays until
+    /// reboot or `solve --shm-remove`, see "Shared memory" in the user guide).
+    /// `auto` is the table's segment if one is there, else `map` on hugetlbfs,
+    /// /dev/shm and other systems than Linux, else `copy`.
     #[arg(
         long,
         value_name = "auto|map|copy|shm",
         env = crate::env::name("EGG_SOLVER_LOAD"),
         default_value = "auto",
         value_parser = parse_load_mode,
-        display_order = 90
+        display_order = 90,
+        help_heading = LOADING
     )]
     pub load: LoadMode,
     /// The same as `--load shm` (and overrides it).
-    #[arg(long, display_order = 91)]
+    #[arg(long, display_order = 91, help_heading = LOADING)]
     pub shm: bool,
     /// With `map` and `shm`: read (map) the whole table at start (1), or each
     /// page on first use (0).
@@ -220,7 +225,8 @@ pub struct LoadArgs {
         default_value = "1",
         value_parser = parse_prefault,
         action = clap::ArgAction::Set,
-        display_order = 92
+        display_order = 92,
+        help_heading = LOADING
     )]
     pub prefault: bool,
     /// With `shm`: the page sizes a new segment may get, tried largest first
@@ -231,7 +237,8 @@ pub struct LoadArgs {
         env = crate::env::name("EGG_SOLVER_SHM_PAGES"),
         default_value = "1g,2m,4k",
         value_parser = parse_shm_pages,
-        display_order = 93
+        display_order = 93,
+        help_heading = LOADING
     )]
     pub shm_pages: ShmPages,
     /// The shared memory segment's key [default: 0x636f (ASCII "co"), then
@@ -241,7 +248,8 @@ pub struct LoadArgs {
         value_name = "KEY",
         env = crate::env::name("EGG_SOLVER_SHM_KEY"),
         value_parser = parse_shm_key,
-        display_order = 94
+        display_order = 94,
+        help_heading = LOADING
     )]
     pub shm_key: Option<u32>,
 }
@@ -333,11 +341,8 @@ impl LoadArgs {
     /// # Safety
     /// As `generators::table::Table::open`.
     pub unsafe fn open_generators(self, path: &str, set: &GeneratorSet) -> anyhow::Result<Table> {
+        self.check_generators()?;
         let options = self.options();
-        if options.mode == LoadMode::Shm {
-            let message = "tables of generators have no shared memory segments: use --load map";
-            return Err(BadInput(message.into()).into());
-        }
         let cannot_open = || BadInput(format!("cannot open table {path}"));
         let header = Header::read(path).with_context(cannot_open)?;
         let header = header.ok_or_else(|| {
@@ -381,6 +386,15 @@ impl LoadArgs {
                 None => Ok(()),
             },
         }
+    }
+
+    /// Whether a table of generators can be loaded this way.
+    fn check_generators(self) -> anyhow::Result<()> {
+        if self.options().mode == LoadMode::Shm {
+            let message = "tables of generators have no shared memory segments: use --load map";
+            return Err(BadInput(message.into()).into());
+        }
+        Ok(())
     }
 
     /// `preflight` for a table of generators.

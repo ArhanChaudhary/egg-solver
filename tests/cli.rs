@@ -127,6 +127,8 @@ fn start(binary: &str, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> std:
     let mut command = Command::new(binary);
     command
         .args(args)
+        // (Tables without a name go to a folder in the current one.)
+        .current_dir(scratch())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -455,8 +457,8 @@ fn sticker_strings_are_cubes() {
     check_refused(&out, "line 2: cannot parse \"hello\"");
 }
 
-/// Empty input and missing table flags must fail without opening a table or
-/// starting a hidden solve. The nonexistent path makes that ordering visible.
+/// Input without a scramble fails before a table is opened (the path of none
+/// shows that).
 #[test]
 fn solve_requires_explicit_input() {
     let missing = scratch_file("not-a-table");
@@ -467,12 +469,12 @@ fn solve_requires_explicit_input() {
             assert_eq!(text(&out.stdout), "");
         }
     }
-    for args in [vec!["--fast", "R"], vec!["--fast", &missing, "R"]] {
-        check_refused(&run(SOLVE, &args, ""), "--table");
+    let neither = format!("{missing:?} is no scramble, and no table: ");
+    for args in [&[&missing[..], "R"][..], &["--fast", &missing, "R"]] {
+        check_refused(&run(SOLVE, args, ""), &neither);
     }
-    let env = [("EGG_SOLVER_TABLE", missing.as_str())];
-    let out = run_env(SOLVE, &["--fast", "R"], "", &env);
-    check_refused(&out, "explicit --table");
+    let out = run(SOLVE, &["--table", &missing, "--warmup", "U"], "R\n");
+    check_refused(&out, "--warmup is for one SCRAMBLE");
     let out = run(SOLVE, &["--fast", "--table", &missing], "R\nU\n");
     check_refused(&out, "exactly one scramble");
     assert_eq!(text(&out.stdout), "");
@@ -906,7 +908,7 @@ fn exit_statuses() {
     assert_eq!(status(GEN, &["5", "auto", &missing, "0:8:x"], ""), Some(2));
     assert_eq!(status(GEN, &["stamp", table, "0", "13"], ""), Some(2));
     assert_eq!(status(BENCH, &[&missing, "stream", "0", "1"], ""), Some(2));
-    let out = run(SOLVE, &[&missing], "R U\n");
+    let out = run(SOLVE, &["--table", &missing], "R U\n");
     let message = format!("solve: cannot open table: {missing}: No such file");
     assert!(
         text(&out.stderr).starts_with(&message),
@@ -1486,14 +1488,6 @@ fn generators_refused() {
         );
     }
     let solve = |more: &[&str], stdin: &str| run(SOLVE, &[more, &TWO, &qtm].concat(), stdin);
-    check_refused(
-        &solve(&[], "U\n"),
-        "give a TABLE, made with `gen --generators \"U L, F R B\"",
-    );
-    check_refused(
-        &solve(&["--fast", "U"], ""),
-        "give --table TABLE, made with",
-    );
     let long = "U L ".repeat(1100) + ", F R B";
     check_refused(
         &make(&["--generators", &long]),
@@ -1526,6 +1520,182 @@ fn generators_refused() {
     let out = run(GEN, &["check", &damaged], "");
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stdout).contains("MISMATCH checksum"));
+}
+
+/// The names of the files in `folder`, sorted.
+fn files_in(folder: &str) -> Vec<String> {
+    let files = std::fs::read_dir(folder).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
+}
+
+/// Of runs at the same time without a table one makes it, in the folder
+/// `tables`, and the others and later ones use it, also with the generators in
+/// another order.
+#[test]
+fn a_missing_table_is_made() {
+    let args = |generators| ["--metric", "cw", "--generators", generators, "-t", "2"];
+    let first: Vec<_> = (0..3)
+        .map(|_| start(SOLVE, &args("R, U"), "(R U)'\n(U R U)'\nR'\nU'\n", &[]))
+        .collect();
+    let made = first.into_iter().map(|child| {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(lengths_of(&ok(&out)), [2, 3, 1, 1]);
+        text(&out.stderr)
+            .matches("making the table tables/cw-R_U-k2-base17 (0.04 GiB)")
+            .count()
+    });
+    assert_eq!(made.sum::<usize>(), 1);
+    let tables = scratch_file("tables");
+    let ours = |name: &String| name.starts_with("cw-R_U");
+    let files: Vec<String> = files_in(&tables).into_iter().filter(ours).collect();
+    assert_eq!(files, ["cw-R_U-k2-base17"]);
+    let later = run(SOLVE, &[&args("U, R")[..], &["(R U)'"]].concat(), "");
+    assert_eq!(text(&later.stderr), "");
+    let head = "table    tables/cw-R_U-k2-base17\ngenerators U, R\n";
+    assert!(ok(&later).starts_with(head), "{}", text(&later.stdout));
+    ok(&run(GEN, &["check", "tables/cw-R_U-k2-base17"], ""));
+}
+
+/// In a folder, `solve` takes the largest table of its metric, and none that is
+/// not complete or that there is no memory for. (With so little room, no larger
+/// one is made.)
+#[test]
+fn tables_are_found_in_a_folder() {
+    let folder = scratch_file("some-tables");
+    let gen = |args: &[&str]| run(GEN, &[args, &["-t", "4"]].concat(), "");
+    let slash = format!("{folder}/");
+    let h0 = format!("{folder}/htm-h0-base7");
+    // `gen` prints where a table is, and does not make one twice.
+    assert_eq!(ok(&gen(&["0", "auto", &slash])), format!("{h0}\n"));
+    let again = gen(&["0", "auto", &folder]);
+    assert_eq!(ok(&again), format!("{h0}\n"));
+    assert_eq!(text(&again.stderr), format!("{h0} is there already\n"));
+    ok(&gen(&["0", "4", &folder, "--metric", "atm"]));
+    ok(&gen(&["1", "6", &format!("{folder}/of any name")]));
+    std::fs::copy(&h0, format!("{folder}/htm-h9-base9.partial")).unwrap();
+    std::fs::write(format!("{folder}/htm-h8-base9"), vec![0; 1 << 20]).unwrap();
+    let table_of = |limit: &str, args: &[&str]| {
+        let env = [("EGG_SOLVER_PREFLIGHT_LIMIT", limit)];
+        let out = run_env(
+            SOLVE,
+            &[args, &["--table", &folder, "-t", "2", "R U"]].concat(),
+            "",
+            &env,
+        );
+        let log = text(&out.stderr);
+        assert!(log.contains("is used, a small table: "), "{log}");
+        let output = ok(&out);
+        let table = output
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("table    "));
+        table.unwrap().rsplit('/').next().unwrap().to_string()
+    };
+    assert_eq!(table_of("340000000", &[]), "of any name");
+    assert_eq!(table_of("310000000", &[]), "htm-h0-base7");
+    assert_eq!(
+        table_of("340000000", &["--metric", "atm"]),
+        "atm-h0-base4-dense"
+    );
+    // None at all.
+    let low = [("EGG_SOLVER_PREFLIGHT_LIMIT", "340000000")];
+    let args = ["--table", &folder, "--metric", "qtm", "R U"];
+    check_refused(
+        &run_env(SOLVE, &args, "", &low),
+        "make a smaller table first",
+    );
+    let args = ["--metric", "qtm", "--shm-load", &folder];
+    check_refused(&run(SOLVE, &args, ""), "no table for --metric qtm in ");
+}
+
+/// The words of the command line: a scramble, or a table and a scramble.
+#[test]
+fn solve_scramble_arguments() {
+    let table = h0();
+    for args in [
+        &["--table", table, "R U F"][..],
+        &["--table", table, "R", "U", "F"],
+        &[table, "R U F"],
+        &[table, "R", "U", "F"],
+        &[table, "--fast", "R", "U", "F"],
+        &[table, "-c", "1", "R U F"],
+    ] {
+        // (stdin is not read.)
+        let output = ok(&run(SOLVE, &[args, &["-t", "2"]].concat(), "U\n"));
+        assert!(output.contains("\nsolution F' U' R'\n"), "{output}");
+    }
+    let env = [("EGG_SOLVER_TABLE", table)];
+    let output = ok(&run_env(SOLVE, &["R U F"], "", &env));
+    assert!(
+        output.starts_with(&format!("table    {table}\n")),
+        "{output}"
+    );
+    for bad in ["R U X", "nothing"] {
+        let message = format!("{bad:?} is no scramble, and no table: ");
+        check_refused(&run_env(SOLVE, &[bad], "", &env), &message);
+    }
+    check_refused(
+        &run_env(SOLVE, &["R", "X"], "", &env),
+        "cannot parse \"R X\"",
+    );
+}
+
+/// On a terminal `solve` asks for scrambles until the end of the input.
+#[test]
+#[cfg(unix)]
+fn solve_asks_on_a_terminal() {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::ptr::null_mut;
+    let (mut ours, mut theirs) = (0, 0);
+    // SAFETY: valid out-pointers, and no name, settings or size.
+    let opened = unsafe {
+        libc::openpty(
+            &raw mut ours,
+            &raw mut theirs,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    // SAFETY: two new descriptors of our own.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    let mut keyboard = std::fs::File::from(ours);
+    // (4 is Ctrl-D.)
+    std::io::Write::write_all(&mut keyboard, b"R U F\nhello\n\nR2\n\x04").unwrap();
+    let out = Command::new(SOLVE)
+        .args(["--table", h0(), "-t", "2"])
+        .stdin(theirs)
+        .output()
+        .unwrap();
+    let output = ok(&out);
+    let solutions = output.lines().filter(|line| line.starts_with("solution "));
+    let solutions: Vec<&str> = solutions.collect();
+    assert_eq!(solutions, ["solution F' U' R'", "solution R2"]);
+    assert_eq!(output.matches("table    ").count(), 1, "{output}");
+    let log = text(&out.stderr);
+    assert!(log.contains("cannot parse \"hello\""), "{log}");
+}
+
+/// The thread count of the environment does not get in the way of the other
+/// commands of `gen`, nor of the completions.
+#[test]
+fn gen_commands_with_threads_set() {
+    let env = [("EGG_SOLVER_THREADS", "2")];
+    ok(&run_env(GEN, &["check", h0()], "", &env));
+    ok(&run_env(GEN, &["compare", h0(), h0()], "", &env));
+    for binary in [GEN, SOLVE] {
+        ok(&run_env(binary, &["--completions", "bash"], "", &env));
+    }
+    let bad = [("EGG_SOLVER_THREADS", "none")];
+    let out = scratch_file("never-made");
+    check_refused(
+        &run_env(GEN, &["0", "6", &out], "", &bad),
+        "expected 1 or more",
+    );
 }
 
 /// A cube's list in `solve`'s text output with `--all-optimal`, `--plus` or
