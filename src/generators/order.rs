@@ -17,7 +17,7 @@
 //! before alone.)
 
 use super::effect::Effect;
-use super::set::{GeneratorSet, MoveIndex};
+use super::set::{full_coordinate, GeneratorSet, MoveIndex};
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
 use crate::simd::Cube;
@@ -300,10 +300,28 @@ pub(crate) struct Side {
     /// Each move (`Moves::at`) seen from the other side: what comes before
     /// its cube.
     pub(crate) other: Vec<Cube>,
+    /// Of each move, a number that it has in common with those that lead to
+    /// the same table entry on the other side (from any cube), and `Side::OWN`
+    /// if that is the entry that the other side's cube has before the move.
+    /// (If there is one grip.)
+    pub(crate) entries: Vec<u16>,
     pub(crate) order: Order,
 }
 
 impl Side {
+    pub(crate) const OWN: u16 = 0;
+
+    /// `Side::entries` of moves that do `other` to the other side.
+    fn entries(other: &[Cube]) -> Vec<u16> {
+        let own = (full_coordinate(Cube::solved()), Side::OWN);
+        let mut known: HashMap<_, _> = HashMap::from([own]);
+        let numbers = other.iter().map(|&cube| {
+            let next = u16::try_from(known.len()).unwrap_or(u16::MAX);
+            *known.entry(full_coordinate(cube)).or_insert(next)
+        });
+        numbers.collect()
+    }
+
     pub(crate) fn both(set: &GeneratorSet) -> [Side; 2] {
         let moves = set.moves().iter();
         let effects: Vec<Effect> = moves.clone().map(|mv| set.effect(mv)).collect();
@@ -312,8 +330,10 @@ impl Side {
         let generators = (set.metric() == Metric::Htm).then_some(&generators[..]);
         [effects, inverses].map(|effects| {
             let turns = Moves::new(set, &effects);
+            let other: Vec<Cube> = turns.cubes.iter().map(|cube| cube.inverse()).collect();
             Side {
-                other: turns.cubes.iter().map(|cube| cube.inverse()).collect(),
+                entries: Side::entries(&other[..effects.len()]),
+                other,
                 order: Order::new(&turns, generators),
                 moved: turns,
             }

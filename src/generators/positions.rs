@@ -53,12 +53,11 @@ impl<'s> Positions<'s> {
         let solved = Step { mv: 0, length: 0 };
         positions.insert(key(&CubieCube::SOLVED), solved);
         let effects: Vec<Effect> = set.moves().iter().map(|mv| set.effect(mv)).collect();
-        // What undoes each move, by generator.
-        let undo: Vec<(MoveIndex, usize, Effect)> = (0..)
+        // What undoes each move, with its group.
+        let undo: Vec<(MoveIndex, MoveIndex, Effect)> = (0..)
             .zip(set.moves().iter().zip(&effects))
-            .map(|(i, (mv, effect))| (i, mv.generator, effect.inverse()))
+            .map(|(i, (mv, effect))| (i, mv.group, effect.inverse()))
             .collect();
-        let any_repeat = set.metric() == Metric::Htm;
         let mut last = vec![CubieCube::SOLVED];
         for length in 1.. {
             let mut next = Vec::new();
@@ -71,11 +70,9 @@ impl<'s> Positions<'s> {
                                 entry.insert(Step { mv: *mv, length });
                                 next.push(before);
                             }
-                            // (All repeats of a generator lead to the same
-                            // positions: those were found from there.)
-                            Entry::Occupied(entry) if any_repeat && entry.get().length < length => {
-                                break
-                            }
+                            // (Those before the other moves of the group are
+                            // a move from it: they were found from there.)
+                            Entry::Occupied(entry) if entry.get().length + 1 < length => break,
                             Entry::Occupied(_) => {}
                         }
                     }

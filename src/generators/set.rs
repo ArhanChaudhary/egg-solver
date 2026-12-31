@@ -13,9 +13,11 @@
 use super::effect::{from_first, Effect};
 use super::group::Solvable;
 use super::word::{repeated, Word, WordError};
+use crate::coord::{cocsep, edge_key};
 use crate::cubie::{format_moves, symmetries, CubieCube};
 use crate::layers::{face_turns, layer, Grip};
 use crate::metric::Metric;
+use crate::simd::Cube;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -97,7 +99,14 @@ pub struct Move {
     /// How often. (Negative: its inverse as often.)
     pub power: i32,
     pub effect: Effect,
+    /// The first move of its group: any two moves of a group are one move
+    /// apart, in either order of making them.
+    pub group: MoveIndex,
 }
+
+/// The most moves of a set whose groups are looked for. (Those of a set with
+/// more are the repeats of a generator.)
+const MAX_GROUPED: usize = 2_000;
 
 /// The symmetries of a set of generators, by their numbers in
 /// `cubie::symmetries`: a cube and what it is seen as through one of them are
@@ -160,6 +169,7 @@ impl GeneratorSet {
                         generator: i,
                         power: if backwards { power - order } else { power },
                         effect,
+                        group: 0,
                     });
                 }
             }
@@ -187,13 +197,56 @@ impl GeneratorSet {
             let effects = generators.iter().map(|generator| generator.word.effect);
             effects.map(|e| seen_from_first(&grips, grip, &e)).collect()
         });
-        Ok(GeneratorSet {
+        let mut set = GeneratorSet {
             metric,
             generators,
             moves,
             grips,
             solvable,
-        })
+        };
+        set.group_moves();
+        Ok(set)
+    }
+
+    /// Put the moves of each group next to one another, and in a group those
+    /// that do the same to the coordinates of the other side's cube.
+    fn group_moves(&mut self) {
+        let effects: Vec<Effect> = self.moves.iter().map(|mv| self.effect(mv)).collect();
+        let undone: Vec<Effect> = effects.iter().map(Effect::inverse).collect();
+        let is_move: HashSet<&Effect> = effects.iter().collect();
+        let is_apart = |a: usize, b: usize| {
+            is_move.contains(&undone[a].then(&effects[b]))
+                && is_move.contains(&undone[b].then(&effects[a]))
+                && is_move.contains(&effects[a].then(&undone[b]))
+                && is_move.contains(&effects[b].then(&undone[a]))
+        };
+        let n = effects.len();
+        let is_large = n > MAX_GROUPED;
+        let are_repeats = self.metric == Metric::Htm;
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for i in 0..n {
+            let fits = |group: &&mut Vec<usize>| {
+                if is_large {
+                    are_repeats && self.moves[group[0]].generator == self.moves[i].generator
+                } else {
+                    group.iter().all(|&other| is_apart(other, i))
+                }
+            };
+            match groups.iter_mut().find(fits) {
+                Some(group) => group.push(i),
+                None => groups.push(vec![i]),
+            }
+        }
+        let mut moves = Vec::with_capacity(n);
+        for mut group in groups {
+            group.sort_by_key(|&i| full_coordinate(Cube::from_cubie(&undone[i].cube)));
+            let first = MoveIndex::try_from(moves.len()).unwrap_or(0);
+            moves.extend(group.iter().map(|&i| Move {
+                group: first,
+                ..self.moves[i]
+            }));
+        }
+        self.moves = moves;
     }
 
     #[must_use]
@@ -206,7 +259,7 @@ impl GeneratorSet {
         &self.generators
     }
 
-    /// The moves, those of each generator one after the other.
+    /// The moves, those of each group one after the other.
     #[must_use]
     pub fn moves(&self) -> &[Move] {
         &self.moves
@@ -399,6 +452,13 @@ impl GeneratorSet {
     }
 }
 
+/// All that a table can say of a cube: what does the same to two cubes that
+/// have this in common (moves of the other side of a search) leads to cubes
+/// that have it in common, seen through any symmetry.
+pub(super) fn full_coordinate(cube: Cube) -> (usize, u64) {
+    (cocsep(cube), edge_key(cube))
+}
+
 /// Whether `moves` do the same, in some order, however the cube is held, and
 /// each of them turns the whole cube only as it stays the same move.
 fn any_grip_is_the_first(moves: &[Move]) -> bool {
@@ -473,6 +533,34 @@ mod tests {
     }
 
     #[test]
+    fn groups_of_moves() {
+        let sizes = |text: &str, metric| {
+            let set = set(text, metric);
+            let groups = set.moves().chunk_by(|a, b| a.group == b.group);
+            let mut first = 0;
+            let check = |group: &[Move]| {
+                assert_eq!(usize::from(group[0].group), first);
+                first += group.len();
+                group.len()
+            };
+            groups.map(check).collect::<Vec<_>>()
+        };
+        const FACES: &str = "U, D, R, L, F, B";
+        assert_eq!(sizes(FACES, Metric::Htm), [3; 6]);
+        assert_eq!(sizes(FACES, Metric::Qtm), [1; 12]);
+        assert_eq!(sizes(FACES, Metric::Cw), [1; 6]);
+        // The turns of an axis, in whatever order they are given.
+        let axis = |a, b| format!("{a} {b}, {b}, {a} {b}', {a} {b}2, {a}, {a}2 {b}");
+        let axes = [axis("U", "D"), axis("R", "L"), axis("F", "B")];
+        assert_eq!(sizes(&axes.join(","), Metric::Htm), [15; 3]);
+        let mixed = "U, R, F, D, L, B, U D, R L, F B, U D', R L', F B', U D2, R L2, F B2, \
+                     U2 D, R2 L, F2 B";
+        assert_eq!(sizes(mixed, Metric::Htm), [15; 3]);
+        assert_eq!(sizes("U L, F R B", Metric::Htm), [104, 89]);
+        assert_eq!(sizes("U2, D2, U2 D2", Metric::Qtm), [3]);
+    }
+
+    #[test]
     fn symmetries_of_sets() {
         const FACES: &str = "U, D, R, L, F, B";
         const IDENTITY: Option<u8> = Some(0);
@@ -528,8 +616,8 @@ mod tests {
             ("U, U'", Metric::Cw, &["U", "U'"]),
             ("U U', R", Metric::Qtm, &["R", "R'"]),
             ("U2, R", Metric::Qtm, &["U2", "R", "R'"]),
-            ("U2, U", Metric::Htm, &["U2", "U", "U'"]),
-            ("U', R2", Metric::Htm, &["U'", "(U')2", "(U')'", "R2"]),
+            ("U2, U", Metric::Htm, &["U", "U'", "U2"]),
+            ("U', R2", Metric::Htm, &["U'", "(U')'", "(U')2", "R2"]),
         ] {
             assert_eq!(moves(&set(text, metric)), expected, "{text}");
         }

@@ -547,6 +547,39 @@ mod tests {
         }
     }
 
+    /// Moves that are said to lead to the same entry on the other side do.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn entries_in_common() {
+        let mut rng = Rng(9);
+        for (text, metric, own, others) in [
+            ("U, D, R, L, F, B", Metric::Htm, 6, 6),
+            ("U, D, R, L, F, B", Metric::Qtm, 0, 6),
+            ("U, D, R, L, F, B", Metric::Cw, 0, 6),
+            ("U, D, U D, U D', U D2, U2 D, R2", Metric::Htm, 4, 3),
+            ("U, R, F", Metric::Htm, 3, 3),
+            ("U L, F R B", Metric::Qtm, 0, 4),
+        ] {
+            let set = GeneratorSet::parse(text, metric).unwrap();
+            let table = Table::generate(&set, 1, 1, 1, |_| {}).unwrap();
+            for (side, moves) in table.sides.iter().enumerate() {
+                let numbers: HashSet<u16> = moves.entries.iter().copied().collect();
+                let n_own = moves.entries.iter().filter(|n| **n == Side::OWN).count();
+                let has_own = usize::from(n_own > 0);
+                assert_eq!((n_own, numbers.len() - has_own), (own, others), "{text}");
+                for _ in 0..50 {
+                    let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
+                    let entry = |cube| table.index(cube, 1 - side, 0);
+                    let mut known = HashMap::from([(Side::OWN, entry(cube))]);
+                    for (number, other) in moves.entries.iter().zip(&moves.other) {
+                        let entry = entry(other.compose(cube));
+                        assert_eq!(*known.entry(*number).or_insert(entry), entry, "{text}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The entries of cubes are those of the H48 tables, with all edges' parts
     /// or without the places of the S-slice.
     #[test]
