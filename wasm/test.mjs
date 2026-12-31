@@ -291,7 +291,7 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     fail(`${name}: solveAll in ATM: ${JSON.stringify(axial)}`);
   }
   // Slice-turn metric: `M`, `E` and `S` are moves, and the moves after them are called as the cube is held.
-  const stmTable = await solver.generateTable(0, 0, { metric: 'stm' });
+  const stmTable = await solver.generateTable(0, 6, { metric: 'stm' });
   if (stmTable.metric !== 'stm') fail(`${name}: generated a ${stmTable.metric} table`);
   const count = (moves) => moves === '' ? 0 : moves.split(' ').length;
   const stmMany = solver.solveMany([...scrambles, "M E'", "U M' U2 M"], { lanes: 4 });
