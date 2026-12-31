@@ -9,6 +9,7 @@
 pub mod make;
 pub mod preflight;
 pub mod progress;
+pub mod tables;
 
 use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;
@@ -346,14 +347,8 @@ impl LoadArgs {
             ))
             .into());
         }
+        self.preflight_generators(path, &header)?;
         let mode = options.mode_for(path);
-        if mode == LoadMode::Copy {
-            preflight::memory(
-                &format!("copying table {path} into memory"),
-                header.data_bytes(),
-                "map it (--load map) or use a smaller table",
-            )?;
-        }
         let start = Instant::now();
         // SAFETY: the caller's contract.
         let table = unsafe { Table::open(path, set, &options) }.with_context(cannot_open)?;
@@ -365,6 +360,33 @@ impl LoadArgs {
             start.elapsed().as_secs_f64()
         );
         Ok(table)
+    }
+
+    /// Whether there is memory for the table of `moves` at `path`.
+    ///
+    /// # Safety
+    /// As `open`.
+    unsafe fn has_memory(self, path: &str, moves: tables::Moves<'_>) -> anyhow::Result<()> {
+        match moves {
+            // SAFETY: the caller's contract.
+            tables::Moves::Faces(_) => unsafe { self.preflight(path) },
+            tables::Moves::Generators(_) => match Header::read(path)? {
+                Some(header) => self.preflight_generators(path, &header),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// `preflight` for a table of generators.
+    fn preflight_generators(self, path: &str, header: &Header) -> anyhow::Result<()> {
+        if self.options().mode_for(path) != LoadMode::Copy {
+            return Ok(());
+        }
+        preflight::memory(
+            &format!("copying table {path} into memory"),
+            header.data_bytes(),
+            "map it (--load map) or use a smaller table",
+        )
     }
 
     /// Before the table is loaded: that the memory for it is there

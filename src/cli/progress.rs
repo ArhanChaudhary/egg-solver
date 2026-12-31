@@ -6,8 +6,20 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::io::IsTerminal as _;
 
 /// Shows the generators' progress (`egg_solver::gen::progress`) on a progress
-/// bar, their lines above it.
-struct BarReporter(ProgressBar);
+/// bar.
+struct BarReporter {
+    bar: ProgressBar,
+    lines: Lines,
+}
+
+/// Where the lines of the table generators go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lines {
+    /// To stderr, above the bar if there is one.
+    Shown,
+    /// To the log.
+    Logged,
+}
 
 /// The progress bar of a long step, on stderr if it is a terminal (else
 /// hidden: never in logs or pipes).
@@ -36,27 +48,31 @@ pub fn spinner(message: String) -> ProgressBar {
 
 impl progress::Reporter for BarReporter {
     fn line(&self, line: &str) {
-        self.0.println(line);
+        match self.lines {
+            Lines::Shown => self.bar.println(line),
+            Lines::Logged => log::info!("{line}"),
+        }
     }
 
     fn start(&self, name: &str, total: u64) {
-        self.0.reset();
-        self.0.set_length(total);
-        self.0.set_message(name.to_string());
+        self.bar.reset();
+        self.bar.set_length(total);
+        self.bar.set_message(name.to_string());
     }
 
     fn advance(&self, units: u64) {
-        self.0.inc(units);
+        self.bar.inc(units);
     }
 }
 
 /// A bar named `name` that shows the progress of the table generators
-/// (hidden off a terminal, where their lines go to stderr).
+/// (hidden off a terminal).
 #[must_use]
-pub fn generation(name: String) -> ProgressBar {
+pub fn generation(name: String, lines: Lines) -> ProgressBar {
     let bar = progress_bar(name);
-    if !bar.is_hidden() {
-        progress::install(Box::new(BarReporter(bar.clone())));
+    if lines == Lines::Logged || !bar.is_hidden() {
+        let bar = bar.clone();
+        progress::install(Box::new(BarReporter { bar, lines }));
     }
     bar
 }

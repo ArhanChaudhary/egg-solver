@@ -2,13 +2,22 @@
 
 use super::preflight;
 use crate::gen::{dfs, has_bfs, progress};
+use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;
 use crate::generators::table::{table_bytes, Table};
 use crate::tables::file::{self, Trailer};
-use crate::tables::{distribution, h48_bytes, h48_rows, Cocsep};
+use crate::tables::{distribution, h48_bytes, h48_rows, read_meta, Cocsep};
 use crate::tables::{Codes, H48Meta, Memory, ROW_BYTES};
 use anyhow::Context as _;
+use std::fs::{File, TryLockError};
 use std::time::Instant;
+
+/// A table to make.
+#[derive(Clone, Copy, Debug)]
+pub enum Recipe<'a> {
+    Faces(FaceTable<'a>),
+    Generators(GeneratorTable<'a>),
+}
 
 /// A table of face turns to make.
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +37,85 @@ pub struct GeneratorTable<'a> {
     pub set: &'a GeneratorSet,
     pub k: u32,
     pub base: u8,
+}
+
+impl Recipe<'_> {
+    /// Its size in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Recipe::Faces(table) => h48_bytes(table.meta.k),
+            Recipe::Generators(table) => table.bytes(),
+        }
+    }
+
+    /// Make it in the file `out`.
+    ///
+    /// # Errors
+    /// If there is not enough memory or the file cannot be written.
+    pub fn make(&self, out: &str, threads: usize) -> anyhow::Result<()> {
+        match self {
+            Recipe::Faces(table) => table.make(out, threads).map(drop),
+            Recipe::Generators(table) => table.make(out, threads, |_| {}),
+        }
+    }
+
+    /// Whether the file at `path` is this table, as far as its trailer says.
+    #[must_use]
+    pub fn is_at(&self, path: &str) -> bool {
+        match self {
+            Recipe::Faces(FaceTable { meta, .. }) => read_meta(path).is_ok_and(|found| {
+                (found.k, found.base) == (meta.k, meta.base)
+                    && (found.metric, found.codes) == (meta.metric, meta.codes)
+            }),
+            Recipe::Generators(table) => Header::read(path).is_ok_and(|header| {
+                header.is_some_and(|header| {
+                    (header.k, header.base) == (table.k, table.base)
+                        && header.set.same_moves(table.set)
+                })
+            }),
+        }
+    }
+}
+
+/// What the name of a table that is not complete yet ends with.
+pub(super) const PARTIAL: &str = ".partial";
+
+/// Make the table `recipe` at `path` with `make`, which is given the name of
+/// another file to write it to: so there is no part of a table at `path`. Of
+/// runs that do so at the same time one makes it, and the others wait. (None
+/// does if it is there.)
+///
+/// # Errors
+/// If `make` fails, or the file cannot be renamed.
+pub fn once(
+    path: &str,
+    recipe: &Recipe<'_>,
+    make: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let partial = format!("{path}{PARTIAL}");
+    let cannot_write = || format!("cannot write {partial}");
+    let file = File::options().create(true).append(true).open(&partial);
+    let file = file.with_context(cannot_write)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            eprintln!("waiting for another run, which makes {path}");
+            file.lock().with_context(cannot_write)?;
+        }
+        Err(TryLockError::Error(error)) => log::info!("{partial}: no lock: {error}"),
+    }
+    if recipe.is_at(path) {
+        // (Not there if the run waited for renamed it.)
+        let _ = std::fs::remove_file(&partial);
+        return Ok(());
+    }
+    if let Err(error) = make(&partial) {
+        // (Not removed: another run can be waiting for its lock.)
+        let _ = file.set_len(0);
+        return Err(error);
+    }
+    std::fs::rename(&partial, path).with_context(|| format!("cannot rename {partial}"))
 }
 
 impl FaceTable<'_> {

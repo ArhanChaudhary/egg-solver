@@ -49,7 +49,7 @@
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
 use egg_solver::cli::make::{write_table, FaceTable, GeneratorTable};
-use egg_solver::cli::progress::{generation, spinner};
+use egg_solver::cli::progress::{generation, spinner, Lines};
 use egg_solver::cli::{self, preflight, BadInput, Common};
 use egg_solver::gen::{collapse, has_bfs, progress};
 use egg_solver::generators::file::Header;
@@ -396,7 +396,7 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     }
     let t = Instant::now();
     // (On a terminal: a progress bar, with the progress lines above it.)
-    let bar = generation(format!("h{k}"));
+    let bar = generation(format!("h{k}"), Lines::Shown);
     let label = format!("{}{}", metric.label(), codes.label());
     progress::line(format_args!(
         "[gen] h{k} base {base}{label}: {:.2} GiB, {} threads{}",
@@ -445,7 +445,7 @@ fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitC
         table.preflight(out)?;
     }
     let start = Instant::now();
-    let bar = generation("generating".to_string());
+    let bar = generation("generating".to_string(), Lines::Shown);
     progress::line(format_args!("[gen] {}", set.describe()));
     progress::line(format_args!(
         "[gen] k {k} base {base}: {:.2} GiB, {threads} threads",
