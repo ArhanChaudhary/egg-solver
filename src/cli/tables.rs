@@ -3,6 +3,7 @@
 
 use super::make::{once, FaceTable, GeneratorTable, Recipe, PARTIAL};
 use super::progress::{generation, Lines};
+use super::screen::note;
 use super::{gib, preflight, BadInput, LoadArgs};
 use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;
@@ -76,7 +77,7 @@ pub unsafe fn table(
         Some(Found { path, rank }) if rank.0 >= first_bytes(moves) => path,
         found => match (make_first(folder, &Recipe::first(moves), threads), found) {
             (Err(error), Some(found)) if error.is::<BadInput>() => {
-                eprintln!("{} is used, a small table: {error:#}", found.path);
+                note(&format!("{} is used, a small table: {error:#}", found.path));
                 found.path
             }
             (made, _) => made?,
@@ -129,7 +130,7 @@ unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<Found> 
         // SAFETY: the caller's contract.
         let there = unsafe { load.has_memory(&table.path, moves) };
         if let Err(error) = &there {
-            eprintln!("{} is not used: {error:#}", table.path);
+            note(&format!("{} is not used: {error:#}", table.path));
         }
         there.is_ok()
     };
@@ -179,15 +180,15 @@ fn make_first(folder: &str, recipe: &Recipe<'_>, threads: usize) -> anyhow::Resu
     let needed = bytes + preflight::GENERATOR_OVERHEAD;
     preflight::memory("making and using the table", needed, &hint)?;
     once(&path, recipe, |partial| {
-        eprintln!(
+        note(&format!(
             "making the table {path} ({:.2} GiB), for later runs too",
             gib(bytes)
-        );
+        ));
         let start = Instant::now();
-        let bar = generation("table".to_string(), Lines::Logged);
+        let shown = generation("table".to_string(), Lines::Logged);
         recipe.make(partial, threads)?;
-        bar.finish_and_clear();
-        eprintln!("made in {:.1}s", start.elapsed().as_secs_f64());
+        drop(shown);
+        note(&format!("made in {:.1}s", start.elapsed().as_secs_f64()));
         Ok(())
     })?;
     Ok(path)

@@ -1,6 +1,6 @@
 //! Making table files.
 
-use super::preflight;
+use super::{preflight, screen};
 use crate::gen::{dfs, has_bfs, progress};
 use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;
@@ -114,7 +114,7 @@ fn locked(partial: &str, path: &str) -> anyhow::Result<File> {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                eprintln!("waiting for another run, which makes {path}");
+                screen::note(&format!("waiting for another run, which makes {path}"));
                 file.lock()
                     .with_context(|| format!("cannot lock {partial}"))?;
             }

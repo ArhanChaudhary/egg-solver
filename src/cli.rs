@@ -9,6 +9,7 @@
 pub mod make;
 pub mod preflight;
 pub mod progress;
+pub mod screen;
 pub mod tables;
 
 use crate::generators::file::Header;
@@ -69,6 +70,7 @@ impl Common {
         };
         let start = Instant::now();
         env_logger::Builder::new()
+            .target(env_logger::Target::Pipe(Box::new(screen::Notes::default())))
             .filter_level(level)
             .parse_default_env()
             .format(move |out, record| {
@@ -361,6 +363,7 @@ impl LoadArgs {
         self.preflight_generators(path, &header)?;
         let mode = options.mode_for(path);
         let start = Instant::now();
+        let _shown = progress::step(format!("loading the table {path}"));
         // SAFETY: the caller's contract.
         let table = unsafe { Table::open(path, set, &options) }.with_context(cannot_open)?;
         log::info!(
@@ -469,6 +472,7 @@ impl LoadArgs {
             }
         );
         let start = Instant::now();
+        let _shown = progress::step(format!("loading the table {path}"));
         let mut waiting = false;
         let (table, report) = loop {
             // SAFETY: inherited from this method's shared-storage contract.

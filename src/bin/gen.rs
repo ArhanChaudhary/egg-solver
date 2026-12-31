@@ -51,7 +51,7 @@
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
 use egg_solver::cli::make::{once, write_table, FaceTable, GeneratorTable, Recipe};
-use egg_solver::cli::progress::{generation, spinner, Lines};
+use egg_solver::cli::progress::{generation, step, Lines};
 use egg_solver::cli::{self, preflight, tables, BadInput, Common};
 use egg_solver::gen::{collapse, has_bfs, progress};
 use egg_solver::generators::file::Header;
@@ -472,7 +472,7 @@ fn generate_faces(table: &FaceTable<'_>, args: &GenerateArgs, out: &str) -> anyh
         }
     ));
     let trailer = table.make(out, threads)?;
-    bar.finish_and_clear();
+    drop(bar);
     let peak = peak_rss_gib().map_or_else(String::new, |p| format!(", peak memory {p:.2} GiB"));
     eprintln!("generated in {:.1}s{peak}", t.elapsed().as_secs_f64());
     eprintln!(
@@ -537,7 +537,7 @@ fn generate_generators(
             base + 2
         ));
     })?;
-    bar.finish_and_clear();
+    drop(bar);
     eprintln!("generated in {:.1}s", start.elapsed().as_secs_f64());
     Ok(())
 }
@@ -576,7 +576,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
         let generators = header.set.text();
         anyhow::bail!("{path} already has a trailer: a table of the generators {generators}");
     }
-    let progress = spinner(format!("stamping {path}"));
+    let shown = step(format!("stamping {path}"));
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let data = unsafe { Memory::map_read_only(path, usize::try_from(data_bytes)?, true) }
         .with_context(|| format!("cannot map {path}"))?;
@@ -594,7 +594,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
     // SAFETY: output storage is exclusively owned; no trailer view is live.
     unsafe { file::write_trailer(path, &trailer) }?;
     drop_cache(path);
-    progress.finish_and_clear();
+    drop(shown);
     println!("stamped {path}: {trailer:?}");
     Ok(ExitCode::SUCCESS)
 }
@@ -672,11 +672,11 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
     let Ok(Some(want)) = file::read_trailer(path) else {
         anyhow::bail!("{path} has no trailer (k and base from its meta file)");
     };
-    let progress = spinner(format!("checking {path}"));
+    let shown = step(format!("checking {path}"));
     let got = table.trailer(egg_solver::thread_count())?;
     drop(table);
     drop_cache(path);
-    progress.finish_and_clear();
+    drop(shown);
     let distribution = got.distribution.unwrap_or_default();
     let distribution_ok = want.distribution.is_none() || want.distribution == got.distribution;
     let checksum_ok = want.checksum.is_none() || want.checksum == got.checksum;
@@ -749,13 +749,13 @@ fn derive(source: &str, k: u32, out: &str, force: bool) -> anyhow::Result<ExitCo
         return Err(BadInput(format!("{source} is a dense table: {hint}")).into());
     }
     let t = Instant::now();
-    let progress = spinner(format!("deriving h{k} from {source}"));
+    let shown = step(format!("deriving h{k} from {source}"));
     let table = collapse::derive(&src, k, egg_solver::thread_count())?;
     let trailer = table.trailer(egg_solver::thread_count())?;
     write_table(out, table.memory().bytes()?, &trailer)?;
     drop(src);
     drop_cache(source);
-    progress.finish_and_clear();
+    drop(shown);
     eprintln!(
         "h{k} base {} derived in {:.1}s: distribution {:?}",
         trailer.base,
@@ -783,9 +783,9 @@ fn compare(a: &str, b: &str) -> anyhow::Result<ExitCode> {
         ))
         .into());
     }
-    let progress = spinner(format!("comparing {a} with {b}"));
+    let shown = step(format!("comparing {a} with {b}"));
     let d = collapse::compare(&ta, &tb, egg_solver::thread_count())?;
-    progress.finish_and_clear();
+    drop(shown);
     println!(
         "{a} (h{} base {}) vs {b} (h{} base {}): {d:?}",
         ta.meta().k,

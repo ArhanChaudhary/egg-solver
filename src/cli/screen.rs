@@ -1,0 +1,434 @@
+//! What the programs show on a terminal: lines that stay, and below them live
+//! lines, drawn again and again while something runs, and the line that the
+//! user types. Off a terminal only the lines that stay are written.
+
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Write as _};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// The part of the terminal below the lines that stay.
+struct Screen {
+    live: Vec<String>,
+    /// The line being typed, and the column of its cursor.
+    input: Option<(String, usize)>,
+    /// How many rows the cursor is below the first one drawn.
+    below: usize,
+    drawn: bool,
+}
+
+static SCREEN: Mutex<Screen> = Mutex::new(Screen {
+    live: Vec::new(),
+    input: None,
+    below: 0,
+    drawn: false,
+});
+
+/// Whether live lines are shown: stderr is a terminal.
+static LIVE: LazyLock<bool> =
+    LazyLock::new(|| std::io::stderr().is_terminal() && !is_dumb_terminal());
+
+static PRETTY: LazyLock<bool> = LazyLock::new(|| std::io::stdout().is_terminal());
+
+static COLOURS: LazyLock<bool> = LazyLock::new(|| {
+    let forbidden = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    !forbidden && !is_dumb_terminal()
+});
+
+fn is_dumb_terminal() -> bool {
+    std::env::var_os("TERM").is_some_and(|term| term == "dumb")
+}
+
+/// Whether live lines are shown.
+#[must_use]
+pub fn is_live() -> bool {
+    *LIVE
+}
+
+/// Whether what is printed is for a person: stdout is a terminal.
+#[must_use]
+pub fn is_pretty() -> bool {
+    *PRETTY
+}
+
+/// The looks of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Strong,
+    Faint,
+    Good,
+    Bad,
+    Accent,
+}
+
+/// `text` with a look, if there may be colours. (`print` and `note` leave them
+/// out where there is no terminal.)
+#[must_use]
+pub fn paint(look: Look, text: &str) -> String {
+    if !*COLOURS {
+        return text.to_string();
+    }
+    let code = match look {
+        Look::Strong => "1",
+        Look::Faint => "2",
+        Look::Good => "1;32",
+        Look::Bad => "1;31",
+        Look::Accent => "36",
+    };
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
+fn screen() -> MutexGuard<'static, Screen> {
+    SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Write to stderr. (If that fails, there is nobody to tell.)
+fn write_err(text: &str) {
+    let mut out = std::io::stderr().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
+impl Screen {
+    /// What takes the live lines and the typed line away.
+    fn erased(&mut self) -> String {
+        if !std::mem::take(&mut self.drawn) {
+            return String::new();
+        }
+        match std::mem::take(&mut self.below) {
+            0 => "\r\x1b[J".to_string(),
+            rows => format!("\r\x1b[{rows}A\x1b[J"),
+        }
+    }
+
+    /// What draws them, on an empty row.
+    fn drawing(&mut self) -> String {
+        let columns = columns();
+        let mut rows: Vec<String> = self.live.iter().map(|line| fit(line, columns)).collect();
+        let mut cursor = None;
+        if let Some((line, column)) = &self.input {
+            let (line, column) = scrolled(line, *column, columns);
+            rows.push(line);
+            cursor = Some(column);
+        }
+        self.below = rows.len().saturating_sub(1);
+        self.drawn = !rows.is_empty();
+        let mut text = rows.join("\r\n");
+        if let Some(column) = cursor {
+            text.push('\r');
+            if column > 0 {
+                let _ = write!(text, "\x1b[{column}C");
+            }
+        }
+        text
+    }
+
+    fn redraw(&mut self) {
+        if *LIVE {
+            // (Between the two marks a terminal shows nothing half drawn.)
+            let text = [&self.erased(), &self.drawing()]
+                .map(String::as_str)
+                .concat();
+            write_err(&format!("\x1b[?2026h{text}\x1b[?2026l"));
+        }
+    }
+
+    /// Run `print`, which writes whole lines, above the live lines.
+    fn above(&mut self, print: impl FnOnce()) {
+        if !self.drawn {
+            print();
+            return;
+        }
+        write_err(&self.erased());
+        print();
+        self.redraw();
+    }
+}
+
+/// `text` without its escape codes.
+fn plain(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut plain = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// Print `text`, one or more lines, on stdout.
+pub fn print(text: &str) {
+    let text = if *PRETTY { text } else { &plain(text) };
+    screen().above(|| {
+        // (As `println!`, without its panic if stdout is closed.)
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+    });
+}
+
+/// Print `text`, one or more lines, on stderr.
+pub fn note(text: &str) {
+    let text = if *LIVE { text } else { &plain(text) };
+    screen().above(|| write_err(&format!("{text}\n")));
+}
+
+/// Show `lines` as the live lines (none: nothing any more).
+pub fn set_live(lines: Vec<String>) {
+    let mut screen = screen();
+    if screen.live != lines {
+        screen.live = lines;
+        screen.redraw();
+    }
+}
+
+/// The live lines.
+#[must_use]
+pub fn live() -> Vec<String> {
+    screen().live.clone()
+}
+
+/// Show `line` as the line being typed, with the cursor before the character at
+/// `column` (none: no line is typed any more).
+pub fn set_input(line: Option<(String, usize)>) {
+    let mut screen = screen();
+    screen.input = line;
+    screen.redraw();
+}
+
+/// Print lines of other writers, such as the log, above the live lines.
+#[derive(Debug, Default)]
+pub struct Notes(Vec<u8>);
+
+impl std::io::Write for Notes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        if let Some(end) = self.0.iter().rposition(|&byte| byte == b'\n') {
+            note(&String::from_utf8_lossy(
+                self.0.get(..end).unwrap_or_default(),
+            ));
+            self.0.drain(..=end);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The columns of the terminal.
+fn columns() -> usize {
+    #[cfg(unix)]
+    {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the call writes a `winsize`.
+        let asked = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+        if asked == 0 && size.ws_col > 0 {
+            return size.ws_col.into();
+        }
+    }
+    80
+}
+
+/// `line` cut to fit into one row of `columns`, with room for the `^C` that the
+/// terminal may add to it. Escape codes take no room.
+fn fit(line: &str, columns: usize) -> String {
+    let room = columns.saturating_sub(3);
+    let mut fitted = String::new();
+    let mut width = 0;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            fitted.push(c);
+            for c in chars.by_ref() {
+                fitted.push(c);
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if width == room {
+            fitted.push_str("\x1b[0m");
+            break;
+        }
+        fitted.push(c);
+        width += 1;
+    }
+    fitted
+}
+
+/// The part of the typed `line` around `column` that fits into a row, and the
+/// column in it.
+fn scrolled(line: &str, column: usize, columns: usize) -> (String, usize) {
+    let room = columns.saturating_sub(1).max(1);
+    let skipped = (column + 1).saturating_sub(room);
+    let part = line.chars().skip(skipped).take(room).collect();
+    (part, column - skipped)
+}
+
+/// A bar of `width` columns, `share` (0 to 1) of it filled.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "a few columns"
+)]
+pub fn bar(share: f64, width: usize) -> String {
+    let halves = (share.clamp(0.0, 1.0) * (2 * width) as f64) as usize;
+    let full = "━".repeat(halves / 2);
+    let half = if halves % 2 == 1 { "╸" } else { "" };
+    let rest = "─".repeat(width - halves.div_ceil(2));
+    paint(Look::Accent, &format!("{full}{half}")) + &paint(Look::Faint, &rest)
+}
+
+/// A number of things, such as `950`, `12.3 k` or `1.24 G`.
+#[must_use]
+#[expect(clippy::cast_precision_loss, reason = "three digits are shown")]
+pub fn count(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let mut value = n as f64;
+    for unit in ["k", "M", "G", "T"] {
+        value /= 1000.0;
+        if value < 999.5 {
+            return format!("{} {unit}", three_digits(value));
+        }
+    }
+    format!("{value:.0} T")
+}
+
+fn three_digits(value: f64) -> String {
+    match value {
+        ..9.995 => format!("{value:.2}"),
+        ..99.95 => format!("{value:.1}"),
+        _ => format!("{value:.0}"),
+    }
+}
+
+/// A time that was measured, such as `31.2 ms`, `4.07 s` or `3 min 20 s`.
+#[must_use]
+pub fn time(time: Duration) -> String {
+    let seconds = time.as_secs_f64();
+    match seconds {
+        ..0.9995 => format!("{} ms", three_digits(seconds * 1000.0)),
+        ..59.95 => format!("{} s", three_digits(seconds)),
+        _ => long_time(time),
+    }
+}
+
+/// A time that is a guess, such as `4 s` or `3 min 20 s`.
+#[must_use]
+pub fn rough_time(time: Duration) -> String {
+    let seconds = time.as_secs_f64();
+    match seconds {
+        ..1.0 => "a second".to_string(),
+        ..59.5 => format!("{seconds:.0} s"),
+        ..599.5 => long_time(Duration::from_secs_f64((seconds / 10.0).round() * 10.0)),
+        _ => long_time(time),
+    }
+}
+
+/// A time of a minute or more, in its two largest units.
+fn long_time(time: Duration) -> String {
+    let seconds = time.as_secs_f64().round();
+    let units = [
+        ("years", 31_557_600.0),
+        ("days", 86400.0),
+        ("h", 3600.0),
+        ("min", 60.0),
+        ("s", 1.0),
+    ];
+    let largest = units.iter().position(|&(_, size)| seconds >= size);
+    let mut parts = units.iter().skip(largest.unwrap_or(4)).take(2);
+    let (Some(&(name, size)), rest) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let n = (seconds / size).floor();
+    let rest = rest.map_or_else(String::new, |&(name, smaller)| {
+        match ((seconds - n * size) / smaller).floor() {
+            0.0 => String::new(),
+            m => format!(" {m} {name}"),
+        }
+    });
+    if size > 1e7 && n >= 10.0 {
+        return format!("{n:.0} {name}");
+    }
+    format!("{n} {name}{rest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers() {
+        let shown = [0, 999, 1000, 12_345, 999_499, 999_600, 1_240_000_000].map(count);
+        let wanted = ["0", "999", "1.00 k", "12.3 k", "999 k", "1.00 M", "1.24 G"];
+        assert_eq!(shown, wanted);
+    }
+
+    #[test]
+    fn times() {
+        let shown = [
+            0.000_31, 0.0312, 0.9996, 4.07, 59.96, 200.4, 7325.0, 9e4, 1e9,
+        ];
+        let shown = shown.map(|seconds| time(Duration::from_secs_f64(seconds)));
+        let wanted = [
+            "0.31 ms",
+            "31.2 ms",
+            "1.00 s",
+            "4.07 s",
+            "1 min",
+            "3 min 20 s",
+            "2 h 2 min",
+            "1 days 1 h",
+            "31 years",
+        ];
+        assert_eq!(shown, wanted);
+        let rough = [0.2, 4.4, 59.7, 203.0, 1234.0];
+        let rough = rough.map(|seconds| rough_time(Duration::from_secs_f64(seconds)));
+        assert_eq!(
+            rough,
+            ["a second", "4 s", "1 min", "3 min 20 s", "20 min 34 s"]
+        );
+    }
+
+    #[test]
+    fn lines_are_cut_to_the_terminal() {
+        assert_eq!(fit("abc", 6), "abc");
+        assert_eq!(fit("abcd", 6), "abc\x1b[0m");
+        assert_eq!(fit("\x1b[36mabc\x1b[0m", 6), "\x1b[36mabc\x1b[0m");
+        assert_eq!(scrolled("abcdef", 2, 10), ("abcdef".to_string(), 2));
+        assert_eq!(scrolled("abcdef", 6, 5), ("def".to_string(), 3));
+    }
+
+    #[test]
+    fn looks_are_left_out() {
+        assert_eq!(plain("\x1b[1;31mno\x1b[0m table"), "no table");
+        assert_eq!(plain("R U2 F'"), "R U2 F'");
+    }
+
+    #[test]
+    fn bars() {
+        let plain = |share| {
+            let bar = bar(share, 4);
+            bar.chars()
+                .filter(|c| "━╸─".contains(*c))
+                .collect::<String>()
+        };
+        assert_eq!(
+            [0.0, 0.4, 0.5, 1.0].map(plain),
+            ["────", "━╸──", "━━──", "━━━━"]
+        );
+    }
+}
