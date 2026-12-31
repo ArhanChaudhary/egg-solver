@@ -71,7 +71,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
         let start = std::time::Instant::now();
         let (solution, stats) = solver.solve(&cube);
         let Some(solution) = solution else {
-            println!("no solution within 20 moves (is the table damaged?)");
+            println!("no solution within 20 moves, table may be corrupt");
             continue;
         };
         println!(

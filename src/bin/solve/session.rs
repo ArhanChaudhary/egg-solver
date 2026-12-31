@@ -12,8 +12,9 @@ use anyhow::Context as _;
 use egg_solver::cli::screen::{self, note, paint, Look};
 use egg_solver::cli::tables::is_folder;
 use egg_solver::cli::BadInput;
-use egg_solver::cubie::{format_moves, CubieCube, Rng};
+use egg_solver::cubie::{format_moves, parse_cube, CubeInputError, CubieCube, Rng};
 use egg_solver::generators::set::GeneratorSet;
+use egg_solver::generators::word::Word;
 use egg_solver::metric::Metric;
 use egg_solver::tables::file::TuneMode;
 use std::collections::VecDeque;
@@ -25,19 +26,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 const HELP: &str = "  \
-  SCRAMBLE              solve a cube: moves such as R U2 F', or its 54 stickers
-  random [N]            solve a random cube, or N of them
-  stop                  stop, and forget the cubes that wait (also Ctrl-C)
-  skip                  stop this cube, and go on with the next one
-  status                what is being done, and with which settings
-  metric NAME           count moves in htm, qtm, atm, stm or cw
-  generators LIST|off   solve with moves of your own, such as U L, F R B
-  solutions WHICH       find one, all optimal ones, or with +K all of at most K
-                        moves more: one, optimal, +1, +2, ...
-  table FILE|FOLDER     solve with this table
-  threads N             solve with N threads
-  help                  this list
-  quit                  stop, and leave (also Ctrl-D)";
+  SCRAMBLE              solve a scramble (R U2 F') or 54 stickers
+  random [N]            solve N random cubes (default: 1)
+  stop                  stop and clear the queue (Ctrl-C)
+  skip                  stop the current cube
+  status                show status and settings
+  metric NAME           htm, qtm, atm, stm or cw
+  generators LIST|off   solve with custom moves (U L, F R B)
+  solutions WHICH       one, optimal (all optimal) or +K (up to K moves longer)
+  table FILE|FOLDER     change the table
+  threads N             change the number of threads
+  help                  list commands
+  quit                  quit (Ctrl-D)";
 
 const PROMPT: &str = "> ";
 
@@ -113,24 +113,22 @@ impl Command<'_> {
         let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
         let word = word.to_ascii_lowercase();
-        let needs = |what: &str| format!("{word} needs {what}");
+        let usage = |values: &str| format!("usage: {word} {values}");
         let number = |text: &str| text.parse::<usize>().ok().filter(|&n| n > 0);
         let change = match word.as_str() {
             "solve" if !rest.is_empty() => return Ok(Command::Cube(rest)),
-            "solve" => return Err(needs("a scramble, such as R U2 F'")),
+            "solve" => return Err(usage("SCRAMBLE")),
             "random" if rest.is_empty() => return Ok(Command::Random(1)),
             "random" => {
                 let count = number(rest).filter(|&n| n <= 1_000_000);
-                return count
-                    .map(Command::Random)
-                    .ok_or_else(|| needs("a number, or nothing"));
+                return count.map(Command::Random).ok_or_else(|| usage("[N]"));
             }
             "metric" => {
                 let metric = Metric::parse(rest);
-                Change::Metric(metric.ok_or_else(|| needs("htm, qtm, atm, stm or cw"))?)
+                Change::Metric(metric.ok_or_else(|| usage("htm|qtm|atm|stm|cw"))?)
             }
             "generators" => match rest {
-                "" => return Err(needs("a list, such as U L, F R B, or off")),
+                "" => return Err(usage("LIST|off")),
                 "off" => Change::Generators(None),
                 list => Change::Generators(Some(list.trim_matches('"'))),
             },
@@ -138,11 +136,11 @@ impl Command<'_> {
                 ("one", _) => Change::Solutions(None),
                 ("optimal", _) => Change::Solutions(Some(0)),
                 (_, Some(Ok(more))) => Change::Solutions(Some(more)),
-                _ => return Err(needs("one, optimal, or +1, +2, ...")),
+                _ => return Err(usage("one|optimal|+K")),
             },
-            "table" if rest.is_empty() => return Err(needs("a file or a folder")),
+            "table" if rest.is_empty() => return Err(usage("FILE|FOLDER")),
             "table" => Change::Table(rest),
-            "threads" => Change::Threads(number(rest).ok_or_else(|| needs("a number"))?),
+            "threads" => Change::Threads(number(rest).ok_or_else(|| usage("N"))?),
             word if rest.is_empty() => {
                 return Ok(match word {
                     "stop" => Command::Stop,
@@ -190,7 +188,7 @@ impl Settings {
             }
             Change::Table(table) => {
                 let is_there = is_folder(table) || Path::new(table).exists();
-                anyhow::ensure!(is_there, "there is no {table}");
+                anyhow::ensure!(is_there, "table not found: {table}");
                 args.table = Some(table.to_string());
             }
             Change::Threads(threads) => args.threads = threads,
@@ -294,17 +292,15 @@ impl Session {
         let mut lines = vec![state.setting.clone()];
         if let Some(options) = settings.args.listing() {
             lines.push(match (options.plus, options.max_length) {
-                (Some(0), _) => "finds all optimal solutions".to_string(),
-                (Some(more), _) => format!("finds all solutions of at most {more} moves more"),
-                (None, most) => {
-                    format!("finds all solutions of at most {} moves", most.unwrap_or(0))
-                }
+                (Some(0), _) => "solutions: all optimal".to_string(),
+                (Some(more), _) => format!("solutions: all up to optimal +{more}"),
+                (None, most) => format!("solutions: all up to {} moves", most.unwrap_or(0)),
             });
         }
         lines.push(match &state.doing {
-            Doing::Preparing => "gets the table ready".to_string(),
-            Doing::Waiting => "waits for a scramble".to_string(),
-            Doing::Solving(scramble) => format!("solves {scramble}"),
+            Doing::Preparing => "loading table".to_string(),
+            Doing::Waiting => "idle".to_string(),
+            Doing::Solving(scramble) => format!("solving {scramble}"),
         });
         let watching = state.watching.clone();
         drop(state);
@@ -328,8 +324,14 @@ impl Session {
         };
         match command {
             Command::Cube(scramble) => {
-                return cube(scramble)
-                    .map_err(|message: String| format!("{message} (type help for the commands)"))
+                let is_command = scramble == line && !starts_with_move(line);
+                return cube(scramble).map_err(|message: String| {
+                    if is_command {
+                        format!("invalid command or scramble: {line:?}")
+                    } else {
+                        message
+                    }
+                });
             }
             Command::Random(count) => {
                 for _ in 0..count {
@@ -344,7 +346,7 @@ impl Session {
             }
             Command::Stop | Command::Skip => {
                 if !self.stop(command == Command::Stop) {
-                    return Err("nothing is being solved".to_string());
+                    return Err("nothing to stop".to_string());
                 }
             }
             Command::Status => note(&self.status()),
@@ -418,10 +420,7 @@ impl Session {
                     if matches!(self.state().doing, Doing::Preparing) {
                         self.quit();
                     }
-                    note(&paint(
-                        Look::Faint,
-                        "nothing is being solved (quit or Ctrl-D leaves)",
-                    ));
+                    note(&paint(Look::Faint, "nothing to stop (Ctrl-D: quit)"));
                 }
             }
             Key::End => self.quit(),
@@ -442,6 +441,14 @@ impl State {
 /// `line` as it was typed, below an empty line.
 fn asked(line: &str) -> String {
     format!("\n{}", paint(Look::Strong, &format!("{PROMPT}{line}")))
+}
+
+/// Whether the first word of `line` is one of a scramble, or stickers.
+fn starts_with_move(line: &str) -> bool {
+    let is_cube = !matches!(parse_cube(line), Err(CubeInputError::Neither));
+    let first = line.split_whitespace().next().unwrap_or_default();
+    // (A group may have spaces in it.)
+    is_cube || first.starts_with('(') || Word::parse(first).is_ok()
 }
 
 /// Solve the scrambles that are typed, and `first` before them.
@@ -468,7 +475,7 @@ pub fn run_session(args: &Args, first: Option<&str>) -> anyhow::Result<ExitCode>
     // (Until the end of this function.)
     let raw = screen::is_live().then(RawTerminal::new).flatten();
     if raw.is_some() {
-        note("Type a scramble, such as R U2 F', or help.");
+        note("Enter a scramble (R U2 F') or a command (help).");
     }
     let is_raw = raw.is_some();
     let reader = Arc::clone(&session);

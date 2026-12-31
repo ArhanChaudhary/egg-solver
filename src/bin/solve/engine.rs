@@ -314,8 +314,8 @@ pub fn with_engine<T>(
             then(&GeneratorSearch(&table), lanes)
         }
         (Some(set), None) => {
-            let shown = step("listing the positions".to_string());
-            let positions = Positions::new(set).context("the group is too large")?;
+            let shown = step("listing positions".to_string());
+            let positions = Positions::new(set).context("group too large")?;
             drop(shown);
             then(&SmallGroup { set, positions }, 1)
         }

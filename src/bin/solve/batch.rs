@@ -290,9 +290,9 @@ fn print_total(
     if screen::is_pretty() {
         let is_stopped = INTERRUPTED.load(Ordering::SeqCst);
         screen::print(&format!(
-            "{cubes} cube{}{} in {}, {} each",
+            "{}{cubes} cube{} in {}, {} per cube",
+            if is_stopped { "stopped: " } else { "" },
             if cubes == 1 { "" } else { "s" },
-            if is_stopped { ", then stopped," } else { "" },
             time(Duration::from_secs_f64(wall)),
             time(Duration::from_secs_f64(wall_per_cube))
         ));

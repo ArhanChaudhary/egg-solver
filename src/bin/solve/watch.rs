@@ -182,8 +182,7 @@ impl Watching {
         }
         match WAITING.load(Ordering::Relaxed) {
             0 => {}
-            1 => lines.push(paint(Look::Faint, "  1 cube waits")),
-            n => lines.push(paint(Look::Faint, &format!("  {n} cubes wait"))),
+            n => lines.push(paint(Look::Faint, &format!("  {n} queued"))),
         }
         lines
     }
@@ -257,12 +256,7 @@ impl Watching {
         }
         let next = depth.target.saturating_add(self.next_step(view));
         if let Some(time) = estimate.next.filter(|_| self.goes_on(view, next)) {
-            let when = if self.search.list {
-                "then"
-            } else {
-                "if none, then"
-            };
-            about.push(format!("{when} depth {next}, about {}", rough_time(time)));
+            about.push(format!("next: depth {next}, about {}", rough_time(time)));
         }
         vec![
             current,
@@ -311,7 +305,7 @@ pub fn stopped_text(excluded: Option<u8>, metric: Metric) -> String {
     match excluded {
         Some(length) => {
             let length = length_text(metric, usize::from(length));
-            format!("no solution of {length} or fewer")
+            format!("no solution within {length}")
         }
         None => "nothing found".to_string(),
     }
@@ -371,12 +365,12 @@ mod tests {
     #[test]
     fn a_stopped_search_tells_what_it_showed() {
         let text = |view: &View| stopped_text(excluded(view, &ONE), Metric::Htm);
-        assert_eq!(text(&view(&[1, 5, 0])), "no solution of 15 moves or fewer");
-        assert_eq!(text(&view(&[1])), "no solution of 13 moves or fewer");
+        assert_eq!(text(&view(&[1, 5, 0])), "no solution within 15 moves");
+        assert_eq!(text(&view(&[1])), "no solution within 13 moves");
         assert_eq!(text(&View::default()), "nothing found");
         let mut first_pass = view(&[1]);
         first_pass.depths[0].lengths = 4;
-        assert_eq!(text(&first_pass), "no solution of 10 moves or fewer");
+        assert_eq!(text(&first_pass), "no solution within 10 moves");
         let qtm = Search {
             metric: Metric::Qtm,
             ..ONE
@@ -411,7 +405,7 @@ mod tests {
         let lines = watching.lines(&view, Instant::now() + Duration::from_secs(1));
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("  depth 17  "), "{lines:?}");
-        assert!(lines[1].contains("4.00 M nodes") && lines[1].contains("if none, then depth 18"));
+        assert!(lines[1].contains("4.00 M nodes") && lines[1].contains("next: depth 18"));
         let mut watching = Watching::new(Search {
             batch: Some(8),
             at_once: 8,

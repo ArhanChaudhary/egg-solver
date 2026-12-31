@@ -32,7 +32,7 @@ pub fn only_line() -> anyhow::Result<String> {
             continue;
         }
         if scramble.is_some() {
-            let message = "--fast is for exactly one scramble: leave it out for more";
+            let message = "--fast requires exactly one scramble";
             return Err(BadInput(message.into()).into());
         }
         scramble = Some(line);
@@ -73,15 +73,14 @@ impl Found {
     /// Fails unless every solution solves the cube.
     fn check(&self) -> anyhow::Result<()> {
         match self {
-            Found::Solution(solution) => anyhow::ensure!(
-                solution.ok,
-                "BAD: {} does not solve the scramble",
-                solution.moves
-            ),
-            Found::List(list) => anyhow::ensure!(
-                list.solutions.iter().all(|solution| solution.ok),
-                "BAD: a listed solution does not solve the scramble"
-            ),
+            Found::Solution(solution) => {
+                anyhow::ensure!(solution.ok, "wrong solution: {}", solution.moves);
+            }
+            Found::List(list) => {
+                if let Some(wrong) = list.solutions.iter().find(|solution| !solution.ok) {
+                    anyhow::bail!("wrong solution: {}", wrong.moves);
+                }
+            }
         }
         Ok(())
     }
@@ -127,12 +126,12 @@ impl Found {
         match self {
             Found::Solution(solution) => {
                 let moves = match solution.moves.as_str() {
-                    "" => "solved already",
+                    "" => "already solved",
                     moves => moves,
                 };
                 let mut lines = vec![format!("  {}", paint(Look::Good, moves))];
                 let turns = solution.turns.iter();
-                lines.extend(turns.map(|turns| format!("  in face turns: {turns}")));
+                lines.extend(turns.map(|turns| format!("  face turns: {turns}")));
                 let length = length_text(metric, solution.length);
                 let length = paint(Look::Strong, &format!("{length}, optimal"));
                 lines.push(format!("  {length} · {work}"));
@@ -268,11 +267,9 @@ impl OneCube<'_> {
         };
         let found = found.with_context(|| match god {
             Some(god) => {
-                format!("no solution within {god} moves ({metric}): is the table damaged?")
+                format!("no solution within {god} moves ({metric}), table may be corrupt")
             }
-            None => format!(
-                "no solution within {MAX_LENGTH} moves ({metric}), and searches go no further"
-            ),
+            None => format!("no solution within {MAX_LENGTH} moves ({metric}), the maximum"),
         })?;
         found.check()?;
         self.print(scramble, found, stats, seconds)
@@ -413,7 +410,7 @@ pub fn setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) -> 
     if !screen::is_pretty() {
         let mut lines = vec![format!("table    {}", table.unwrap_or("none"))];
         lines.extend(set.map(|set| format!("generators {}", set.text())));
-        lines.push(format!("threads  {threads} (all on this one cube)"));
+        lines.push(format!("threads  {threads}"));
         return lines.join("\n");
     }
     let mut parts = Vec::new();

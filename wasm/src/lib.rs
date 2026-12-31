@@ -225,7 +225,7 @@ fn result_json(
 /// Why a cube has no solution (see `solver::MAX_TARGET`).
 fn no_solution(metric: Metric) -> String {
     format!(
-        "no solution within {} moves ({metric}): is the table damaged?",
+        "no solution within {} moves ({metric}), table may be corrupt",
         metric.max_target()
     )
 }

@@ -376,7 +376,7 @@ fn solve_fast() {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 6, "{out}");
         assert_eq!(lines[0], format!("table    {table}"));
-        assert_eq!(lines[1], "threads  2 (all on this one cube)");
+        assert_eq!(lines[1], "threads  2");
         assert_eq!(lines[2], "scramble R U R' U'");
         assert_eq!(lines[3].split(' ').count(), 5, "{out}");
         assert!(lines[3].starts_with("solution "), "{out}");
@@ -1295,7 +1295,7 @@ fn generators() {
         &[
             &format!("table    {table}"),
             "generators U L, F R B",
-            "threads  2 (all on this one cube)",
+            "threads  2",
             "scramble (U L)'",
             "solution (U L)",
             "turns    U L",
@@ -1721,12 +1721,12 @@ fn solve_shows_the_search_on_a_terminal() {
     assert!(shown.contains("half-turn metric · table "), "{shown}");
     assert!(shown.contains("\x1b[1;32mF' U' R'\x1b[0m"), "{shown}");
     assert!(shown.contains("3 moves, optimal"), "{shown}");
-    let (shown, status) = solve_on_a_terminal(&[HARD], &[("nodes/s · if none, then depth ", "")]);
+    let (shown, status) = solve_on_a_terminal(&[HARD], &[("nodes/s · next: depth ", "")]);
     assert_eq!(status, Some(130), "{shown}");
     for part in ["──", "%  up to ", " left", "stopped"] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
-    assert!(shown.contains(": no solution of 1"), "{shown}");
+    assert!(shown.contains(": no solution within 1"), "{shown}");
 }
 
 /// The interactive mode on a terminal: lines are edited, cubes wait for the
@@ -1736,14 +1736,17 @@ fn solve_shows_the_search_on_a_terminal() {
 fn a_session_on_a_terminal() {
     let hard = format!("{HARD}\r");
     let keys = [
-        ("or help.", "R X\x7fU F\r"),
+        ("(help).", "R X\x7fU F\r"),
         ("3 moves, optimal", "hello\r"),
-        ("cannot parse \"hello\"", "solutions optimal\r"),
+        (
+            "invalid command or scramble: \"hello\"",
+            "solutions optimal\r",
+        ),
         ("solutions optimal", "\x1b[A\x1b[A\x1b[A\r"),
         ("3 moves, optimal: 1 solution", &hard),
         ("nodes/s", "random 2\r"),
-        ("2 cubes wait", "status\r"),
-        ("finds all optimal solutions", "\x03"),
+        ("2 queued", "status\r"),
+        ("solutions: all optimal", "\x03"),
         ("stopped", "\x04"),
     ];
     let (shown, status) = solve_on_a_terminal(&[], &keys);
@@ -1763,12 +1766,12 @@ fn a_session_of_a_pipe() {
     for part in [
         "\nsolution F' U' R'\n",
         "\noptimal  2 moves\n",
-        " of at most 3 moves",
+        " up to 3 moves",
     ] {
         assert!(output.contains(part), "{part}: {output}");
     }
     let log = text(&out.stderr);
-    for part in ["\"hello\"", "metric needs htm", "\"stop now\""] {
+    for part in ["\"hello\"", "usage: metric htm", "\"stop now\""] {
         assert!(log.contains(part), "{part}: {log}");
     }
     assert!(!log.contains('\x1b'), "{log}");
@@ -1841,7 +1844,10 @@ fn solve_asks_on_a_terminal() {
     assert_eq!(solutions, ["solution F' U' R'", "solution R2"]);
     assert_eq!(output.matches("table    ").count(), 1, "{output}");
     let log = text(&out.stderr);
-    assert!(log.contains("cannot parse \"hello\""), "{log}");
+    assert!(
+        log.contains("invalid command or scramble: \"hello\""),
+        "{log}"
+    );
 }
 
 /// The thread count of the environment does not get in the way of the other
@@ -2073,10 +2079,7 @@ fn solve_max_length_fast() {
     assert_eq!(lines.len(), 26, "{out}");
     assert_eq!(lines[2], "scramble U2 D2 R2 L2 F2 B2");
     assert_eq!(lines[3], "optimal  6 moves");
-    assert_eq!(
-        lines[4],
-        "listed   18 solutions of at most 8 moves (verified)"
-    );
+    assert_eq!(lines[4], "listed   18 solutions up to 8 moves (verified)");
     assert_eq!(lines[5], "6 moves: 6 solutions");
     assert_eq!(lines[6], "  U2 D2 R2 L2 F2 B2");
     assert_eq!(lines[12], "8 moves: 12 solutions");
@@ -2090,13 +2093,13 @@ fn solve_max_length_fast() {
     ];
     let out = ok(&solve_fast_on_h0(&args));
     assert!(
-        out.contains("\nlisted   4 solutions of at most 6 moves (verified)\n"),
+        out.contains("\nlisted   4 solutions up to 6 moves (verified)\n"),
         "{out}"
     );
-    let cut = "\ntruncated: there are more than 4 (--max-solutions); complete up to 5 moves\n";
+    let cut = "\ntruncated: more than 4 solutions (--max-solutions); complete up to 5 moves\n";
     assert!(out.contains(cut), "{out}");
     let out = ok(&solve_fast_on_h0(&["--max-length", "3", "R U R' U'"]));
-    let none = "\noptimal  more than 3 moves\nlisted   0 solutions of at most 3 moves";
+    let none = "\noptimal  more than 3 moves\nlisted   0 solutions up to 3 moves";
     assert!(out.contains(none), "{out}");
     let report = json(&solve_fast_on_h0(&[
         "--max-length",
@@ -2125,8 +2128,7 @@ fn solve_max_length_fast() {
         "4",
         "U2",
     ]));
-    let quarter =
-        "\noptimal  2q\nlisted   1 solution of at most 4q (verified)\n2q: 1 solution\n  U2\n";
+    let quarter = "\noptimal  2q\nlisted   1 solution up to 4q (verified)\n2q: 1 solution\n  U2\n";
     assert!(out.contains(quarter), "{out}");
 }
 
@@ -2189,7 +2191,7 @@ fn solve_all_optimal_and_plus() {
     assert_eq!(report["count"], 2);
     assert_eq!(report["max_length"], 4);
     let out = ok(&solve_fast_on_h0(&["--plus", "2", "U2 D2 R2 L2 F2 B2"]));
-    let listing = "\noptimal  6 moves\nlisted   18 solutions of at most 8 moves (verified)\n";
+    let listing = "\noptimal  6 moves\nlisted   18 solutions up to 8 moves (verified)\n";
     assert!(out.contains(listing), "{out}");
     // The quarter-turn metric.
     let args = ["--metric", "qtm", "--all-optimal"];
@@ -2245,7 +2247,7 @@ fn solve_time_limit() {
     let list = [&limited[..], &["R U F2 D L' B"]].concat();
     let out = ok(&solve_fast_on_h0(&list));
     assert!(out.contains("\noptimal  6 moves\n"), "{out}");
-    let flag = "\nstopped: the time limit was reached; complete up to ";
+    let flag = "\nstopped: time limit; complete up to ";
     assert!(out.contains(flag), "{out}");
     let report = json(&solve_fast_on_h0(&[&list[..], &["--json"]].concat()));
     assert_eq!(report["stopped"], "time");

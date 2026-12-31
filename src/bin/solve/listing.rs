@@ -118,7 +118,7 @@ impl Listing {
         let mut lines = vec![
             format!("optimal  {}", self.optimal_text()),
             format!(
-                "listed   {} of at most {limit} (verified)",
+                "listed   {} up to {limit} (verified)",
                 solutions(self.count)
             ),
         ];
@@ -146,10 +146,7 @@ impl Listing {
             );
         });
         if self.optimal.is_none() {
-            lines.push(format!(
-                "  the shortest solution has {}",
-                self.optimal_text()
-            ));
+            lines.push(format!("  optimal: {}", self.optimal_text()));
         }
         let cut = self.cut_text(max_solutions);
         lines.extend(cut.map(|cut| format!("  {}", paint(Look::Bad, &cut))));
@@ -171,9 +168,9 @@ impl Listing {
     fn cut_text(&self, max_solutions: usize) -> Option<String> {
         let why = match self.stopped {
             _ if self.truncated => {
-                format!("truncated: there are more than {max_solutions} (--max-solutions)")
+                format!("truncated: more than {max_solutions} solutions (--max-solutions)")
             }
-            Some(Stopped::Time) => "stopped: the time limit was reached".to_string(),
+            Some(Stopped::Time) => "stopped: time limit".to_string(),
             Some(Stopped::Cancelled) => "stopped: cancelled".to_string(),
             None => return None,
         };

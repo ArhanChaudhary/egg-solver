@@ -425,7 +425,7 @@ pub fn time(time: Duration) -> String {
 pub fn rough_time(time: Duration) -> String {
     let seconds = time.as_secs_f64();
     match seconds {
-        ..1.0 => "a second".to_string(),
+        ..1.0 => "1 s".to_string(),
         ..59.5 => format!("{seconds:.0} s"),
         ..599.5 => long_time(Duration::from_secs_f64((seconds / 10.0).round() * 10.0)),
         _ => long_time(time),
@@ -491,10 +491,7 @@ mod tests {
         assert_eq!(shown, wanted);
         let rough = [0.2, 4.4, 59.7, 203.0, 1234.0];
         let rough = rough.map(|seconds| rough_time(Duration::from_secs_f64(seconds)));
-        assert_eq!(
-            rough,
-            ["a second", "4 s", "1 min", "3 min 20 s", "20 min 34 s"]
-        );
+        assert_eq!(rough, ["1 s", "4 s", "1 min", "3 min 20 s", "20 min 34 s"]);
     }
 
     #[test]
