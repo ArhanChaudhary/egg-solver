@@ -534,6 +534,7 @@ mod tests {
 
     #[test]
     fn groups_of_moves() {
+        const FACES: &str = "U, D, R, L, F, B";
         let sizes = |text: &str, metric| {
             let set = set(text, metric);
             let groups = set.moves().chunk_by(|a, b| a.group == b.group);
@@ -545,13 +546,12 @@ mod tests {
             };
             groups.map(check).collect::<Vec<_>>()
         };
-        const FACES: &str = "U, D, R, L, F, B";
         assert_eq!(sizes(FACES, Metric::Htm), [3; 6]);
         assert_eq!(sizes(FACES, Metric::Qtm), [1; 12]);
         assert_eq!(sizes(FACES, Metric::Cw), [1; 6]);
         // The turns of an axis, in whatever order they are given.
-        let axis = |a, b| format!("{a} {b}, {b}, {a} {b}', {a} {b}2, {a}, {a}2 {b}");
-        let axes = [axis("U", "D"), axis("R", "L"), axis("F", "B")];
+        let turns = |a, b| format!("{a} {b}, {b}, {a} {b}', {a} {b}2, {a}, {a}2 {b}");
+        let axes = [turns("U", "D"), turns("R", "L"), turns("F", "B")];
         assert_eq!(sizes(&axes.join(","), Metric::Htm), [15; 3]);
         let mixed = "U, R, F, D, L, B, U D, R L, F B, U D', R L', F B', U D2, R L2, F B2, \
                      U2 D, R2 L, F2 B";
