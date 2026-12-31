@@ -168,10 +168,11 @@ target/release/solve -c 1 &lt; testdata/random_state.txt
 <tr><td><code>generators U L, F R B</code>, <code>generators off</code></td><td>Go on with these generators, or with face turns</td></tr>
 <tr><td><code>solutions one</code>, <code>optimal</code>, <code>+1</code></td><td>Find one solution, all optimal ones, or all of at most so many moves more</td></tr>
 <tr><td><code>table FILE</code> or <code>FOLDER</code>, <code>threads N</code></td><td>Go on with another table, or number of threads</td></tr>
+<tr><td><code>metric qtm; generators U, R; R U</code></td><td>Several commands in one line. Settings next to each other are changed together</td></tr>
 <tr><td><code>help</code>, <code>quit</code> (or Ctrl-D)</td><td>The commands; stop and leave</td></tr>
 </tbody>
 </table></div>
-<p>The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.</p>
+<p>The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. To change several settings, put them in one line with <code>;</code> between them: only the table of the last ones is made or loaded, and only those have to work together. If a command of a line is invalid, the whole line is ignored. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.</p>
 <p><code>solve -i &lt; commands.txt</code> does the same with the lines of a file, and ends once all cubes are solved; lines that start with <code>#</code> are skipped. The results are printed as for a scramble on the command line, with <code>--json</code> as one object each. A cube that was stopped has <code>&quot;solution&quot;:null,&quot;stopped&quot;:&quot;cancelled&quot;</code>, and no solution of <code>&quot;complete_length&quot;</code> moves or fewer.</p>
 <p>Search timing excludes table loading. The batch total measures completion of the whole batch; individual cube durations can overlap. See <a href="../comparisons/METHODS.html">timing definitions</a> before interpreting them as throughput.</p>
 <h2 id="quarter-turn-metric">Quarter-turn metric</h2>

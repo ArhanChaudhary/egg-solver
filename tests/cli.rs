@@ -1788,6 +1788,40 @@ fn a_session_of_a_pipe() {
         assert!(log.contains(part), "{part}: {log}");
     }
     assert!(!log.contains('\x1b'), "{log}");
+    // Several commands in a line: of settings in a row only the last are used,
+    // and nothing is done if a command is invalid.
+    let commands = "generators U2, L2; threads 1; generators U2, R2; R2 U2; U2; # R\n\
+                    stop; solutions +1; nope\nthreads 2; R2\n";
+    let out = solve(&["-i"], commands);
+    let output = text(&out.stdout);
+    let used: Vec<&str> = output
+        .lines()
+        .filter(|line| {
+            ["generators", "threads", "solution "]
+                .iter()
+                .any(|word| line.starts_with(word))
+        })
+        .collect();
+    assert_eq!(
+        used,
+        [
+            "threads  2",
+            "generators U2, R2",
+            "threads  1",
+            "solution U2 R2",
+            "solution U2",
+            "generators U2, R2",
+            "threads  2",
+            "solution R2",
+        ],
+        "{output}"
+    );
+    let log = text(&out.stderr);
+    let refused = "invalid command or scramble: \"nope\" (line ignored)\n";
+    assert!(
+        log.ends_with(refused) && !log.contains("nothing to stop"),
+        "{log}"
+    );
     // One JSON object for each cube, also with a scramble of the command line,
     // and for one that is stopped.
     let more = ["-i", "--json", "R U F"];

@@ -36,6 +36,7 @@ const HELP: &str = "  \
   solutions WHICH       one, optimal (all optimal) or +K (up to K moves longer)
   table FILE|FOLDER     change the table
   threads N             change the number of threads
+  COMMAND; COMMAND      run several; only the last settings are loaded
   help                  list commands
   quit                  quit (Ctrl-D)";
 
@@ -93,6 +94,17 @@ enum Command<'a> {
     Skip,
     Status,
     Change(Change<'a>),
+    Help,
+    Quit,
+}
+
+/// What to do for a line.
+enum Step {
+    /// Jobs that the solver gets at once.
+    Ask(Vec<Job>),
+    /// Stop the cube, and with `true` forget the others.
+    Stop(bool),
+    Status,
     Help,
     Quit,
 }
@@ -157,16 +169,8 @@ impl Command<'_> {
     }
 }
 
-impl Settings {
-    fn new(args: Args) -> anyhow::Result<Settings> {
-        let set = args.generators()?;
-        check_listing(&args, set.as_ref(), args.listing().as_ref())?;
-        Ok(Settings { args, set })
-    }
-
-    /// These settings with a change.
-    fn with(&self, change: &Change<'_>) -> anyhow::Result<Settings> {
-        let mut args = self.args.clone();
+impl Change<'_> {
+    fn apply(&self, args: &mut Args) -> anyhow::Result<()> {
         // (A table is for one metric, or one list of generators.)
         let other_table = |table: Option<String>| {
             table.map(|table| match Path::new(&table).parent() {
@@ -174,14 +178,14 @@ impl Settings {
                 _ => table,
             })
         };
-        match *change {
+        match *self {
             Change::Metric(metric) => {
                 args.metric.metric = metric;
-                args.table = other_table(args.table);
+                args.table = other_table(args.table.take());
             }
             Change::Generators(list) => {
                 args.generators = list.map(str::to_string);
-                args.table = other_table(args.table);
+                args.table = other_table(args.table.take());
             }
             Change::Solutions(more) => {
                 (args.all_optimal, args.plus, args.max_length) = (false, more, None);
@@ -193,7 +197,85 @@ impl Settings {
             }
             Change::Threads(threads) => args.threads = threads,
         }
+        Ok(())
+    }
+}
+
+impl Settings {
+    fn new(args: Args) -> anyhow::Result<Settings> {
+        let set = args.generators()?;
+        check_listing(&args, set.as_ref(), args.listing().as_ref())?;
+        Ok(Settings { args, set })
+    }
+
+    /// These settings with `changes`, which have to work together only.
+    fn with<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a Change<'a>>,
+    ) -> anyhow::Result<Settings> {
+        let mut args = self.args.clone();
+        for change in changes {
+            change.apply(&mut args)?;
+        }
         Settings::new(args)
+    }
+
+    /// The steps of the commands `texts`, which start with these settings.
+    fn plan(&self, texts: &[&str], rng: &mut Rng) -> Result<Vec<Step>, String> {
+        let commands = texts.iter().map(|text| Ok((*text, Command::parse(text)?)));
+        let commands = commands.collect::<Result<Vec<_>, String>>()?;
+        let mut settings = self.clone();
+        let mut steps = Vec::new();
+        let ask = |steps: &mut Vec<Step>, job| match steps.last_mut() {
+            Some(Step::Ask(jobs)) => jobs.push(job),
+            _ => steps.push(Step::Ask(vec![job])),
+        };
+        let is_change = |command: &Command<'_>| matches!(command, Command::Change(_));
+        for group in commands.chunk_by(|(_, a), (_, b)| is_change(a) && is_change(b)) {
+            let Some((text, command)) = group.first() else {
+                continue;
+            };
+            match *command {
+                Command::Change(_) => {
+                    let changes = group.iter().filter_map(|(_, command)| match command {
+                        Command::Change(change) => Some(change),
+                        _ => None,
+                    });
+                    let after = settings.with(changes);
+                    settings = after.map_err(|error| format!("{error:#}"))?;
+                    ask(&mut steps, Job::Change(Box::new(settings.clone())));
+                }
+                Command::Cube(scramble) => {
+                    let job = settings.job(scramble).map_err(|message| {
+                        if scramble == *text && !starts_with_move(text) {
+                            format!("invalid command or scramble: {text:?}")
+                        } else {
+                            message
+                        }
+                    });
+                    ask(&mut steps, job?);
+                }
+                Command::Random(count) => {
+                    for _ in 0..count {
+                        let scramble = settings.random_scramble(rng);
+                        ask(&mut steps, settings.job(&scramble)?);
+                    }
+                }
+                Command::Stop => steps.push(Step::Stop(true)),
+                Command::Skip => steps.push(Step::Stop(false)),
+                Command::Status => steps.push(Step::Status),
+                Command::Help => steps.push(Step::Help),
+                Command::Quit => steps.push(Step::Quit),
+            }
+        }
+        Ok(steps)
+    }
+
+    /// The cube of `scramble` to solve.
+    fn job(&self, scramble: &str) -> Result<Job, String> {
+        let cube = self.args.read_cube(scramble, self.set.as_ref())?;
+        let scramble = scramble.to_string();
+        Ok(Job::Cube { scramble, cube })
     }
 
     /// A scramble that these settings solve, of random moves.
@@ -245,12 +327,18 @@ impl Session {
         Some(job)
     }
 
-    fn ask(&self, job: Job) {
+    /// Give `jobs` to the solver. Of changes in a row it gets the last.
+    fn ask(&self, jobs: Vec<Job>) {
         let mut state = self.state();
-        if let Job::Change(settings) = &job {
-            state.asked = (**settings).clone();
+        for job in jobs {
+            if let Job::Change(settings) = &job {
+                state.asked = (**settings).clone();
+                state
+                    .jobs
+                    .pop_back_if(|last| matches!(last, Job::Change(_)));
+            }
+            state.jobs.push_back(job);
         }
-        state.jobs.push_back(job);
         state.count_waiting();
         self.changed.notify_all();
     }
@@ -259,16 +347,21 @@ impl Session {
     /// wait. Returns whether there was any.
     fn stop(&self, all: bool) -> bool {
         let mut state = self.state();
-        let waiting = state.jobs.len();
+        let mut is_stopped = false;
         if all {
-            state.jobs.retain(|job| matches!(job, Job::Change(_)));
+            let (cubes, changes): (Vec<_>, Vec<_>) = state
+                .jobs
+                .drain(..)
+                .partition(|job| matches!(job, Job::Cube { .. }));
+            is_stopped = !cubes.is_empty();
+            state.jobs.extend(changes.into_iter().next_back());
             state.count_waiting();
         }
         let is_solving = matches!(state.doing, Doing::Solving(_));
         if is_solving {
             INTERRUPTED.store(true, Ordering::SeqCst);
         }
-        is_solving || state.jobs.len() < waiting
+        is_solving || is_stopped
     }
 
     /// Leave the session, at once if the solver cannot be stopped.
@@ -312,48 +405,26 @@ impl Session {
         lines.join("\n")
     }
 
-    /// Do what `line` asks for.
+    /// Do what the commands of `line` ask for, or nothing if one is invalid.
     fn obey(&self, line: &str, rng: &mut Rng) -> Result<(), String> {
-        let command = Command::parse(line)?;
-        let settings = self.state().asked.clone();
-        let cube = |scramble: &str| {
-            let cube = settings.args.read_cube(scramble, settings.set.as_ref())?;
-            let scramble = scramble.to_string();
-            self.ask(Job::Cube { scramble, cube });
-            Ok(())
-        };
-        match command {
-            Command::Cube(scramble) => {
-                let is_command = scramble == line && !starts_with_move(line);
-                return cube(scramble).map_err(|message: String| {
-                    if is_command {
-                        format!("invalid command or scramble: {line:?}")
-                    } else {
-                        message
-                    }
-                });
+        let texts: Vec<&str> = commands_of(line).collect();
+        let steps = self.state().asked.plan(&texts, rng);
+        let steps = steps.map_err(|message| match texts.len() {
+            1 => message,
+            _ => format!("{message} (line ignored)"),
+        })?;
+        let mut result = Ok(());
+        for step in steps {
+            match step {
+                Step::Ask(jobs) => self.ask(jobs),
+                Step::Stop(all) if self.stop(all) => {}
+                Step::Stop(_) => result = Err("nothing to stop".to_string()),
+                Step::Status => note(&self.status()),
+                Step::Help => note(HELP),
+                Step::Quit => self.quit(),
             }
-            Command::Random(count) => {
-                for _ in 0..count {
-                    cube(&settings.random_scramble(rng))?;
-                }
-            }
-            Command::Change(change) => {
-                let changed = settings
-                    .with(&change)
-                    .map_err(|error| format!("{error:#}"))?;
-                self.ask(Job::Change(Box::new(changed)));
-            }
-            Command::Stop | Command::Skip => {
-                if !self.stop(command == Command::Stop) {
-                    return Err("nothing to stop".to_string());
-                }
-            }
-            Command::Status => note(&self.status()),
-            Command::Help => note(HELP),
-            Command::Quit => self.quit(),
         }
-        Ok(())
+        result
     }
 
     /// Read commands until stdin ends. `is_raw`: from a terminal that sends each
@@ -396,14 +467,17 @@ impl Session {
         match key {
             Key::Line(line) => {
                 let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
+                if commands_of(line).next().is_none() {
                     return;
                 }
                 // (A cube's line is shown when its turn comes.)
-                let is_shown = !matches!(
-                    Command::parse(line),
-                    Ok(Command::Cube(_) | Command::Random(_))
-                );
+                let is_cube = |text| {
+                    matches!(
+                        Command::parse(text),
+                        Ok(Command::Cube(_) | Command::Random(_))
+                    )
+                };
+                let is_shown = !commands_of(line).all(is_cube);
                 if is_raw && is_shown {
                     note(&asked(line));
                 }
@@ -438,6 +512,14 @@ impl State {
     }
 }
 
+/// The commands of `line`, which semicolons separate, up to a comment.
+fn commands_of(line: &str) -> impl Iterator<Item = &str> {
+    let texts = line.split(';').map(str::trim);
+    texts
+        .take_while(|text| !text.starts_with('#'))
+        .filter(|text| !text.is_empty())
+}
+
 /// `line` as it was typed, below an empty line.
 fn asked(line: &str) -> String {
     format!("\n{}", paint(Look::Strong, &format!("{PROMPT}{line}")))
@@ -456,10 +538,7 @@ pub fn run_session(args: &Args, first: Option<&str>) -> anyhow::Result<ExitCode>
     let mut settings = Settings::new(args.clone())?;
     let mut jobs = VecDeque::new();
     if let Some(scramble) = first {
-        let cube = args.read_cube(scramble, settings.set.as_ref());
-        let cube = cube.map_err(BadInput)?;
-        let scramble = scramble.to_string();
-        jobs.push_back(Job::Cube { scramble, cube });
+        jobs.push_back(settings.job(scramble).map_err(BadInput)?);
     }
     let session = Arc::new(Session {
         state: Mutex::new(State {
@@ -624,19 +703,70 @@ mod tests {
     #[test]
     fn settings_change() {
         let first = settings(&["--table", "somewhere/htm-table", "--max-length", "9"]);
-        let changed = first.with(&Change::Metric(Metric::Qtm)).unwrap();
+        let changed = first.with([&Change::Metric(Metric::Qtm)]).unwrap();
         assert_eq!(changed.args.table.as_deref(), Some("somewhere/"));
-        let changed = changed.with(&Change::Solutions(Some(1))).unwrap();
+        let changed = changed.with([&Change::Solutions(Some(1))]).unwrap();
         let options = changed.args.listing().unwrap();
         assert_eq!((options.plus, options.max_length), (Some(1), None));
         assert!(changed
-            .with(&Change::Solutions(None))
+            .with([&Change::Solutions(None)])
             .unwrap()
             .args
             .listing()
             .is_none());
-        assert!(first.with(&Change::Generators(Some("U L, x"))).is_err());
-        assert!(first.with(&Change::Table("nowhere-at-all")).is_err());
+        assert!(first.with([&Change::Generators(Some("U L, x"))]).is_err());
+        assert!(first.with([&Change::Table("nowhere-at-all")]).is_err());
+    }
+
+    /// Several commands in a line: changes in a row are one, and checked as one.
+    #[test]
+    fn lines_of_commands() {
+        let texts = |line| commands_of(line).collect::<Vec<_>>();
+        assert_eq!(
+            texts("metric qtm;R U ; ;stop"),
+            ["metric qtm", "R U", "stop"]
+        );
+        assert_eq!(texts("R; # stop; U"), ["R"]);
+        assert_eq!(texts(" ; # R; U"), [""; 0]);
+        let plan = |first: &Settings, line| {
+            let steps = first.plan(&texts(line), &mut Rng(5))?;
+            let shown = |job: &Job| match job {
+                Job::Cube { scramble, .. } => scramble.clone(),
+                Job::Change(settings) => {
+                    let args = &settings.args;
+                    format!("{} {:?}", args.metric.metric, args.generators)
+                }
+            };
+            let steps = steps.iter().map(|step| match step {
+                Step::Ask(jobs) => jobs.iter().map(shown).collect::<Vec<_>>().join(", "),
+                Step::Stop(all) => format!("stop {all}"),
+                Step::Status => "status".to_string(),
+                Step::Help => "help".to_string(),
+                Step::Quit => "quit".to_string(),
+            });
+            Ok::<_, String>(steps.collect::<Vec<_>>())
+        };
+        let first = settings(&["--generators", "U2, R2"]);
+        assert_eq!(
+            plan(
+                &first,
+                "stop; metric atm; generators off; R U; metric qtm; F; status"
+            ),
+            Ok(vec![
+                "stop true".to_string(),
+                "atm None, R U, qtm None, F".to_string(),
+                "status".to_string()
+            ])
+        );
+        // (There is no ATM for generators, and F is not solved by them.)
+        for line in [
+            "metric atm",
+            "metric atm; R2; generators off",
+            "R2; F",
+            "R2; x",
+        ] {
+            assert!(plan(&first, line).is_err(), "{line}");
+        }
     }
 
     /// Random scrambles are read, and solved by their generators.

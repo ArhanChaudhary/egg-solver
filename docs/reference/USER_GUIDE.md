@@ -123,9 +123,10 @@ If stdout is a terminal, the results are laid out to be read, with colours (`NO_
 | `generators U L, F R B`, `generators off` | Go on with these generators, or with face turns |
 | `solutions one`, `optimal`, `+1` | Find one solution, all optimal ones, or all of at most so many moves more |
 | `table FILE` or `FOLDER`, `threads N` | Go on with another table, or number of threads |
+| `metric qtm; generators U, R; R U` | Several commands in one line. Settings next to each other are changed together |
 | `help`, `quit` (or Ctrl-D) | The commands; stop and leave |
 
-The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.
+The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. To change several settings, put them in one line with `;` between them: only the table of the last ones is made or loaded, and only those have to work together. If a command of a line is invalid, the whole line is ignored. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.
 
 `solve -i < commands.txt` does the same with the lines of a file, and ends once all cubes are solved; lines that start with `#` are skipped. The results are printed as for a scramble on the command line, with `--json` as one object each. A cube that was stopped has `"solution":null,"stopped":"cancelled"`, and no solution of `"complete_length"` moves or fewer.
 
