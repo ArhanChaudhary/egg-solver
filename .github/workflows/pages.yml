@@ -23,8 +23,7 @@ jobs:
           bun-version: 1.4.4
       - name: Install Rust WebAssembly targets
         run: |
-          rustup update stable --no-self-update
-          rustup default stable
+          rustup toolchain install --no-self-update
           rustup target add wasm32-wasip1 wasm32-wasip1-threads
       - name: Build browser solver and stage documentation
         run: scripts/build-pages.sh "${RUNNER_TEMP}/egg-solver-pages"
