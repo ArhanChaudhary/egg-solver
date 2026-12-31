@@ -355,19 +355,22 @@ mod tests {
     }
 
     /// The positions up to `length` moves from solved, with their distances.
-    fn positions(set: &GeneratorSet, length: usize) -> HashMap<CubieCube, usize> {
-        let mut distances = HashMap::from([(CubieCube::SOLVED, 0)]);
-        let mut last = vec![CubieCube::SOLVED];
-        for distance in 1..=length {
-            let undo: Vec<_> = (set.moves().iter())
-                .map(|mv| set.effect(mv).inverse())
-                .collect();
-            let next = last
-                .iter()
-                .flat_map(|cube| undo.iter().map(|mv| mv.on(cube)));
-            let next: HashSet<_> = next.filter(|cube| !distances.contains_key(cube)).collect();
-            distances.extend(next.iter().map(|cube| (*cube, distance)));
-            last = next.into_iter().collect();
+    fn positions(set: &GeneratorSet, length: usize) -> Vec<(CubieCube, usize)> {
+        let undo = set.moves().iter().map(|mv| set.effect(mv).inverse());
+        let undo: Vec<_> = undo.collect();
+        let mut known = HashSet::from([CubieCube::SOLVED]);
+        let mut distances = vec![(CubieCube::SOLVED, 0)];
+        let mut next = 0;
+        while let Some(&(cube, distance)) = distances.get(next) {
+            next += 1;
+            if distance < length {
+                let cubes = undo.iter().map(|mv| mv.on(&cube));
+                distances.extend(
+                    cubes
+                        .filter(|cube| known.insert(*cube))
+                        .map(|cube| (cube, distance + 1)),
+                );
+            }
         }
         distances
     }
@@ -381,6 +384,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn solutions_are_shortest() {
+        /// Of the cubes that are farthest, and of the others.
+        const SAMPLE: usize = 120;
         for (text, metric, base, length) in [
             ("U L, F R B", Metric::Qtm, 1, 11),
             ("U L, F R B", Metric::Cw, 2, 16),
@@ -405,12 +410,12 @@ mod tests {
             let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
             let search = Search::new(&table);
             let distances = positions(&set, length);
-            let mut cubes: Vec<_> = distances.iter().map(|(cube, d)| (*cube, *d)).collect();
-            cubes.sort_unstable_by_key(|(_, distance)| std::cmp::Reverse(*distance));
-            let far = cubes.partition_point(|(_, distance)| *distance == length);
-            let step = |n: usize| n.div_ceil(60);
-            let near = cubes[far..].iter().step_by(step(cubes.len() - far));
-            let sample: Vec<_> = cubes[..far].iter().step_by(step(far)).chain(near).collect();
+            let near = distances.partition_point(|(_, distance)| *distance < length);
+            let (near, far) = distances.split_at(near);
+            let sample: Vec<_> = [near, far]
+                .into_iter()
+                .flat_map(|cubes| cubes.iter().step_by(cubes.len().div_ceil(SAMPLE)))
+                .collect();
             let cubes: Vec<_> = sample.iter().map(|(cube, _)| *cube).collect();
             for (threads, max_active) in [(1, usize::MAX), (4, 1)] {
                 let solutions = solve(&search, &cubes, threads, max_active);
