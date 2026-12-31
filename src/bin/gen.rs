@@ -570,7 +570,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
         );
     }
     if let Ok(Some(t)) = file::read_trailer(path) {
-        anyhow::bail!("{path} already has a trailer: {t:?}");
+        anyhow::bail!("{path} already has a trailer: {t}");
     }
     if let Ok(Some(header)) = Header::read(path) {
         let generators = header.set.text();
@@ -595,7 +595,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
     unsafe { file::write_trailer(path, &trailer) }?;
     drop_cache(path);
     drop(shown);
-    println!("stamped {path}: {trailer:?}");
+    println!("stamped {path}: {trailer}");
     Ok(ExitCode::SUCCESS)
 }
 

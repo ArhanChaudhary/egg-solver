@@ -59,25 +59,21 @@ pub enum TableError {
         source: std::io::Error,
     },
     /// Neither a trailer nor a meta file gives the table's `k` and base.
-    #[error("{path}: no table trailer, and no meta file {meta_path}")]
-    NoMeta {
-        path: String,
-        meta_path: String,
-        source: std::io::Error,
-    },
+    #[error("{path}: not a table (no trailer, no {meta_path})")]
+    NoMeta { path: String, meta_path: String },
     /// A meta file that is not `k base`, or with values the search cannot
     /// use (`k` above 11, a base above `Metric::max_base`).
-    #[error("bad table meta {0:?}")]
+    #[error("invalid meta file: {0:?}")]
     BadMeta(String),
     /// A trailer whose text does not parse.
-    #[error("table trailer: {0}")]
+    #[error("invalid trailer: {0}")]
     MalformedTrailer(String),
     /// A trailer with values the search cannot use, or whose data size is
     /// not that of its `k`.
-    #[error("{path}: bad table trailer {trailer:?}")]
+    #[error("{path}: invalid trailer: {trailer}, {bytes} bytes", bytes = .trailer.data_bytes)]
     BadTrailer { path: String, trailer: Trailer },
     /// A file whose size does not match the table's `k`.
-    #[error("table file {path}: {bytes} bytes, but h{k} needs {needed}")]
+    #[error("{path}: wrong size: {bytes} bytes, h{k} needs {needed}")]
     WrongSize {
         path: String,
         bytes: u64,
@@ -85,54 +81,46 @@ pub enum TableError {
         needed: u64,
     },
     /// A table larger than the address space (h7 and up on wasm32).
-    #[error("h{0} is larger than the address space")]
+    #[error("h{0} exceeds the address space")]
     TooLarge(u32),
     /// `write_trailer`: no room after the data.
-    #[error("{path}: {bytes} bytes, no room for a trailer after {data_bytes} bytes of data")]
+    #[error("{path}: no room for a trailer: {bytes} bytes, {data_bytes} of data")]
     NoRoom {
         path: String,
         bytes: u64,
         data_bytes: u64,
     },
     /// `write_trailer`: the trailer does not read back as written.
-    #[error("{path}: trailer reads back as {read:?}, wrote {wrote:?}")]
-    ReadBack {
-        path: String,
-        read: Option<Box<Trailer>>,
-        wrote: Box<Trailer>,
-    },
+    #[error("{path}: trailer not written")]
+    ReadBack { path: String },
     /// Table bytes in memory (`H48Table::from_file_memory`) shorter than a
     /// trailer.
-    #[error("{0} bytes: not a table file")]
+    #[error("not a table ({0} bytes)")]
     NotATableFile(u64),
     /// Table bytes in memory without a trailer at the end.
-    #[error("no table trailer at the end")]
+    #[error("not a table (no trailer)")]
     NoTrailer,
     /// Table bytes in memory with an unusable trailer (as `BadTrailer`).
-    #[error("bad table trailer {0:?}")]
+    #[error("invalid trailer: {0}, {bytes} bytes", bytes = .0.data_bytes)]
     UnusableTrailer(Trailer),
     /// Table bytes in memory of another size than their trailer's `k`
     /// needs.
-    #[error("{bytes} bytes, but h{k} needs {needed} and a trailer")]
+    #[error("wrong size: {bytes} bytes, h{k} needs {needed} and a trailer")]
     WrongMemorySize { bytes: u64, k: u32, needed: u64 },
     /// The data's checksum is not the trailer's.
-    #[error("checksum {got:016x}, the trailer says {want:016x}: the data is damaged")]
+    #[error("corrupt table: checksum {got:016x}, expected {want:016x}")]
     Checksum { got: u64, want: u64 },
     /// `LoadMode::Shm` off Linux.
-    #[error("shared memory segments (--load shm) are only supported on Linux")]
+    #[error("shared memory (--load shm) requires Linux")]
     ShmUnsupported,
     /// `LoadMode::Shm` of a table without a checksum, which could not be told
     /// from another table in a segment.
-    #[error(
-        "{path}: its trailer has no checksum, which a shared memory segment needs to tell \
-         this table from another (`gen stamp` adds one)"
-    )]
+    #[error("{path}: shared memory requires a checksum in the trailer (add one: `gen stamp`)")]
     ShmNoChecksum { path: String },
     /// The segment under the table's key holds another table (say an older
     /// one of the same k and base): never used.
     #[error(
-        "shared memory segment {key:#010x} holds {held}, not the table of {path} ({wanted}); \
-         remove it ({hint}) and load again"
+        "shared memory segment {key:#010x} holds {held}, not {path} ({wanted}); remove it: {hint}"
     )]
     ShmOtherTable {
         key: u32,
@@ -156,14 +144,14 @@ pub enum TableError {
         source: std::io::Error,
     },
     /// Table memory cannot be allocated (or mapped).
-    #[error("cannot allocate {bytes} bytes of table memory")]
+    #[error("cannot allocate {bytes} bytes")]
     Alloc {
         bytes: usize,
         source: std::io::Error,
     },
     /// Memory larger than a slice can be on this target (2 GiB on 32-bit
     /// targets).
-    #[error("{0} bytes: larger than a slice can be on this target")]
+    #[error("{0} bytes exceed the maximum slice on this target")]
     TooLargeForSlice(usize),
     /// A worker thread panicked (only where panics unwind, as in tests).
     #[error(transparent)]
@@ -177,17 +165,17 @@ pub enum TableError {
     },
     /// The cocsep table does not come out as it must (a bug in the cube
     /// model).
-    #[error("cocsep table: {what} {found}, expected {expected} (a bug in the cube model)")]
+    #[error("internal error: cocsep table: {what} {found}, expected {expected}")]
     CocsepModel {
         what: &'static str,
         found: usize,
         expected: usize,
     },
     /// A table of generators, of other ones than those asked for.
-    #[error("the table is for the generators {table}, not {asked}")]
+    #[error("table is for generators {table}, not {asked}")]
     OtherGenerators { table: String, asked: String },
     /// Generators whose text is too long for a table's trailer.
-    #[error("the generators are too long: a table file has room for about 3900 characters")]
+    #[error("generators too long (maximum: about 3900 characters)")]
     LongGenerators,
     /// Table generation asked for something out of range.
     #[error("table generation: {0}")]
@@ -195,13 +183,13 @@ pub enum TableError {
     /// A search in a metric whose distances the table's values do not bound
     /// (QTM tables cannot bound an HTM search, CW tables bound only a CW
     /// one, and an ATM search needs ATM tables: `Metric::admits`).
-    #[error("{table} table values are not lower bounds on {search} distances")]
+    #[error("{table} table cannot be used for {search}")]
     WrongMetric {
         search: crate::metric::Metric,
         table: crate::metric::Metric,
     },
     /// A dense table, which only ATM and STM searches read, in another metric.
-    #[error("the table's layout is for ATM and STM searches alone, not {0}")]
+    #[error("dense table cannot be used for {0} (only atm and stm)")]
     DenseTable(crate::metric::Metric),
 }
 
@@ -227,6 +215,18 @@ pub struct Trailer {
     /// The metric of the distances and the kind of the codes (`layout`).
     pub metric: Metric,
     pub codes: Codes,
+}
+
+/// As in "h7 base 9, checksum a8f0d2657a36a775".
+impl std::fmt::Display for Trailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (metric, codes) = (self.metric.label(), self.codes.label());
+        write!(f, "h{} base {}{metric}{codes}, ", self.k, self.base)?;
+        match self.checksum {
+            Some(checksum) => write!(f, "checksum {checksum:016x}"),
+            None => write!(f, "no checksum"),
+        }
+    }
 }
 
 /// The name of a table's layout in its trailer.
@@ -467,10 +467,8 @@ pub unsafe fn write_trailer(path: &str, trailer: &Trailer) -> Result<(), TableEr
     unsafe { write_end(path, trailer.data_bytes, &trailer.to_bytes()) }?;
     match read_trailer(path)? {
         Some(t) if t == *trailer => Ok(()),
-        read => Err(TableError::ReadBack {
+        _ => Err(TableError::ReadBack {
             path: path.to_string(),
-            read: read.map(Box::new),
-            wrote: Box::new(*trailer),
         }),
     }
 }

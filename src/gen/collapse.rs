@@ -57,7 +57,7 @@ fn collapse_shape(
 ) -> Result<(usize, usize), TableError> {
     let shift = larger_k
         .checked_sub(k)
-        .ok_or_else(|| TableError::Generate(format!("h{k} is not a collapse of h{larger_k}")))?;
+        .ok_or_else(|| TableError::Generate(format!("cannot derive h{k} from h{larger_k}")))?;
     let rows = usize::try_from(h48_rows(k)).map_err(|_| TableError::TooLarge(k))?;
     let factor = 1usize.checked_shl(shift).unwrap_or(0);
     // (Then every slice of rows below is within the larger table.)
@@ -75,7 +75,7 @@ fn check_codes(table: &H48Table) -> Result<(), TableError> {
     match table.meta.codes {
         Codes::Min => Ok(()),
         Codes::Dense => Err(TableError::Generate(
-            "a table with dense codes cannot be derived from or compared".into(),
+            "dense tables cannot be derived or compared".into(),
         )),
     }
 }
@@ -134,13 +134,13 @@ pub fn compare(table: &H48Table, larger: &H48Table, threads: usize) -> Result<Di
     check_codes(larger)?;
     if table.meta.metric != larger.meta.metric {
         return Err(TableError::Generate(format!(
-            "tables of different metrics ({} and {})",
+            "different metrics: {} and {}",
             table.meta.metric, larger.meta.metric
         )));
     }
     if table.meta.base != larger.meta.base {
         return Err(TableError::Generate(format!(
-            "tables of different bases ({} and {})",
+            "different bases: {} and {}",
             table.meta.base, larger.meta.base
         )));
     }

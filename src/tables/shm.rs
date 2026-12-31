@@ -324,16 +324,6 @@ mod linux {
         }))
     }
 
-    /// A table for messages: "h7 base 9, checksum a8f0d2657a36a775".
-    fn describe(trailer: &Trailer) -> String {
-        let (k, base) = (trailer.k, trailer.base);
-        let (metric, codes) = (trailer.metric.label(), trailer.codes.label());
-        match trailer.checksum {
-            Some(c) => format!("h{k} base {base}{metric}{codes}, checksum {c:016x}"),
-            None => format!("h{k} base {base}{metric}{codes}, no checksum"),
-        }
-    }
-
     /// The key of the segment of the table of `trailer`.
     fn segment_key(options: &LoadOptions, trailer: &Trailer) -> u32 {
         options
@@ -507,10 +497,8 @@ mod linux {
         let bytes = attachment.bytes();
         let creator = attachment.ds.shm_cpid;
         match attachment.last_page().map(|page| parse_header(&page)) {
-            None => Found::Other(format!("a segment of {bytes} bytes, too small for a table")),
-            Some(Err(error)) => {
-                Found::Other(format!("a segment with an unreadable trailer ({error})"))
-            }
+            None => Found::Other(format!("no table ({bytes} bytes)")),
+            Some(Err(error)) => Found::Other(format!("no table ({error})")),
             Some(Ok(None)) if alive(creator) => Found::Loading(creator),
             Some(Ok(None)) => Found::Interrupted(creator),
             Some(Ok(Some(header))) => {
@@ -524,8 +512,7 @@ mod linux {
                 } else {
                     Found::Other(format!(
                         "{} (loaded from {})",
-                        describe(&header.trailer),
-                        header.source
+                        header.trailer, header.source
                     ))
                 }
             }
@@ -588,15 +575,14 @@ mod linux {
                     drop(attachment);
                     mark_removed(id).map_err(call_error(key, "shmctl(IPC_RMID)"))?;
                     notes.push(format!(
-                        "removed segment {key:#010x}: its load by process {pid} was interrupted"
+                        "removed incomplete segment {key:#010x} (load by process {pid} interrupted)"
                     ));
                 }
                 Found::Interrupted(pid) => {
                     return Err(TableError::Shm {
                         key,
                         message: format!(
-                            "has no trailer: its load by process {pid} was interrupted; \
-                             remove it ({})",
+                            "incomplete (load by process {pid} interrupted); remove it: {}",
                             remove_hint(path, key)
                         ),
                     });
@@ -606,7 +592,7 @@ mod linux {
                         key,
                         path: path.to_string(),
                         held,
-                        wanted: describe(&trailer),
+                        wanted: trailer.to_string(),
                         hint: remove_hint(path, key),
                     });
                 }
@@ -614,7 +600,7 @@ mod linux {
         }
         Err(TableError::Shm {
             key,
-            message: "made and removed by other processes again and again; try once more".into(),
+            message: "repeatedly created and removed by other processes".into(),
         })
     }
 
@@ -714,7 +700,7 @@ mod linux {
         }
         Err(TableError::Shm {
             key,
-            message: format!("no allowed page size can be had: {}", notes.join("; ")),
+            message: format!("no allowed page size available: {}", notes.join("; ")),
         })
     }
 
@@ -788,7 +774,7 @@ mod linux {
     fn kernel_limits(bytes: u64) -> Result<(), String> {
         if let Some(max) = read_number("/proc/sys/kernel/shmmax").filter(|&max| bytes > max) {
             return Err(format!(
-                "kernel.shmmax is {max} bytes, below the segment's {bytes}: raise it with \
+                "kernel.shmmax too low: {max} bytes, segment needs {bytes}; raise it: \
                  `sudo sysctl kernel.shmmax={bytes}`"
             ));
         }
@@ -800,15 +786,15 @@ mod linux {
         if let Some(all) = read_number("/proc/sys/kernel/shmall").filter(|&all| used + pages > all)
         {
             return Err(format!(
-                "kernel.shmall is {all} pages of {} KiB, other segments use {used} and this one \
-                 needs {pages}: raise it with `sudo sysctl kernel.shmall={}`",
+                "kernel.shmall too low: {all} pages of {} KiB, {used} used, segment needs \
+                 {pages}; raise it: `sudo sysctl kernel.shmall={}`",
                 system_page >> 10,
                 used + pages
             ));
         }
         if let Some(most) = read_number("/proc/sys/kernel/shmmni").filter(|&most| count >= most) {
             return Err(format!(
-                "kernel.shmmni: all {most} segments are in use (`ipcs -m`)"
+                "kernel.shmmni: all {most} segments in use (`ipcs -m`)"
             ));
         }
         Ok(())
@@ -833,7 +819,7 @@ mod linux {
         let read = |what: &str| read_number(&format!("{pool}/{what}"));
         let Some(total) = read("nr_hugepages") else {
             return Err(format!(
-                "{} pages: this kernel has none ({pool} is missing)",
+                "{} pages: not supported by the kernel (no {pool})",
                 page_name(page)
             ));
         };
@@ -853,7 +839,7 @@ mod linux {
             return Ok(());
         }
         Err(format!(
-            "{} pages: {needed} needed, {free} free in the pool ({total} in all); to add them: \
+            "{} pages: {needed} needed, {free} free ({total} in the pool); add pages: \
              `echo {} | sudo tee /sys/kernel/mm/hugepages/hugepages-{}kB/nr_hugepages`",
             page_name(page),
             total + needed - free,
@@ -873,7 +859,7 @@ mod linux {
                 format!("{name} pages: EPERM: {}", permission_message(group, gid))
             }
             Some(libc::ENOMEM) => format!(
-                "{name} pages: the pool has too few free pages (ENOMEM; see \
+                "{name} pages: not enough free pages (ENOMEM, see \
                  /sys/kernel/mm/hugepages/hugepages-{}kB)",
                 page >> 10
             ),
@@ -919,8 +905,8 @@ mod linux {
     /// How to get the permission for huge-page segments.
     pub(super) fn permission_message(group: u64, gid: u32) -> String {
         format!(
-            "no permission: huge-page segments need a group of yours in \
-             vm.hugetlb_shm_group (now {group}) or CAP_IPC_LOCK; to allow your group: \
+            "no permission: huge pages require the group vm.hugetlb_shm_group (now {group}) \
+             or CAP_IPC_LOCK; allow group {gid}: \
              `sudo sysctl vm.hugetlb_shm_group={gid}`"
         )
     }
@@ -934,8 +920,8 @@ mod linux {
         let ds = stat(id).map_err(call_error(key, "shmctl(IPC_STAT)"))?;
         let held = match Attachment::new(id, true) {
             Ok(attachment) => match attachment.last_page().map(|page| parse_header(&page)) {
-                Some(Ok(Some(header))) => describe(&header.trailer),
-                Some(Ok(None)) => "no table yet (loading, or its load was interrupted)".into(),
+                Some(Ok(Some(header))) => header.trailer.to_string(),
+                Some(Ok(None)) => "incomplete table".into(),
                 _ => "no table".into(),
             },
             Err(e) => format!("unknown ({e})"),
@@ -1245,7 +1231,7 @@ mod segment_tests {
         let (loaded, report) = table.open(&key.options(LoadMode::Shm, "4k")).unwrap();
         assert!(report.segment.unwrap().created);
         assert!(
-            report.notes.iter().any(|n| n.contains("was interrupted")),
+            report.notes.iter().any(|n| n.contains("interrupted)")),
             "{:?}",
             report.notes
         );
@@ -1303,7 +1289,7 @@ mod segment_tests {
         assert!(pool_verdict(1 << 30, h7, 70, 4).is_ok());
         let short = pool_verdict(1 << 30, h7, 70, 1).unwrap_err();
         assert!(
-            short.starts_with("1 GiB pages: 4 needed, 1 free in the pool (70 in all)"),
+            short.starts_with("1 GiB pages: 4 needed, 1 free (70 in the pool); add pages: "),
             "{short}"
         );
         assert!(

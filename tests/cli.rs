@@ -634,13 +634,11 @@ fn solve_shared_memory_fallbacks() {
     let made = run_env(SOLVE, &["--shm-load", table], "", &denied);
     assert!(ok(&made).contains(" 0.03 GiB on 4 KiB pages, made from "));
     let log = text(&made.stderr);
-    let gib = log.find("1 GiB pages: no permission: huge-page segments need a group of yours in vm.hugetlb_shm_group");
+    let gib =
+        log.find("1 GiB pages: no permission: huge pages require the group vm.hugetlb_shm_group");
     let mib = log.find("2 MiB pages: no permission: ");
     assert!(gib.is_some() && mib > gib, "{log}");
-    assert!(
-        log.contains("or CAP_IPC_LOCK; to allow your group: `sudo sysctl vm.hugetlb_shm_group="),
-        "{log}"
-    );
+    assert!(log.contains("or CAP_IPC_LOCK; allow group "), "{log}");
     assert!(
         log.contains(&format!("shared memory segment {key} is on 4 KiB pages")),
         "{log}"
@@ -808,7 +806,7 @@ fn gen_legacy_forms() {
     let trailer = bytes.split_off(data_len);
     std::fs::write(&bare, [&bytes[..], &[0; 4096]].concat()).unwrap();
     let stamped = ok(&run(GEN, &["stamp", &bare, "0", "8"], ""));
-    let head = format!("stamped {bare}: Trailer {{ k: 0, base: 8,");
+    let head = format!("stamped {bare}: h0 base 8, checksum ");
     assert!(stamped.starts_with(&head), "{stamped}");
     assert_eq!(std::fs::read(&bare).unwrap(), std::fs::read(table).unwrap());
     // Damaged data fails the check (status 1).
@@ -1494,7 +1492,7 @@ fn generators_refused() {
     let long = "U L ".repeat(1100) + ", F R B";
     check_refused(
         &make(&["--generators", &long]),
-        "too long: a table file has room for",
+        "generators too long (maximum: ",
     );
     check_refused(&solve(&[h0()], "U\n"), "is no table of generators");
     check_refused(

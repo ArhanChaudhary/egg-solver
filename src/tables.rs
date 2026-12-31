@@ -1215,11 +1215,11 @@ pub fn read_meta(path: &str) -> Result<H48Meta, TableError> {
     let meta_path = meta_path(path);
     match std::fs::read_to_string(&meta_path) {
         Ok(text) => parse_meta(&text).ok_or(TableError::BadMeta(text)),
-        Err(source) => Err(TableError::NoMeta {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(TableError::NoMeta {
             path: path.to_string(),
             meta_path,
-            source,
         }),
+        Err(error) => Err(file::io_error(&meta_path)(error)),
     }
 }
 
