@@ -305,6 +305,16 @@ impl GeneratorSet {
         effects.iter().all(|mv| effects.contains(&mv.inverse()))
     }
 
+    /// Whether the half turns of all three slices are moves (`M2`, or `R2 L2`).
+    #[must_use]
+    pub fn has_slice_half_turns(&self) -> bool {
+        let effects = self.effects();
+        let half_turns = [[1, 4], [7, 10], [13, 16]].map(|turns| Effect::of(&turns).cube);
+        half_turns
+            .iter()
+            .all(|cube| effects.iter().any(|mv| mv.cube == *cube))
+    }
+
     /// See `Symmetries`.
     #[must_use]
     pub fn symmetries(&self) -> Symmetries {
@@ -558,6 +568,20 @@ mod tests {
         assert_eq!(sizes(mixed, Metric::Htm), [15; 3]);
         assert_eq!(sizes("U L, F R B", Metric::Htm), [104, 89]);
         assert_eq!(sizes("U2, D2, U2 D2", Metric::Qtm), [3]);
+    }
+
+    #[test]
+    fn slice_half_turns() {
+        for (text, metric, expected) in [
+            ("U, D, R, L, F, B, M, E, S", Metric::Htm, true),
+            ("U, R, F, M, E, S", Metric::Htm, true),
+            ("U, D, R, L, F, B, M, E, S", Metric::Qtm, false),
+            ("U, U2 D2, F2 B2, R2 L2", Metric::Qtm, true),
+            ("U, D, R, L, F, B", Metric::Htm, false),
+            ("U, R, F, M, E", Metric::Htm, false),
+        ] {
+            assert_eq!(set(text, metric).has_slice_half_turns(), expected, "{text}");
+        }
     }
 
     #[test]

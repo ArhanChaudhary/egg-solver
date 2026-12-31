@@ -21,11 +21,16 @@
 //! most `base` moves, 1 and 2 for one and two more, 3 for all above. The first
 //! two slots of each 64, which no coordinate has, hold a minimum for those of
 //! code 0.
+//!
+//! If the half turns of the slices are moves, tables from `Shape::DENSE_FROM`
+//! on have the layout of the ATM tables (`dense`): the cubes that share an
+//! entry are such moves apart, so that it says more of each.
 
 use super::corners::{count_classes, Corners};
 use super::order::{GripIndex, Side, State, START};
 use super::set::GeneratorSet;
 use crate::coord::{edge_key_sym, edge_parts_sym, N_MSPLIT, N_SLOTS};
+use crate::dense;
 use crate::gen::progress;
 use crate::parallel::{on_threads, WorkerPanicked};
 use crate::simd::Cube;
@@ -47,23 +52,48 @@ struct Shape {
     splits: u64,
     /// The edges whose flips count.
     flips: u32,
+    /// The layout `dense`, which divides the edges' parts in its own way.
+    dense: Option<dense::Shape>,
 }
 
 impl Shape {
     /// All flips (the last edge's follows from the others).
     const ALL_FLIPS: u32 = 11;
 
-    fn new(k: u32) -> Shape {
-        if k <= Shape::ALL_FLIPS {
+    /// The 70 places are worth about six flips: the `k` of a table with the
+    /// places and no flips, which is the first one that can be `dense`.
+    const DENSE_FROM: u32 = 6;
+
+    /// `is_dense`: whether to use that layout, where there is one.
+    fn new(k: u32, is_dense: bool) -> Shape {
+        let flips = k.saturating_sub(Shape::DENSE_FROM);
+        let is_dense = is_dense && k >= Shape::DENSE_FROM && flips <= dense::MAX_K;
+        if k <= Shape::ALL_FLIPS && !is_dense {
             return Shape {
                 splits: 1,
                 flips: k,
+                dense: None,
             };
         }
-        // (The 70 places are worth about six flips.)
         Shape {
             splits: N_MSPLIT as u64,
-            flips: k - 6,
+            flips,
+            dense: is_dense.then(|| dense::Shape::new(flips)),
+        }
+    }
+
+    /// The shape of the tables of `set`.
+    fn of(set: &GeneratorSet, k: u32) -> Shape {
+        Shape::new(k, set.has_slice_half_turns())
+    }
+
+    /// The `u64` word of a table that has entry `index`.
+    #[inline(always)]
+    fn word_of(&self, index: u64) -> usize {
+        if self.dense.is_some() {
+            dense::word_of(index)
+        } else {
+            (index / 32) as usize
         }
     }
 
@@ -75,6 +105,10 @@ impl Shape {
     /// The entry of a cube with corners of class `class`, seen through `sym`.
     #[inline(always)]
     fn index(&self, cube: Cube, class: u64, sym: usize) -> u64 {
+        if let Some(dense) = &self.dense {
+            #[expect(clippy::cast_possible_truncation, reason = "below 2^19")]
+            return dense.index(cube, sym, class as usize);
+        }
         let (split, flips, eslot) = edge_parts_sym(cube, sym).unwrap_or_default();
         let split = if self.splits == 1 { 0 } else { split };
         let row = (class * self.splits + split) << self.flips;
@@ -99,7 +133,7 @@ impl Coordinates {
         let corners = Corners::new(set, [&first.moved, &second.moved]);
         let second_half = (corners.halves - 1) * corners.classes.count();
         Coordinates {
-            shape: Shape::new(k),
+            shape: Shape::of(set, k),
             corners,
             second_half: second_half as u64,
             sides,
@@ -125,7 +159,7 @@ pub fn table_bytes(set: &GeneratorSet, k: u32) -> u64 {
 fn rows(set: &GeneratorSet, k: u32) -> u64 {
     let symmetries = set.symmetries();
     let halves = if symmetries.undoing.is_some() { 1 } else { 2 };
-    halves * count_classes(&symmetries.same) as u64 * Shape::new(k).rows()
+    halves * count_classes(&symmetries.same) as u64 * Shape::of(set, k).rows()
 }
 
 /// What is taken off the minima of a table's groups, to fit 4 bits.
@@ -187,7 +221,7 @@ impl Table {
             .memory
             .ptr()
             .cast_const()
-            .wrapping_add((index / 4) as usize);
+            .wrapping_add(8 * self.coordinates.shape.word_of(index));
         // SAFETY: an entry of the table.
         unsafe { crate::prefetch::read_once(byte) };
     }
@@ -196,6 +230,16 @@ impl Table {
     #[inline(always)]
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
     pub(crate) fn value(&self, (index, corners): (u64, u8)) -> u8 {
+        if self.coordinates.shape.dense.is_some() {
+            // SAFETY: an entry of the table, whose memory is only read once it
+            // is made.
+            let (code, minimum) = unsafe { dense::code(self.memory.ptr().cast_const(), index) };
+            let bound = match code {
+                0 => minimum,
+                _ => self.base + 1 + code,
+            };
+            return bound.max(corners);
+        }
         let word = (index / 32) as usize;
         debug_assert!(8 * word < self.memory.len());
         // SAFETY: an entry of the table, whose memory is only read once it is
@@ -439,7 +483,7 @@ impl Pass<'_> {
     /// Prefetch an entry, and mark one prefetched before.
     #[inline(always)]
     fn prefetch(&self, index: u64, marks: &mut Marks) {
-        if let Some(word) = self.words.get((index / 32) as usize) {
+        if let Some(word) = self.words.get(self.walk.coordinates.shape.word_of(index)) {
             // SAFETY: a word of the table.
             unsafe { crate::prefetch::read_once(std::ptr::from_ref(word).cast::<u8>()) };
         }
@@ -453,6 +497,11 @@ impl Pass<'_> {
     #[inline(always)]
     fn mark(&self, index: u64) {
         if index == Marks::NONE {
+            return;
+        }
+        let shape = &self.walk.coordinates.shape;
+        if shape.dense.is_some() {
+            dense::mark(self.words, index, self.depth, self.base);
             return;
         }
         let word = (index / 32) as usize;
@@ -617,6 +666,53 @@ mod tests {
         }
     }
 
+    /// Every bound of dense tables against the positions up to `base + 2`
+    /// moves: exact, or if below `base + 2` at most the depth.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn dense_entries_are_minima() {
+        const AXES: &str = "U, D, U D, U D', U D2, U2 D, R, L, R L, R L', R L2, R2 L, F, B, \
+                            F B, F B', F B2, F2 B";
+        for (text, k, base) in [("U, D, R, L, F, B, M, E, S", 6, 2), (AXES, 7, 1)] {
+            let set = GeneratorSet::parse(text, Metric::Htm).unwrap();
+            let table = Table::generate(&set, k, base, 3, |_| {}).unwrap();
+            assert!(table.coordinates.shape.dense.is_some());
+            let mut least = HashMap::new();
+            let mut known = HashSet::from([CubieCube::SOLVED]);
+            let mut reached = vec![CubieCube::SOLVED];
+            for depth in 0..=base + 2 {
+                if depth > 0 {
+                    let next = reached.iter().flat_map(|cube| {
+                        let moves = set.moves().iter();
+                        moves.map(|mv| set.effect(mv).on(cube))
+                    });
+                    reached = next.filter(|cube| known.insert(*cube)).collect();
+                }
+                for cube in &reached {
+                    let (index, _) = table.index(Cube::from_cubie(cube), 0, 0);
+                    least.entry(index).or_insert(depth);
+                }
+            }
+            for (&index, &depth) in &least {
+                let bound = table.value((index, 0));
+                let is_right = if depth == base + 2 {
+                    bound == depth
+                } else {
+                    bound <= depth
+                };
+                assert!(is_right, "{text}: {bound} for {depth}");
+            }
+            // (Any others are further.)
+            let words: &[AtomicU64] = unsafe { table.memory.words() }.unwrap();
+            let counts = dense::distribution(words, 2).unwrap();
+            let is_near = |depth: &&u8| **depth <= base + 1;
+            let near = least.values().filter(is_near).count();
+            assert_eq!(counts[0], near as u64, "{text}");
+            // (Next to a near entry, all further ones have code 1.)
+            assert!(counts[1] >= (least.len() - near) as u64, "{text}");
+        }
+    }
+
     /// Moves that are said to lead to the same entry on the other side do.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
@@ -660,7 +756,7 @@ mod tests {
             let (sym, class) = (rng.below_usize(48), rng.below_usize(1000));
             let key = h11_key(class, cube.transform_edges(sym));
             for k in 0..=MAX_K {
-                let shape = Shape::new(k);
+                let shape = Shape::new(k, false);
                 let expected = if shape.splits > 1 {
                     reduce_key(key, shape.flips)
                 } else {
