@@ -37,7 +37,7 @@ target/release/gen check tables/htm-h7-base9
 | `atm-h4-base6-dense` | For `--metric atm`, in the dense layout (`-min` for `--codes min`) |
 | `cw-UL_FRB-k4-base26` | K 4 for `--metric cw --generators "U L, F R B"` |
 
-In the names of generators `R3` is `R'`, and `Rw` is the wide move `r`, as some file systems do not tell `r` from `R`. Lists of more than 100 characters are cut and end with a checksum. A table that is being made has a name that ends in `.partial`. If several runs need the same one, one makes it and the others wait. If a run is killed, such a file can be left; the next run that makes the table reuses it, and it can be deleted.
+In the names of generators `R3` is `R'`, and `Rw` is the wide move `r`, as some file systems do not tell `r` from `R`; rotations are `x`, `y` and `z`. Lists of more than 100 characters are cut and end with a checksum. A table that is being made has a name that ends in `.partial`. If several runs need the same one, one makes it and the others wait. If a run is killed, such a file can be left; the next run that makes the table reuses it, and it can be deleted.
 
 `auto`, also the default, chooses the program's recommended compression base. The base changes pruning bounds, not data capacity. Generate once and reuse the file. The `--parts N` option generates row ranges sequentially to reduce peak memory in depth-first generation; it does not apply to h11's BFS generation. Memory and disk preflight checks run before generation; on hugetlbfs the disk check counts free huge pages, and `--force` skips the checks.
 
@@ -61,10 +61,11 @@ The moves of a scramble are:
 | `U` `D` `R` `L` `F` `B` | That face |
 | `u` `d` `r` `l` `f` `b`, or `Uw` `Dw` ... | A wide move: that face with the slice next to it |
 | `M` `E` `S` | The slice between two faces, the way `L`, `D` and `F` turn |
+| `x` `y` `z` | The whole cube, the way `R`, `U` and `F` turn: a rotation |
 
-Each is a clockwise quarter turn; `2` after it makes it a half turn, `'` an anticlockwise one. So the case matters: `r` is not `R`. There are no turns of the whole cube (`x`, `y`, `z`).
+Each is a clockwise quarter turn; `2` after it makes it a half turn, `'` an anticlockwise one. So the case matters: `r` is not `R`, and there is no `X`.
 
-Slices and wide moves take centres along. The solution is for the cube as you hold it after the scramble: it starts with whatever face is on top then. By default it has face turns only. To have slices in it, solve in the [slice-turn metric](#slice-turn-metric); to have wide moves in it, name them as [generators](#generators-of-your-own).
+Slices, wide moves and rotations take centres along. The solution is for the cube as you hold it after the scramble: it starts with whatever face is on top then. So `R U x` is solved by `B' R'`, and a scramble of rotations alone is a solved cube. By default it has face turns only. To have slices in it, solve in the [slice-turn metric](#slice-turn-metric); to have wide moves or rotations in it, name them as [generators](#generators-of-your-own).
 
 A cube can also be given as its 54 stickers instead of a scramble, wherever a scramble is read (`solve`, `bench` scramble files, `--warmup`): faces in the order U R F D L B, each read row by row as seen from outside (U with B at the top, D with F at the top, the side faces with U at the top), in any six symbols. This is what the web page shows for a random cube. A line of 54 symbols of six kinds without move suffixes is always read as stickers, also when the symbols are the face letters; if they are not the stickers of a cube that can be solved, it is an input error and nothing is solved. So a scramble of 54 moves of all six faces with no suffix at all must have one move written with the suffix `1` (`U1` is `U`).
 
@@ -265,6 +266,20 @@ They turn the centres, so that the moves after them are made with the cube held 
 
 If all six faces are generators, wide moves make nothing shorter: `r` does the same as `L`, but for how the cube is held. Only one of the two is a move then, `L` if both are given. In a set without all faces, such as `R, U, r`, `r` is a move of its own.
 
+### Rotations
+
+`x`, `y` and `z` can be generators too, alone or in sequences such as `U x`:
+
+```sh
+target/release/solve --generators "R, U, x" --metric qtm "F U"
+# Half turns of one face, and rotations: no table needed.
+target/release/solve --generators "U2, x, y" "R2 F2"
+```
+
+A rotation counts as a move, like every other generator: `x2` is one move in `htm` and two in `qtm` and `ctm`. So with `R, U, x`, the solution of `F` is `x U'`, two moves. To have rotations for free, leave them out and give every face that they bring to one of yours: `R, U, x` without counting `x` is `R, U, F, D, B`.
+
+The cube is solved in whichever way it is held at the end, so no solution ends with a rotation. If the moves are the same however the cube is held, as with all six faces, rotations make nothing shorter and are left out. Rotations alone are not a set of generators, as they change nothing.
+
 ### Tables for generators
 
 A table is for one set of moves: another set or another metric needs another table, and `solve` says so when they differ. The order of the generators and the way they are written do not matter. Its size depends on K and on the symmetries of the set, the rotations and reflections of the cube that turn its moves into one another:
@@ -301,7 +316,7 @@ Sets whose moves do not do the same whichever way the cube is held, like `R, U, 
 
 `--all-optimal`, `--plus` and `--max-length` work as [below](#all-solutions), up to 250 moves, with one difference: any two different sequences of moves are different solutions, also when they differ only in the order of moves that commute. Sequences that come to a position twice are left out, and in `htm` so are those with the same generator twice in a row.
 
-The search (`src/generators/`) was checked against brute force: eighteen sets in the tests, and once about 2,000 random sets of up to 34 generators in all three metrics, with 79,000 shortest solutions and 49,500 lists of all solutions. So were about 800 random sets with slices and wide moves, against a model that turns the 54 stickers in space, centres included, with 31,000 shortest solutions and 9,500 lists; and 650 more, half of them with symmetries, on tables with K up to 7, with 26,000 shortest solutions and 7,800 lists. The turns of the axes as generators gave the lengths of `--metric atm` for 60 cubes. The turns of the six faces as generators gave the lengths of the usual searches.
+The search (`src/generators/`) was checked against brute force: eighteen sets in the tests, and once about 2,000 random sets of up to 34 generators in all three metrics, with 79,000 shortest solutions and 49,500 lists of all solutions. So were about 800 random sets with slices and wide moves, against a model that turns the 54 stickers in space, centres included, with 31,000 shortest solutions and 9,500 lists; and 650 more, half of them with symmetries, on tables with K up to 7, with 26,000 shortest solutions and 7,800 lists. Another 430 sets, most of them with rotations, were checked against the same model, with 17,200 shortest solutions and 5,160 lists. The turns of the axes as generators gave the lengths of `--metric atm` for 60 cubes. The turns of the six faces as generators gave the lengths of the usual searches.
 
 ## All solutions
 
@@ -537,7 +552,7 @@ The second command generates h4 with base 8 in memory and solves five random sta
 bun wasm/serve.mjs
 ```
 
-Open the local URL printed by the server, or the public site, <https://egg-solver.arhan.sh/>. The page has one job. Type a scramble (also with wide moves and slices: the net then shows the cube as you hold it after them), or paint your cube's colours on an unfolded net (pick one of the six colours, then click or drag over stickers; the centres are fixed, white on top and green in front), and press **Solve**: the net gives way to a 3D cube that plays the shortest solution, one animated move at a time (an axial turn, such as `F' B2`, turns both faces at once). A slider and the moves themselves jump to any point of the solution, a play button replays it, dragging turns the cube around, and **Edit cube** returns to the net. **Random scramble** fills in 25 random turns. A cube given as its 54 stickers can be pasted into the field too.
+Open the local URL printed by the server, or the public site, <https://egg-solver.arhan.sh/>. The page has one job. Type a scramble (also with wide moves, slices and rotations: the net then shows the cube as you hold it after them), or paint your cube's colours on an unfolded net (pick one of the six colours, then click or drag over stickers; the centres are fixed, white on top and green in front), and press **Solve**: the net gives way to a 3D cube that plays the shortest solution, one animated move at a time (an axial turn, such as `F' B2`, turns both faces at once). A slider and the moves themselves jump to any point of the solution, a play button replays it, dragging turns the cube around, and **Edit cube** returns to the net. **Random scramble** fills in 25 random turns. A cube given as its 54 stickers can be pasted into the field too.
 
 On load the page starts with every core the browser reports and prepares its table, with no choice to make: h4 with base 8 (464 MiB) on desktops, h3 (232 MiB) on phones, tablets and devices reporting 4 GB of memory or less; if one cannot be prepared it falls back to a smaller table, down to h2 and h0. A prepared table is exported as a table file (`EggSolver.exportTable`) and kept in the browser's IndexedDB, so later visits load it, checksum checked, in about a second instead of generating it again; tables of other kinds that earlier versions of the page kept are deleted. With the WebAssembly build in Bun at 14 threads on the EPYC VM, 12 random states (all 18 moves) took a median of 3.5 s each with h4 base 8, 2.1 s with h4 base 9, 4.9 s with h3 and 7.8 s with h2; base 9 took about 90 s to build against 9 s for base 8, which is why the page uses base 8. [The h4 study](../comparisons/TABLE_ANALYSIS.md) records the base tradeoff. Most cubes take seconds; the few that need 19 or 20 moves can take minutes. While a solve runs the button reads **Stop**, which ends the solver's worker and starts a new one that reloads the saved table.
 
