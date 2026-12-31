@@ -48,18 +48,17 @@
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
+use egg_solver::cli::make::{write_table, FaceTable, GeneratorTable};
+use egg_solver::cli::progress::{generation, spinner};
 use egg_solver::cli::{self, preflight, BadInput, Common};
-use egg_solver::gen::progress;
-use egg_solver::gen::{collapse, dfs, has_bfs};
+use egg_solver::gen::{collapse, has_bfs, progress};
 use egg_solver::generators::file::Header;
 use egg_solver::generators::set::GeneratorSet;
 use egg_solver::generators::{positions, table as generator_table};
 use egg_solver::metric::Metric;
-use egg_solver::tables::file::{self, LoadMode, LoadOptions, Trailer};
-use egg_solver::tables::{default_base_metric, distribution, h48_bytes, h48_rows, Cocsep};
-use egg_solver::tables::{Codes, H48Meta, H48Table, Memory, ROW_BYTES};
-use indicatif::{ProgressBar, ProgressStyle};
-use std::io::IsTerminal as _;
+use egg_solver::tables::file::{self, LoadMode, LoadOptions};
+use egg_solver::tables::{default_base_metric, h48_bytes};
+use egg_solver::tables::{Codes, H48Meta, H48Table, Memory};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -290,49 +289,6 @@ fn peak_rss_gib() -> Option<f64> {
     Some(gib)
 }
 
-/// The progress bar of a long step, on stderr if it is a terminal (else
-/// hidden: never in logs or pipes).
-fn progress_bar(message: String) -> ProgressBar {
-    if !std::io::stderr().is_terminal() {
-        return ProgressBar::hidden();
-    }
-    let style = ProgressStyle::with_template(
-        "{spinner} {msg} [{elapsed_precise}] [{wide_bar}] {percent}% (eta {eta})",
-    )
-    .unwrap_or_else(|_| ProgressStyle::default_bar());
-    let bar = ProgressBar::new(0).with_style(style).with_message(message);
-    bar.enable_steady_tick(std::time::Duration::from_millis(200));
-    bar
-}
-
-/// A spinner (with the elapsed time) for a step without progress reports
-/// (reading a whole table), like `progress_bar`.
-fn spinner(message: String) -> ProgressBar {
-    let style = ProgressStyle::with_template("{spinner} {msg} [{elapsed_precise}]")
-        .unwrap_or_else(|_| ProgressStyle::default_spinner());
-    progress_bar(message).with_style(style)
-}
-
-/// Shows the generators' progress (`egg_solver::gen::progress`) on a progress
-/// bar, their lines above it.
-struct BarReporter(ProgressBar);
-
-impl progress::Reporter for BarReporter {
-    fn line(&self, line: &str) {
-        self.0.println(line);
-    }
-
-    fn start(&self, name: &str, total: u64) {
-        self.0.reset();
-        self.0.set_length(total);
-        self.0.set_message(name.to_string());
-    }
-
-    fn advance(&self, units: u64) {
-        self.0.inc(units);
-    }
-}
-
 /// Print `value` as one line of JSON (stdout flushes at the newline).
 fn print_json(value: &impl serde::Serialize) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string(value)?);
@@ -422,18 +378,25 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         Base::Fixed(base) => base,
     };
     check_base(base, metric)?;
+    let table = FaceTable {
+        meta: H48Meta {
+            k,
+            base,
+            metric,
+            codes,
+        },
+        bfs,
+        parts: args.parts,
+        derived: &args.derived,
+    };
     if args.force {
         log::info!("preflight: skipped (--force)");
     } else {
-        preflight_generate(args, bfs)?;
+        table.preflight(&args.out)?;
     }
     let t = Instant::now();
-    let corners = Cocsep::generate()?;
     // (On a terminal: a progress bar, with the progress lines above it.)
-    let bar = progress_bar(format!("h{k}"));
-    if !bar.is_hidden() {
-        progress::install(Box::new(BarReporter(bar.clone())));
-    }
+    let bar = generation(format!("h{k}"));
     let label = format!("{}{}", metric.label(), codes.label());
     progress::line(format_args!(
         "[gen] h{k} base {base}{label}: {:.2} GiB, {} threads{}",
@@ -445,17 +408,7 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
             String::new()
         }
     ));
-    let meta = H48Meta {
-        k,
-        base,
-        metric,
-        codes,
-    };
-    let trailer = if bfs {
-        generate_bfs(&corners, meta, args)?
-    } else {
-        generate_dfs(&corners, meta, args)?
-    };
+    let trailer = table.make(&args.out, args.threads)?;
     bar.finish_and_clear();
     let peak = peak_rss_gib().map_or_else(String::new, |p| format!(", peak memory {p:.2} GiB"));
     eprintln!("generated in {:.1}s{peak}", t.elapsed().as_secs_f64());
@@ -487,268 +440,27 @@ fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitC
         Base::Auto => generator_table::best_base(set, k),
         Base::Fixed(base) => base,
     };
-    let bytes = generator_table::table_bytes(set, k);
+    let table = GeneratorTable { set, k, base };
     if !args.force {
-        let hint = "free space, or choose another OUT or a smaller K";
-        preflight::files(&[("the table", out, bytes)], hint)?;
-        let hint = "free memory or use a smaller K (--force skips this check)";
-        preflight::memory("the table", bytes + preflight::GENERATOR_OVERHEAD, hint)?;
+        table.preflight(out)?;
     }
     let start = Instant::now();
-    let bar = progress_bar("generating".to_string());
-    if !bar.is_hidden() {
-        progress::install(Box::new(BarReporter(bar.clone())));
-    }
+    let bar = generation("generating".to_string());
     progress::line(format_args!("[gen] {}", set.describe()));
     progress::line(format_args!(
         "[gen] k {k} base {base}: {:.2} GiB, {threads} threads",
-        cli::gib(bytes)
+        cli::gib(table.bytes())
     ));
-    let table = generator_table::Table::generate(set, k, base, threads, |depth| {
+    table.make(out, threads, |depth| {
         let seconds = start.elapsed().as_secs_f64();
         progress::line(format_args!(
             "[gen] depth {depth} of {} after {seconds:.1}s",
             base + 2
         ));
     })?;
-    let header = table.header(threads)?;
-    let file = create_table_file(out, bytes)?;
-    write_at(&file, out, table.memory().bytes()?, 0)?;
-    drop(file);
-    // SAFETY: output storage is exclusively owned; no trailer view is live.
-    unsafe { header.write(out) }?;
     bar.finish_and_clear();
     eprintln!("generated in {:.1}s", start.elapsed().as_secs_f64());
     Ok(ExitCode::SUCCESS)
-}
-
-/// The table `meta` (true coordinates) and the derived tables of `args` by
-/// BFS: on hugetlbfs or /dev/shm in place, elsewhere in memory, then written.
-fn generate_bfs(corners: &Cocsep, meta: H48Meta, args: &GenerateArgs) -> anyhow::Result<Trailer> {
-    let out = &args.out;
-    let in_place = file::is_hugetlbfs(out) || out.starts_with("/dev/shm");
-    let derived: Vec<(u32, u8, Option<String>)> = args
-        .derived
-        .iter()
-        .map(|(k, base, path)| (*k, *base, Some(path.clone())))
-        .collect();
-    log::info!(
-        "BFS, {}, {} derived tables",
-        if in_place {
-            "in place"
-        } else {
-            "in memory, then written"
-        },
-        derived.len()
-    );
-    // SAFETY: Output files are exclusively owned during generation and retained unchanged while mapped.
-    let (table, derived_tables) = unsafe {
-        egg_solver::generate_metric(
-            corners,
-            meta.k,
-            meta.base,
-            meta.metric,
-            in_place.then_some(out.as_str()),
-            &derived,
-            args.threads,
-        )
-    }?;
-    for derived in &derived_tables {
-        progress::line(format_args!(
-            "h{} base {} distribution {:?}",
-            derived.meta().k,
-            derived.meta().base,
-            derived.distribution()?
-        ));
-    }
-    if in_place {
-        return file::read_trailer(out)?.context("no trailer written");
-    }
-    let trailer = table.trailer(args.threads)?;
-    write_table(out, table.memory().bytes()?, &trailer)?;
-    Ok(trailer)
-}
-
-/// The rows of each of the `parts` row ranges that hk is made in (the last
-/// one may have fewer): whole 1 MiB (8192 rows), so that writes stay page
-/// aligned and parts start at whole checksum chunks.
-fn rows_per_part(k: u32, parts: u64) -> u64 {
-    let rows = h48_rows(k);
-    rows.div_ceil(parts).next_multiple_of(8192).min(rows)
-}
-
-/// The table `meta` by `gen::dfs` in `args.parts` row ranges, each in
-/// anonymous memory, written into the file when done; then the trailer.
-fn generate_dfs(corners: &Cocsep, meta: H48Meta, args: &GenerateArgs) -> anyhow::Result<Trailer> {
-    let H48Meta {
-        k,
-        base,
-        metric,
-        codes,
-    } = meta;
-    let (out, threads, parts) = (&args.out, args.threads, args.parts);
-    log::info!("depth-first passes, {parts} parts");
-    let settings = dfs::Settings {
-        k,
-        base,
-        threads,
-        prefix_depth: dfs::Settings::default_prefix_depth(metric, base),
-        verbose: true,
-        metric,
-        codes,
-    };
-    let generator = dfs::Generator::new(corners, settings)?;
-    let rows = h48_rows(k);
-    let data_bytes = h48_bytes(k);
-    let f = create_table_file(out, data_bytes)?;
-    let mut dist = [0u64; 4];
-    let mut hashes = Vec::new();
-    let mut start = 0;
-    while start < rows {
-        let range = start..(start + rows_per_part(k, parts)).min(rows);
-        let len = usize::try_from((range.end - range.start) * ROW_BYTES)?;
-        let mem = Memory::anonymous(len)?;
-        // SAFETY: our writable part, with byte access only after generation.
-        let part = dfs::Part::of_rows(unsafe { mem.words()? }, &range, codes);
-        generator.generate(&range, &part)?;
-        for (d, x) in dist
-            .iter_mut()
-            .zip(distribution(part.words, codes, threads)?)
-        {
-            *d += x;
-        }
-        let bytes = mem.bytes()?;
-        hashes.extend(file::chunk_hashes(bytes, threads)?);
-        let tw = Instant::now();
-        write_at(&f, out, bytes, range.start * ROW_BYTES)?;
-        progress::line(format_args!(
-            "[gen h{k}] rows {}..{} written in {:.1}s",
-            range.start,
-            range.end,
-            tw.elapsed().as_secs_f64()
-        ));
-        start = range.end;
-    }
-    drop(f);
-    let trailer = Trailer {
-        k,
-        base,
-        data_bytes,
-        distribution: Some(dist),
-        checksum: Some(file::combine_hashes(data_bytes, &hashes)),
-        metric,
-        codes,
-    };
-    // SAFETY: output storage is exclusively owned; no trailer view is live.
-    unsafe { file::write_trailer(out, &trailer) }?;
-    Ok(trailer)
-}
-
-/// Create (or truncate) a table file with room for `data_bytes` and a
-/// trailer.
-fn create_table_file(path: &str, data_bytes: u64) -> anyhow::Result<std::fs::File> {
-    let f = std::fs::File::create(path).with_context(|| format!("cannot create {path}"))?;
-    // (hugetlbfs files are whole huge pages: the size is rounded up.)
-    f.set_len(file::file_bytes(data_bytes, file::is_hugetlbfs(path)))
-        .with_context(|| format!("cannot size {path}"))?;
-    Ok(f)
-}
-
-/// Write all of `data` at `offset` of `f`.
-#[cfg(unix)]
-fn write_all_at(f: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(f, data, offset)
-}
-
-/// Write all of `data` at `offset` of `f` (a seek and a write, where there
-/// is no positioned write: WASI's is unstable).
-#[cfg(not(unix))]
-fn write_all_at(mut f: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::io::{Seek, Write};
-    f.seek(std::io::SeekFrom::Start(offset))?;
-    f.write_all(data)
-}
-
-/// Write `data` at `offset` of `f` (the file at `path`), in pieces whose
-/// writeback starts as soon as each is written and which are then dropped
-/// from the page cache (a table is written once, and read back later if at
-/// all): the dirty page cache stays small, and the disk stays busy.
-fn write_at(f: &std::fs::File, path: &str, data: &[u8], offset: u64) -> anyhow::Result<()> {
-    // hugetlbfs takes no write(2): copy through a shared mapping of the
-    // whole file (parts need not start at a huge page).
-    if file::is_hugetlbfs(path) {
-        let len = usize::try_from(f.metadata()?.len())?;
-        let start = usize::try_from(offset)?;
-        let end = start
-            .checked_add(data.len())
-            .context("write range overflow")?;
-        anyhow::ensure!(end <= len, "write extends beyond {path}");
-        // SAFETY: the output file is ours alone while it is generated (no
-        // other handle or mapping touches it, and it is not truncated while
-        // mapped); `create` keeps its size, already whole huge pages.
-        let mem = unsafe { Memory::map_file(path, len, true) }
-            .with_context(|| format!("cannot map {path}"))?;
-        anyhow::ensure!(end <= mem.len(), "write extends beyond {path}");
-        // SAFETY: `start..end` is inside the writable mapping, which `data`
-        // (anonymous memory) does not overlap.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), mem.ptr().add(start), data.len());
-        }
-        return Ok(());
-    }
-    let piece = 64 << 20;
-    for (i, chunk) in data.chunks(piece).enumerate() {
-        let at = offset + (i * piece) as u64;
-        write_all_at(f, chunk, at).with_context(|| format!("cannot write {path}"))?;
-        #[cfg(target_os = "linux")]
-        // Start this piece's writeback; wait for the previous piece's and
-        // drop it from the page cache.
-        // SAFETY: writeback requests and advice on an open file.
-        unsafe {
-            use std::os::unix::io::AsRawFd;
-            let fd = f.as_raw_fd();
-            // (Requests and advice only: skipped for ranges beyond `off_t`.)
-            let range =
-                |at: u64, len: usize| Some((i64::try_from(at).ok()?, i64::try_from(len).ok()?));
-            if let Some((start, len)) = range(at, chunk.len()) {
-                libc::sync_file_range(fd, start, len, libc::SYNC_FILE_RANGE_WRITE);
-            }
-            let previous = at.checked_sub(piece as u64).filter(|_| i > 0);
-            if let Some((start, len)) = previous.and_then(|at| range(at, piece)) {
-                let wait = libc::SYNC_FILE_RANGE_WAIT_BEFORE
-                    | libc::SYNC_FILE_RANGE_WRITE
-                    | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-                libc::sync_file_range(fd, start, len, wait);
-                libc::posix_fadvise(fd, start, len, libc::POSIX_FADV_DONTNEED);
-            }
-        }
-    }
-    f.sync_data()
-        .with_context(|| format!("cannot sync {path}"))?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let tail = offset + (data.len().saturating_sub(1) / piece * piece) as u64;
-        if let Ok(tail) = libc::off_t::try_from(tail) {
-            // SAFETY: advice on an open file.
-            unsafe {
-                libc::posix_fadvise(f.as_raw_fd(), tail, 0, libc::POSIX_FADV_DONTNEED);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_table(path: &str, data: &[u8], trailer: &Trailer) -> anyhow::Result<()> {
-    let data = data
-        .get(..usize::try_from(trailer.data_bytes)?)
-        .context("less data than the trailer says")?;
-    let f = create_table_file(path, trailer.data_bytes)?;
-    write_at(&f, path, data, 0)?;
-    drop(f);
-    // SAFETY: output storage is exclusively owned; no trailer view is live.
-    unsafe { file::write_trailer(path, trailer) }?;
-    Ok(())
 }
 
 /// Drop a file from the page cache.
@@ -932,42 +644,6 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
     })
 }
 
-/// Before generating the table of `args` (and its derived tables): room for
-/// the files, and memory for the tables built in memory (BFS: the table
-/// unless it is built in place on hugetlbfs, and each derived table not on
-/// hugetlbfs, which are written through mappings; depth-first: one part)
-/// and the generator's own.
-fn preflight_generate(args: &GenerateArgs, bfs: bool) -> anyhow::Result<()> {
-    let files: Vec<(u32, &str)> = std::iter::once((args.k, args.out.as_str()))
-        .chain(args.derived.iter().map(|(k, _, path)| (*k, path.as_str())))
-        .collect();
-    let names: Vec<String> = files.iter().map(|(k, _)| format!("h{k}")).collect();
-    let outputs: Vec<(&str, &str, u64)> = std::iter::zip(&names, &files)
-        .map(|(name, (k, path))| (name.as_str(), *path, h48_bytes(*k)))
-        .collect();
-    let hint = "free space, or choose another OUT or a smaller k";
-    let on_hugetlbfs = preflight::files(&outputs, hint)?;
-    let in_memory: u64 = if bfs {
-        std::iter::zip(&outputs, on_hugetlbfs)
-            .filter(|(_, on_hugetlbfs)| !on_hugetlbfs)
-            .map(|((_, _, bytes), _)| bytes)
-            .sum()
-    } else {
-        rows_per_part(args.k, args.parts) * ROW_BYTES
-    };
-    let hint = if bfs {
-        "free memory, generate on hugetlbfs, or use a smaller k (--force skips this check)"
-    } else {
-        "use --parts N (1/N of the memory), free memory or use a smaller k (--force skips \
-         this check)"
-    };
-    preflight::memory(
-        &format!("generating {}", names.join(" and ")),
-        in_memory + preflight::GENERATOR_OVERHEAD,
-        hint,
-    )
-}
-
 fn derive(source: &str, k: u32, out: &str, force: bool) -> anyhow::Result<ExitCode> {
     if force {
         log::info!("preflight: skipped (--force)");
@@ -975,7 +651,7 @@ fn derive(source: &str, k: u32, out: &str, force: bool) -> anyhow::Result<ExitCo
         let name = format!("h{k}");
         preflight::files(
             &[(&name, out, h48_bytes(k))],
-            "free space, or choose another OUT",
+            "free space, or choose another OUT (--force skips this check)",
         )?;
         let hint = "free memory or derive a smaller k (--force skips this check)";
         preflight::memory(

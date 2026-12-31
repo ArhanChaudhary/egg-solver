@@ -6,7 +6,9 @@
 //! binaries: `serde_json`'s `PartialEq` impls would break type inference in
 //! the library's tests.)
 
+pub mod make;
 pub mod preflight;
+pub mod progress;
 
 use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;

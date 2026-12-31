@@ -233,7 +233,7 @@ pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<bo
         if !fits(*bytes, margin, room.available) {
             return Err(BadInput(format!(
                 "{place} has {available:.1} GiB {kind}, {what} needs {needed:.1} GiB (+ {more:.1} \
-                 GiB margin); {hint} (--force skips this check)"
+                 GiB margin); {hint}"
             ))
             .into());
         }
