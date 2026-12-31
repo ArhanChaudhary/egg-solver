@@ -78,12 +78,13 @@ impl Effect {
 mod tests {
     use super::*;
     use crate::cubie::{inverse_move, Rng};
+    use crate::layers::N_TURNS;
 
     #[test]
     fn effects_of_sequences() {
         let mut rng = Rng(6);
         for length in 0..12 {
-            let turns: Vec<Turn> = (0..2 * length).map(|_| rng.below_u8(45)).collect();
+            let turns: Vec<Turn> = (0..2 * length).map(|_| rng.below_u8(N_TURNS)).collect();
             let (first, second) = turns.split_at(length);
             let whole = Effect::of(&turns);
             assert_eq!(whole, Effect::of(first).then(&Effect::of(second)));
@@ -102,7 +103,7 @@ mod tests {
     #[test]
     fn conjugates() {
         let mut rng = Rng(8);
-        let turns: Vec<Turn> = (0..10).map(|_| rng.below_u8(45)).collect();
+        let turns: Vec<Turn> = (0..10).map(|_| rng.below_u8(N_TURNS)).collect();
         let cube = CubieCube::random(&mut rng);
         let [first, second] = [&turns[..4], &turns[4..]].map(Effect::of);
         for sym in symmetries() {

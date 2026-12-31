@@ -94,10 +94,10 @@ core::arch::global_asm!(
 struct Args {
     /// Moves such as "R U2 F'", or 54 stickers.
     ///
-    /// Moves: faces (U, D, R, L, F, B), wide moves (`r` or `Rw`) and slices (M,
-    /// E, S), each with an optional `2` or `'`. Stickers: faces in the order U,
-    /// R, F, D, L, B, in any six symbols. If the first word is neither, it is
-    /// the table (as with --table).
+    /// Moves: faces (U, D, R, L, F, B), wide moves (`r` or `Rw`), slices (M, E,
+    /// S) and rotations (x, y, z), each with an optional `2` or `'`. Stickers:
+    /// faces in the order U, R, F, D, L, B, in any six symbols. If the first
+    /// word is neither, it is the table (as with --table).
     #[arg(value_name = "SCRAMBLE")]
     words: Vec<String>,
     /// Table file, or folder of tables [default: tables].

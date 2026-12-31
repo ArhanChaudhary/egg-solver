@@ -1,7 +1,7 @@
 //! Move sequences in the notation of algorithms: turns of faces (`U`, `R2`,
-//! `F'`), wide moves (`r`, `Rw2`), slices (`M`, `E'`, `S`), groups in
-//! parentheses, and a count and a prime after any of them: `(U L)10`,
-//! `(F R B)6'`, `(R U R' U')3`.
+//! `F'`), wide moves (`r`, `Rw2`), slices (`M`, `E'`, `S`), rotations (`x`,
+//! `y'`, `z2`), groups in parentheses, and a count and a prime after any of
+//! them: `(U L)10`, `(F R B)6'`, `(R U R' U')3`.
 
 use super::effect::Effect;
 use crate::cubie::inverse_move;
@@ -182,19 +182,24 @@ mod tests {
     }
 
     #[test]
-    fn slices_and_wide_moves() {
+    fn slices_wide_moves_and_rotations() {
         let word = |text: &str| Word::parse(text).unwrap();
         for (text, same) in [
             ("(M U)2", "M U M U"),
             ("(Rw U M2)'", "M2 U' r'"),
             ("M3 r5 (E)2'", "M' r E2"),
             ("(r U)0 S4", ""),
+            ("(R x)2", "R x R x"),
+            ("(R y2 z)'", "z' y2 R'"),
+            ("x5 y4 z3'", "x z"),
         ] {
             assert_eq!(word(text), word(same), "{text}");
         }
         // (The U after r is the face that was F.)
         assert_eq!(word("r U").effect.cube, word("L F").effect.cube);
         assert_ne!(word("r U").effect, word("L F").effect);
+        assert_eq!(word("r U").effect, word("L x U").effect);
+        assert_eq!(word("(U x)4").effect, word("U F D B").effect);
         assert_eq!(word("(M U)4 (M U)4'").effect, Effect::NONE);
     }
 
@@ -211,7 +216,8 @@ mod tests {
         for (text, error) in [
             ("U m", not_a_move('m', 3)),
             ("U Mw", not_a_move('w', 4)),
-            ("x", not_a_move('x', 1)),
+            ("X", not_a_move('X', 1)),
+            ("R xw", not_a_move('w', 4)),
             ("U ' ", not_a_move('\'', 3)),
             ("U''", not_a_move('\'', 3)),
             ("U'2", not_a_move('2', 3)),

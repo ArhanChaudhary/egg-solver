@@ -1427,6 +1427,50 @@ fn slices_and_wide_generators() {
     );
 }
 
+/// Rotations in scrambles: only how the cube is held changes.
+#[test]
+fn rotations() {
+    let args = [h0(), "-t", "2", "-c", "1"];
+    let scrambles = "x R\nR U x\ny R U R' y'\nz2 R y' x3 U2\n";
+    let output = ok(&run(SOLVE, &args, scrambles));
+    // (The U2 of the last one turns the face that its R did.)
+    assert_eq!(lengths_of(&output), [1, 2, 3, 1]);
+    for line in ["solved 0 1 # # R'", "solved 1 2 # # B' R'"] {
+        assert!(output.lines().any(|row| matches(row, line)), "{output}");
+    }
+    let solved = ok(&run(SOLVE, &args, "x y2 z'\n"));
+    assert!(solved.starts_with("solved 0 0 "), "{solved}");
+}
+
+/// Rotations as generators are moves too, but not where they change nothing.
+#[test]
+fn rotations_as_generators() {
+    for (generators, metric, scramble, solution, turns) in [
+        ("U2, x", "htm", "F2 U2 x", "x' U2 x U2", "B2 U2"),
+        ("U2, x", "cw", "F2 D2", "x2 U2 x3 U2", "D2 F2"),
+        ("U2 x, x2", "qtm", "F2", "x2 (U2 x)'", "F2"),
+    ] {
+        let args = ["--fast", "--json", "--generators", generators];
+        let args = [&args[..], &["--metric", metric, scramble]].concat();
+        let found = json(&run(SOLVE, &args, ""));
+        assert_eq!(found["solution"], solution, "{generators} {scramble}");
+        assert_eq!(found["turns"], turns, "{generators} {scramble}");
+    }
+    let table = scratch_file("rotations");
+    let set = ["--generators", "U, R, x"];
+    let make = [&["0", "4", &table, "-t", "4"], &set[..]].concat();
+    ok(&run(GEN, &make, ""));
+    let on_table = [&["--table", &table, "-t", "2"], &set[..]].concat();
+    let output = ok(&run(SOLVE, &on_table, "R U\nF\nB2 R\nx U x' U\n"));
+    assert_eq!(lengths_of(&output), [2, 2, 3, 3]);
+    // (With all faces the usual tables will do.)
+    let faces = ["--generators", "x, U, D, R, L, F, B, y2"];
+    let args = [&[h0(), "-t", "2"], &faces[..]].concat();
+    let output = ok(&run(SOLVE, &args, "R U x\n"));
+    let line = "solved 0 2 # # B' R'";
+    assert!(matches(output.lines().next().unwrap(), line), "{output}");
+}
+
 /// The turns of the six faces as generators are solved as without
 /// `--generators`, on the same tables, and `gen` makes those.
 #[test]
@@ -1462,8 +1506,8 @@ fn generators_refused() {
         "generators do not support atm",
     );
     check_refused(
-        &make(&["--generators", "U L, x2"]),
-        "invalid move \"x\" at character 1",
+        &make(&["--generators", "U L, m2"]),
+        "invalid move \"m\" at character 1",
     );
     check_refused(
         &make(&["--generators", "U2, R2"]),

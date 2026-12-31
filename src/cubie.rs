@@ -601,8 +601,8 @@ pub fn inverse_move(mv: u8) -> u8 {
 
 /// Parse "R U2 F' D3 B1" style sequences (both Singmaster and 1/2/3
 /// suffixes) into move numbers (as `Move`, so each below 18). Of a sequence
-/// with wide and slice moves ("r U M'", "Rw"), face turns that make the same
-/// cube, as it is held after them (`layers::held_after`).
+/// with wide moves, slices and rotations ("r U M'", "Rw x"), face turns that
+/// make the same cube, as it is held after them (`layers::held_after`).
 #[cfg(cubie_generated)]
 #[must_use]
 pub fn parse_moves(text: &str) -> Option<Vec<u8>> {
@@ -1103,16 +1103,20 @@ mod tests {
         // The same 54 letters with a suffix are moves.
         let moves = format!("U1{}", &twisted[1..]);
         assert_eq!(parse_cube(&moves), Ok(cube_of(&twisted.replace("", " "))));
-        // Slices and wide moves turn the centres, and the solution is for the
-        // cube as it is held then.
+        // Slices, wide moves and rotations turn the centres, and the solution is
+        // for the cube as it is held then.
         for (moves, same) in [
             ("M U", "R L' U"),
             ("r U R'", "L U R'"),
             ("Rw2 E'", "B2 U' D"),
+            ("x y2 z'", ""),
+            ("x R U", "R U"),
+            ("R U x", "R B"),
+            ("R y U z2", "F D"),
         ] {
             assert_eq!(parse_cube(moves), Ok(cube_of(same)), "{moves}");
         }
-        for junk in ["X", "R U Q", "R''", "hello", "R x"] {
+        for junk in ["X", "R U Q", "R''", "hello", "R m", "xw"] {
             assert_eq!(parse_cube(junk), Err(CubeInputError::Neither), "{junk}");
         }
     }

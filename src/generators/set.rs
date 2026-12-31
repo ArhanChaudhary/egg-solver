@@ -1,14 +1,15 @@
 //! A set of generators, the moves that it gives in a metric, and how
 //! sequences of them are written.
 //!
-//! Slices and wide moves turn the whole cube too (`layers`), so that the same
-//! move does something else after them. `GeneratorSet::grips` are the ways in
-//! which the cube can be held then. A cube is solved in whichever grip.
+//! Slices, wide moves and rotations turn the whole cube (`layers`), so that the
+//! same move does something else after them. `GeneratorSet::grips` are the ways
+//! in which the cube can be held then. A cube is solved in whichever grip.
 //!
 //! Often the grip does not matter: with the turns of all faces and slices, say,
 //! the moves of any grip do the same as those of the first one, in another
 //! order. Then a solution is searched for as if the cube were held as at
-//! first throughout, and its moves are renamed when it is written.
+//! first throughout, and its moves are renamed when it is written. Rotations do
+//! nothing then, and are left out.
 
 use super::effect::{from_first, Effect};
 use super::group::Solvable;
@@ -440,12 +441,10 @@ impl GeneratorSet {
         let parts = self.generators.iter().map(|generator| {
             let mut grip = Grip::FIRST;
             let turns = format_moves(&face_turns(&generator.word.turns, &mut grip));
-            let turned = if grip == Grip::FIRST {
-                ""
-            } else {
-                " and a turn of the whole cube"
-            };
-            format!("({turns}{turned}) of order {}", generator.order)
+            let rotation = (grip != Grip::FIRST).then(|| "a rotation".to_string());
+            let parts = [Some(turns).filter(|turns| !turns.is_empty()), rotation];
+            let parts: Vec<String> = parts.into_iter().flatten().collect();
+            format!("({}) of order {}", parts.join(" and "), generator.order)
         });
         let parts: Vec<String> = parts.collect();
         let grips = match self.grips.len() {
@@ -653,9 +652,14 @@ mod tests {
             SetError::NoMoves
         );
         assert!(matches!(
-            GeneratorSet::parse("U, R x", Metric::Htm),
-            Err(SetError::Word { text, .. }) if text == "R x"
+            GeneratorSet::parse("U, R X", Metric::Htm),
+            Err(SetError::Word { text, .. }) if text == "R X"
         ));
+        // (Rotations alone solve nothing.)
+        for metric in [Metric::Htm, Metric::Qtm, Metric::Cw] {
+            let error = GeneratorSet::parse("x, y2, x z'", metric).unwrap_err();
+            assert_eq!(error, SetError::NoMoves);
+        }
     }
 
     #[test]
@@ -702,12 +706,30 @@ mod tests {
             ("M2, U", Metric::Qtm, 3, 2),
             ("R, U, M", Metric::Qtm, 6, 4),
             ("r, u", Metric::Cw, 2, 24),
+            ("U, x", Metric::Htm, 6, 4),
+            ("U, R, x, y, z", Metric::Qtm, 10, 24),
+            ("U, x2", Metric::Cw, 2, 2),
+            ("U x", Metric::Cw, 1, 4),
+            // (Rotations do nothing where the grip does not matter.)
+            ("U, D, R, L, F, B, x, y, z", Metric::Htm, 18, 1),
+            ("U, D, x2", Metric::Cw, 2, 1),
+            ("U, y", Metric::Qtm, 2, 1),
         ] {
             let set = set(text, metric);
             assert_eq!(set.moves().len(), n_moves, "{text}");
             assert_eq!(set.grips().len(), n_grips, "{text}");
         }
         assert!(set("l, r, u, d, f, b", Metric::Qtm).turns_the_cube());
+        assert!(!set("x, U, D, R, L, F, B", Metric::Qtm).turns_the_cube());
+        let rotated = set("U, x, U2 y'", Metric::Htm);
+        let at = |power: i32, generator| {
+            let mut moves = rotated.moves().iter();
+            let at = moves.position(|mv| (mv.generator, mv.power) == (generator, power));
+            MoveIndex::try_from(at.unwrap()).unwrap()
+        };
+        let sequence = [at(1, 0), at(-1, 1), at(2, 0), at(2, 1), at(1, 2), at(1, 0)];
+        assert_eq!(rotated.write(&sequence), "U x' U2 x2 (U2 y') U");
+        assert_eq!(format_moves(&rotated.face_turns(&sequence)), "U B2 F2 F");
         assert!(!set("l, r, U, D, R, L, F, B", Metric::Qtm).turns_the_cube());
         let slices = set("U, F, D, B, L, R, M, E, S", Metric::Qtm);
         let numbered = |text: &str| {

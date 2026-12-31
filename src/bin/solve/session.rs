@@ -714,7 +714,7 @@ mod tests {
             .args
             .listing()
             .is_none());
-        assert!(first.with([&Change::Generators(Some("U L, x"))]).is_err());
+        assert!(first.with([&Change::Generators(Some("U L, m"))]).is_err());
         assert!(first.with([&Change::Table("nowhere-at-all")]).is_err());
     }
 
@@ -763,7 +763,7 @@ mod tests {
             "metric atm",
             "metric atm; R2; generators off",
             "R2; F",
-            "R2; x",
+            "R2; m",
         ] {
             assert!(plan(&first, line).is_err(), "{line}");
         }

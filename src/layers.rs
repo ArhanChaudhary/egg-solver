@@ -1,20 +1,28 @@
 //! Turns of layers: of the faces (`R`), of a face and the slice next to it
-//! (wide moves, `r` or `Rw`) and of the slices (`M`, `E` and `S`, which turn
-//! as `L`, `D` and `F` do).
+//! (wide moves, `r` or `Rw`), of the slices (`M`, `E` and `S`, which turn as
+//! `L`, `D` and `F` do) and of all three layers (rotations, `x`, `y` and `z`,
+//! which turn as `R`, `U` and `F` do).
 //!
 //! The solvers keep the centres in place. For them, a wide move is a turn of
 //! the opposite face and one of the whole cube, and a slice move two turns of
-//! faces and one of the whole cube. The moves after it are made with the cube
-//! held another way: a `Grip`.
+//! faces and one of the whole cube. The moves after it, or after a rotation,
+//! are made with the cube held another way: a `Grip`.
 
 use crate::cubie::{symmetries, Symmetry, FACE_NAMES};
 use std::sync::LazyLock;
 
 /// The names of the slices, and the faces that they turn with.
 const SLICES: [(char, u8); 3] = [('M', 3), ('E', 1), ('S', 4)];
-/// Layers: the faces, the wide moves in the same order, then the slices.
+/// The names of the rotations, and the faces that they turn with.
+const ROTATIONS: [(char, u8); 3] = [('x', 2), ('y', 0), ('z', 4)];
+/// Layers: the faces, the wide moves in the same order, the slices, then the
+/// rotations.
 const WIDE: u8 = 6;
 const SLICE: u8 = 12;
+const ROTATION: u8 = 15;
+/// The number of turns.
+#[cfg(test)]
+pub(crate) const N_TURNS: u8 = 3 * 18;
 
 /// The faces around R, U and F: a clockwise turn of the whole cube as that
 /// face brings to each the next one.
@@ -29,12 +37,9 @@ pub type Turn = u8;
 #[must_use]
 pub fn layer(text: &[char]) -> Option<(u8, usize)> {
     let name = *text.first()?;
-    if let Some((_, slice)) = SLICES
-        .iter()
-        .zip(SLICE..)
-        .find_map(|(&(slice, _), layer)| (slice == name).then_some((slice, layer)))
-    {
-        return Some((slice, 1));
+    let mut others = SLICES.iter().chain(&ROTATIONS).zip(SLICE..);
+    if let Some((_, layer)) = others.find(|((other, _), _)| *other == name) {
+        return Some((layer, 1));
     }
     let (_, face) = FACE_NAMES
         .iter()
@@ -47,7 +52,7 @@ pub fn layer(text: &[char]) -> Option<(u8, usize)> {
     }
 }
 
-/// The turns that `text` names: "R U2 F' D3 B1", "r U' M2 Rw'". (Suffixes
+/// The turns that `text` names: "R U2 F' D3 B1", "r U' M2 Rw' x". (Suffixes
 /// are `2` and `'`, or 1 to 3 quarter turns.)
 #[must_use]
 pub fn parse_turns(text: &str) -> Option<Vec<Turn>> {
@@ -166,10 +171,15 @@ pub fn face_turns(turns: &[Turn], grip: &mut Grip) -> Vec<u8> {
                 *grip = grip.turned(face, usize::from(kind) + 1);
                 (Some(3 * (face ^ 1) + kind), None)
             }
-            SLICE.. => {
-                let (_, face) = SLICES[usize::from(layer - SLICE) % SLICES.len()];
+            SLICE..ROTATION => {
+                let (_, face) = SLICES[usize::from(layer - SLICE)];
                 *grip = grip.turned(face, usize::from(kind) + 1);
                 (Some(3 * (face ^ 1) + kind), Some(3 * face + 2 - kind))
+            }
+            ROTATION.. => {
+                let (_, face) = ROTATIONS[usize::from(layer - ROTATION) % ROTATIONS.len()];
+                *grip = grip.turned(face, usize::from(kind) + 1);
+                (None, None)
             }
         };
         // (The whole cube turns about the axis of these faces.)
@@ -237,11 +247,13 @@ pub fn format_turns(turns: &[Turn]) -> String {
     let name = |&turn: &Turn| {
         let (layer, suffix) = (turn / 3, ["", "2", "'"][usize::from(turn % 3)]);
         let face = FACE_NAMES.get(usize::from(layer % WIDE));
-        let slice = SLICES.get(usize::from(layer.saturating_sub(SLICE)));
+        let mut others = SLICES.iter().chain(&ROTATIONS);
         let name = match layer {
             ..WIDE => face.copied(),
             WIDE..SLICE => face.map(char::to_ascii_lowercase),
-            SLICE.. => slice.map(|(name, _)| *name),
+            SLICE.. => others
+                .nth(usize::from(layer - SLICE))
+                .map(|(name, _)| *name),
         };
         format!("{}{suffix}", name.unwrap_or('?'))
     };
@@ -252,6 +264,7 @@ pub fn format_turns(turns: &[Turn]) -> String {
 mod tests {
     use super::*;
     use crate::cubie::{conjugate, format_moves, inverse_move, parse_moves, CubieCube, Move};
+    use crate::generators::effect::Effect;
 
     /// Stickers as places in space: `turned` moves those whose place along
     /// the axis of a face is one of `layers` (1: at the face).
@@ -317,7 +330,8 @@ mod tests {
             let (face, layers) = match layer {
                 ..WIDE => (layer, &[1][..]),
                 WIDE..SLICE => (layer - WIDE, &[1, 0][..]),
-                _ => (SLICES[usize::from(layer - SLICE)].1, &[0][..]),
+                SLICE..ROTATION => (SLICES[usize::from(layer - SLICE)].1, &[0][..]),
+                _ => (ROTATIONS[usize::from(layer - ROTATION)].1, &[1, 0, -1][..]),
             };
             space::turned(&mut stickers, face.into(), layers, quarters);
         }
@@ -344,14 +358,14 @@ mod tests {
         stickers.iter().map(|&(p, s)| (to(p), to(s))).collect()
     }
 
-    /// Slices and wide moves do in space what their face turns and the turn
-    /// of the whole cube do.
+    /// Slices, wide moves and rotations do in space what their face turns and
+    /// the turn of the whole cube do.
     #[test]
     fn layers_turn_as_in_space() {
         let mut rng = crate::cubie::Rng(8);
         for length in [1, 1, 1, 2, 3, 5, 8, 20] {
-            for turn in 0..45 {
-                let more = (1..length).map(|_| rng.below_u8(45));
+            for turn in 0..N_TURNS {
+                let more = (1..length).map(|_| rng.below_u8(N_TURNS));
                 let turns: Vec<Turn> = std::iter::once(turn).chain(more).collect();
                 let mut grip = Grip::FIRST;
                 let faces = face_turns(&turns, &mut grip);
@@ -389,10 +403,30 @@ mod tests {
         assert_eq!(faces("u R").0, "D B");
         assert_eq!(faces("f U").0, "B L");
         assert_eq!(faces("r r'").1, Grip::FIRST);
+        assert_eq!(faces("x U").0, "F");
+        assert_eq!(faces("y R").0, "B");
+        assert_eq!(faces("z' U").0, "R");
+        assert_eq!(faces("x y2 z'").0, "");
+        for (text, same) in [
+            ("r", "L x"),
+            ("l'", "R' x"),
+            ("M", "R L' x'"),
+            ("E2", "U2 D2 y2"),
+            ("S'", "F B' z'"),
+            ("x y x'", "z"),
+            ("x2 y2", "z2"),
+            ("y R y'", "B"),
+        ] {
+            let does = |text: &str| Effect::of(&parse_turns(text).unwrap());
+            assert_eq!(does(text), does(same), "{text}");
+        }
         assert_eq!(held("M"), "R L'");
         assert_eq!(held("r U"), "L U");
         assert_eq!(held("M U"), "R L' U");
         assert_eq!(held("E R"), "U D' R");
+        assert_eq!(held("x"), "");
+        assert_eq!(held("R U x"), "R B");
+        assert_eq!(held("x R U"), "R U");
     }
 
     /// Face turns are written with slices, and read as the same face turns.
@@ -436,9 +470,11 @@ mod tests {
     fn names_of_turns() {
         let turns = |text| parse_turns(text).unwrap();
         assert_eq!(format_turns(&turns("r Rw2 M' U E2 S")), "r r2 M' U E2 S");
+        assert_eq!(format_turns(&turns("x y3Rz2")), "x y' R z2");
+        assert_eq!(turns("xy2 z'"), [45, 49, 53]);
         assert_eq!(turns("rRwUw2 M3E1 S'"), [24, 24, 19, 38, 39, 44]);
         assert_eq!(turns("urflbd"), turns("Uw Rw Fw Lw Bw Dw"));
-        for text in ["m", "R w", "rw", "Mw", "x", "R 2", "r2'", "2R"] {
+        for text in ["m", "R w", "rw", "Mw", "X", "xw", "R 2", "r2'", "2R"] {
             assert_eq!(parse_turns(text), None, "{text}");
         }
     }
@@ -484,7 +520,7 @@ mod tests {
 
     #[test]
     fn turns_undo_each_other() {
-        for turn in 0..45 {
+        for turn in 0..N_TURNS {
             let turns = [turn, inverse_move(turn)];
             let mut grip = Grip::FIRST;
             let cube = CubieCube::SOLVED.apply_moves(&face_turns(&turns, &mut grip));
