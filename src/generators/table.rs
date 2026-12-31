@@ -146,6 +146,16 @@ impl Coordinates {
             sides,
         }
     }
+
+    /// The coset that a product for half `half` of the table leads to, up to
+    /// symmetry: all that a table could tell of it.
+    fn coset(&self, half: usize, (cube, grip): (Cube, GripIndex)) -> (u32, u64) {
+        let entry = self.corners.entry(cube, half, grip);
+        let syms = self.corners.others(entry).map(usize::from);
+        let edges = syms.chain([entry.sym()]);
+        let edges = edges.filter_map(|sym| edge_key_sym(cube, sym)).min();
+        (entry.class(), edges.unwrap_or(0))
+    }
 }
 
 /// See the module docs.
@@ -374,6 +384,9 @@ struct Walk<'c> {
 impl<'c> Walk<'c> {
     /// The most products that are made longer one by one.
     const MOST: usize = 200_000;
+    /// The most that are made of them at a time. (A set can have thousands of
+    /// moves.)
+    const MOST_LONGER: usize = 5_000_000;
 
     fn new(coordinates: &Coordinates, half: usize) -> Walk<'_> {
         let solved = (Cube::solved(), 0);
@@ -384,7 +397,7 @@ impl<'c> Walk<'c> {
             products: vec![(solved, START)],
             seen: HashSet::new(),
         };
-        walk.seen.insert(walk.coset(solved));
+        walk.seen.insert(coordinates.coset(half, solved));
         walk
     }
 
@@ -394,30 +407,28 @@ impl<'c> Walk<'c> {
         &self.coordinates.sides[1 - self.half]
     }
 
-    /// The coset that a product leads to, up to symmetry: all that a table
-    /// could tell of it.
-    fn coset(&self, (cube, grip): (Cube, GripIndex)) -> (u32, u64) {
-        let corners = &self.coordinates.corners;
-        let entry = corners.entry(cube, self.half, grip);
-        let syms = corners.others(entry).map(usize::from);
-        let edges = syms.chain([entry.sym()]);
-        let edges = edges.filter_map(|sym| edge_key_sym(cube, sym)).min();
-        (entry.class(), edges.unwrap_or(0))
-    }
-
     /// Make the products longer, up to `length` moves, if there are not too
     /// many of them.
     fn extend(&mut self, length: u8) {
+        let Side { moved, order, .. } = self.side();
         while self.length < length && self.products.len() < Walk::MOST {
+            let numbers = self
+                .products
+                .iter()
+                .map(|&(_, state)| order.after(state).len());
+            if numbers.sum::<usize>() > Walk::MOST_LONGER {
+                break;
+            }
             let mut longer = Vec::new();
             for &(held, state) in &self.products {
-                for &(mv, state) in self.side().order.after(state) {
-                    let held = self.side().moved.turn(held, mv);
-                    longer.push((self.coset(held), (held, state)));
+                for &(mv, state) in order.after(state) {
+                    let held = moved.turn(held, mv);
+                    if self.seen.insert(self.coordinates.coset(self.half, held)) {
+                        longer.push((held, state));
+                    }
                 }
             }
-            longer.retain(|(coset, _)| self.seen.insert(*coset));
-            self.products = longer.into_iter().map(|(_, product)| product).collect();
+            self.products = longer;
             self.length += 1;
         }
     }
@@ -868,6 +879,20 @@ mod tests {
             let set = GeneratorSet::parse("U L, F R B", metric).unwrap();
             assert_eq!(quick_base(&set, 4), base, "{metric:?}");
         }
+    }
+
+    /// Of a set with a thousand moves, a hundred thousand products are not made
+    /// longer one by one: that would be a hundred million.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn walks_stop_before_too_many_products() {
+        let set = GeneratorSet::parse("U, R y", Metric::Htm).unwrap();
+        assert_eq!(set.moves().len(), 1262);
+        let coordinates = Coordinates::new(&set, 0);
+        let mut walk = Walk::new(&coordinates, 0);
+        walk.extend(MAX_BASE);
+        assert_eq!((walk.length, walk.products.len()), (4, 108_588));
+        assert!(walk.seen.len() < Walk::MOST);
     }
 
     /// The estimate, against the entries of all cubes of a set.
