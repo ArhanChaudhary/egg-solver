@@ -1106,7 +1106,7 @@ impl Args {
         let positional = self.table.as_deref().filter(|_| !self.fast);
         let path = positional.or(self.table_flag.as_deref());
         match set {
-            Some(set) if set.group().order() <= MAX_ORDER => {
+            Some(set) if set.solvable().count() <= MAX_ORDER => {
                 if let Some(path) = path {
                     log::info!("table {path}: not used, these generators need none");
                 }

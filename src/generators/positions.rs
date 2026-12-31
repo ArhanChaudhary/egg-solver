@@ -1,6 +1,8 @@
-//! Every position of a small group with the first move of a shortest
-//! solution: no table and no search.
+//! Every position that a small set of generators solves with the first move of a
+//! shortest solution: no table and no search. (Positions are cubes as they are
+//! held.)
 
+use super::effect::Effect;
 use super::search::{Sequences, MAX_LENGTH};
 use super::set::{GeneratorSet, MoveIndex};
 use crate::cubie::CubieCube;
@@ -16,7 +18,9 @@ pub const MAX_ORDER: u128 = 2_000_000;
 /// See the module docs.
 pub struct Positions<'s> {
     set: &'s GeneratorSet,
-    positions: HashMap<Key, Step>,
+    /// What each move does.
+    effects: Vec<Effect>,
+    steps: HashMap<Key, Step>,
 }
 
 /// A position: 5 bits for each piece.
@@ -39,19 +43,20 @@ struct Step {
 }
 
 impl<'s> Positions<'s> {
-    /// The positions of the group of `set`, or `None` if they are too many.
+    /// The positions that `set` solves, or `None` if they are too many.
     #[must_use]
     pub fn new(set: &'s GeneratorSet) -> Option<Positions<'s>> {
-        if set.group().order() > MAX_ORDER {
+        if set.solvable().count() > MAX_ORDER {
             return None;
         }
         let mut positions = HashMap::new();
         let solved = Step { mv: 0, length: 0 };
         positions.insert(key(&CubieCube::SOLVED), solved);
+        let effects: Vec<Effect> = set.moves().iter().map(|mv| set.effect(mv)).collect();
         // What undoes each move, by generator.
-        let undo: Vec<(MoveIndex, usize, CubieCube)> = (0..)
-            .zip(set.moves())
-            .map(|(i, mv)| (i, mv.generator, mv.cube.inverse()))
+        let undo: Vec<(MoveIndex, usize, Effect)> = (0..)
+            .zip(set.moves().iter().zip(&effects))
+            .map(|(i, (mv, effect))| (i, mv.generator, effect.inverse()))
             .collect();
         let any_repeat = set.metric() == Metric::Htm;
         let mut last = vec![CubieCube::SOLVED];
@@ -60,7 +65,7 @@ impl<'s> Positions<'s> {
             for cube in &last {
                 for moves in undo.chunk_by(|a, b| a.1 == b.1) {
                     for (mv, _, undo) in moves {
-                        let before = cube.compose(undo);
+                        let before = undo.on(cube);
                         match positions.entry(key(&before)) {
                             Entry::Vacant(entry) => {
                                 entry.insert(Step { mv: *mv, length });
@@ -81,21 +86,25 @@ impl<'s> Positions<'s> {
             }
             last = next;
         }
-        Some(Positions { set, positions })
+        Some(Positions {
+            set,
+            effects,
+            steps: positions,
+        })
     }
 
-    /// A shortest solution of `cube`, or `None` if it is not of the group.
+    /// A shortest solution of `cube`, or `None` if there is none.
     #[must_use]
     pub fn solve(&self, cube: &CubieCube) -> Option<Vec<MoveIndex>> {
         let mut cube = *cube;
         let mut solution = Vec::new();
         loop {
-            let step = self.positions.get(&key(&cube))?;
+            let step = self.steps.get(&key(&cube))?;
             if step.length == 0 {
                 return Some(solution);
             }
             solution.push(step.mv);
-            cube = cube.compose(&self.set.moves()[usize::from(step.mv)].cube);
+            cube = self.effects[usize::from(step.mv)].on(&cube);
         }
     }
 
@@ -108,7 +117,7 @@ impl<'s> Positions<'s> {
             return Collector::solved(notation, options);
         }
         let mut collector = Collector::new(notation, options, SymFilter::NONE);
-        let shortest = self.positions.get(&key(cube)).map(|step| step.length);
+        let shortest = self.steps.get(&key(cube)).map(|step| step.length);
         if let Some(shortest) = shortest.and_then(|length| u8::try_from(length).ok()) {
             collector.start(shortest);
             let mut walk = Walk {
@@ -178,12 +187,12 @@ impl Walk<'_> {
             .last()
             .map(|&mv| moves[usize::from(mv)].generator);
         let last = last.filter(|_| self.positions.set.metric() == Metric::Htm);
-        for (i, mv) in (0..).zip(moves) {
+        for (i, (mv, effect)) in (0..).zip(moves.iter().zip(&self.positions.effects)) {
             if last == Some(mv.generator) {
                 continue;
             }
-            let next = cube.compose(&mv.cube);
-            let step = self.positions.positions.get(&key(&next));
+            let next = effect.on(&cube);
+            let step = self.positions.steps.get(&key(&next));
             if step.is_none_or(|step| step.length >= left.into()) || self.path.contains(&next) {
                 continue;
             }
@@ -204,7 +213,7 @@ impl Walk<'_> {
 mod tests {
     use super::*;
     use crate::cubie::Rng;
-    use crate::generators::{search::Search, table::Table};
+    use crate::generators::{search::Search, table::Table, word::Word};
     use crate::solver::Stats;
 
     /// Every position of small groups against a plain search by lengths.
@@ -217,6 +226,11 @@ mod tests {
             "U, D2",
             "R U R' U', F2",
             "U2, D2, R2, L2, F2, B2",
+            "M, U",
+            "M, E, S",
+            "M2, u",
+            "r R', F2",
+            "r2, U2",
         ] {
             for metric in [Metric::Htm, Metric::Qtm, Metric::Cw] {
                 let set = GeneratorSet::parse(text, metric).unwrap();
@@ -228,7 +242,7 @@ mod tests {
                     let length = lengths[&cube] + 1;
                     for mv in set.moves() {
                         lengths
-                            .entry(cube.compose(&mv.cube.inverse()))
+                            .entry(set.effect(mv).inverse().on(&cube))
                             .or_insert_with_key(|c| {
                                 list.push(*c);
                                 length
@@ -236,15 +250,21 @@ mod tests {
                     }
                     i += 1;
                 }
-                assert_eq!(list.len() as u128, set.group().order());
-                assert_eq!(positions.positions.len(), list.len());
+                assert_eq!(list.len() as u128, set.solvable().count(), "{text}");
+                assert_eq!(positions.steps.len(), list.len());
                 for cube in list.iter().step_by(list.len().div_ceil(20_000)) {
                     let solution = positions.solve(cube).unwrap();
                     assert_eq!(solution.len(), lengths[cube], "{text} {metric:?}");
                     let end = cube.apply_moves(&set.face_turns(&solution));
                     assert_eq!(end, Some(CubieCube::SOLVED));
+                    assert!(set.solvable().contains(cube));
+                    // The same as it is written, from the grip that the cube
+                    // is held in.
+                    let written = Word::parse(&set.write(&solution)).unwrap().effect;
+                    assert_eq!(written.on(cube), CubieCube::SOLVED, "{text} {metric:?}");
                 }
                 let other = CubieCube::random(&mut Rng(1));
+                assert!(!set.solvable().contains(&other));
                 assert_eq!(positions.solve(&other), None);
             }
         }
@@ -265,6 +285,10 @@ mod tests {
                 Options::all_optimal(),
             ),
             ("R U R' U', F2", Metric::Qtm, Options::plus(1)),
+            ("M, U", Metric::Qtm, Options::max_length(8)),
+            ("M, U", Metric::Htm, Options::all_optimal()),
+            ("M2, u", Metric::Cw, Options::plus(3)),
+            ("M, E, S", Metric::Htm, Options::max_length(4)),
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let positions = Positions::new(&set).unwrap();
@@ -274,7 +298,8 @@ mod tests {
             let cubes: Vec<_> = (0..12)
                 .map(|length| {
                     (0..length).fold(CubieCube::SOLVED, |cube, _| {
-                        cube.compose(&set.moves()[rng.below_usize(set.moves().len())].cube)
+                        set.effect(&set.moves()[rng.below_usize(set.moves().len())])
+                            .on(&cube)
                     })
                 })
                 .chain([CubieCube::random(&mut Rng(4))])

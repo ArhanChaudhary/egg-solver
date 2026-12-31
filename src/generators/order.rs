@@ -3,8 +3,8 @@
 //!
 //! All sequences up to some length are tried, shorter ones first and those
 //! of one length in the order of their moves. A sequence that comes to a
-//! position reached before is *forbidden*, and so is every longer one that
-//! has it inside. The rules that this finds are, among others, that no move
+//! position reached before, held in the same grip, is *forbidden*, and so is
+//! every longer one that has it inside. The rules that this finds are, among others, that no move
 //! follows its inverse, or in HTM the same generator, and that commuting
 //! generators come in one order.
 //!
@@ -16,6 +16,7 @@
 //! nothing forbidden in it. (Which side the search moves depends on the moves
 //! before alone.)
 
+use super::effect::Effect;
 use super::set::{GeneratorSet, MoveIndex};
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
@@ -34,6 +35,65 @@ pub type State = u16;
 /// The state before any move.
 pub const START: State = 0;
 
+/// The number of a grip in `GeneratorSet::grips`.
+pub(crate) type GripIndex = u8;
+
+/// What moves do to a cube, from each grip.
+#[derive(Clone)]
+pub(crate) struct Moves {
+    /// The number of moves.
+    len: usize,
+    /// Of each grip and move (`at`), what it does, seen from the first grip,
+    /// and the grip after it.
+    pub(crate) cubes: Vec<Cube>,
+    pub(crate) grips: Vec<GripIndex>,
+}
+
+impl Moves {
+    fn new(set: &GeneratorSet, effects: &[Effect]) -> Moves {
+        let grips = 0..set.grips().len();
+        let (cubes, grips) = grips
+            .flat_map(|grip| effects.iter().map(move |mv| set.seen_from_first(grip, mv)))
+            .map(|(cube, grip)| {
+                let grip = GripIndex::try_from(grip).unwrap_or(0);
+                (Cube::from_cubie(&cube), grip)
+            })
+            .unzip();
+        Moves {
+            len: effects.len(),
+            cubes,
+            grips,
+        }
+    }
+
+    /// Where `cubes` and `grips` have move `mv` from `grip`.
+    #[inline(always)]
+    pub(crate) fn at(&self, grip: GripIndex, mv: MoveIndex) -> usize {
+        usize::from(grip) * self.len + usize::from(mv)
+    }
+
+    /// The number of grips.
+    pub(crate) fn n_grips(&self) -> usize {
+        self.cubes.len() / self.len.max(1)
+    }
+
+    pub(crate) fn all_grips(&self) -> std::ops::Range<GripIndex> {
+        0..GripIndex::try_from(self.n_grips()).unwrap_or(GripIndex::MAX)
+    }
+
+    /// The numbers of the moves.
+    pub(crate) fn all(&self) -> std::ops::Range<MoveIndex> {
+        0..MoveIndex::try_from(self.len).unwrap_or(MoveIndex::MAX)
+    }
+
+    /// `cube`, held in `grip`, after move `mv`.
+    #[inline(always)]
+    pub(crate) fn turn(&self, (cube, grip): (Cube, GripIndex), mv: MoveIndex) -> (Cube, GripIndex) {
+        let at = self.at(grip, mv);
+        (cube.compose(self.cubes[at]), self.grips[at])
+    }
+}
+
 /// See the module docs.
 #[derive(Clone, Debug)]
 pub struct Order {
@@ -44,30 +104,30 @@ pub struct Order {
 }
 
 impl Order {
-    /// The order of the moves `cubes`. `generators`: of each move the
-    /// generator, if any two moves of one generator together are a third one
-    /// or nothing (HTM).
+    /// The order of `moves`. `generators`: of each move the generator, if any
+    /// two moves of one generator together are a third one or nothing (HTM).
     #[must_use]
-    pub fn new(cubes: &[Cube], generators: Option<&[usize]>) -> Order {
+    pub(crate) fn new(moves: &Moves, generators: Option<&[usize]>) -> Order {
         // (What is left if there are too many moves to try any two of them.)
         let mut best = match generators {
             Some(generators) => Order::by_generator(generators),
-            None => Order::without(cubes.len(), &HashSet::new()),
+            None => Order::without(moves, &HashSet::new()),
         };
         let mut forbidden = HashSet::new();
-        let mut seen: HashSet<CubieCube> = HashSet::from([CubieCube::SOLVED]);
-        let mut paths = vec![(Vec::new(), Cube::solved())];
-        while !paths.is_empty() && paths.len() * cubes.len() <= MAX_TRIED {
+        let start = (Cube::solved(), 0);
+        let mut seen: HashSet<(CubieCube, GripIndex)> = HashSet::from([(CubieCube::SOLVED, 0)]);
+        let mut paths = vec![(Vec::new(), start)];
+        while !paths.is_empty() && paths.len() * moves.len <= MAX_TRIED {
             let mut longer = Vec::new();
-            for (path, cube) in &paths {
-                for (mv, turn) in (0..).zip(cubes) {
+            for (path, held) in &paths {
+                for mv in moves.all() {
                     let path: Vec<MoveIndex> = path.iter().copied().chain([mv]).collect();
                     if (0..path.len()).any(|i| forbidden.contains(&path[i..])) {
                         continue;
                     }
-                    let cube = cube.compose(*turn);
-                    if seen.insert(cube.to_cubie()) {
-                        longer.push((path, cube));
+                    let held = moves.turn(*held, mv);
+                    if seen.insert((held.0.to_cubie(), held.1)) {
+                        longer.push((path, held));
                     } else {
                         forbidden.insert(path);
                     }
@@ -77,7 +137,7 @@ impl Order {
             if forbidden.is_empty() {
                 continue;
             }
-            let order = Order::without(cubes.len(), &forbidden);
+            let order = Order::without(moves, &forbidden);
             if order.follow.len() > MAX_TABLE {
                 break;
             }
@@ -90,19 +150,22 @@ impl Order {
     /// undoes the last one, and with `generators` (as in `new`) one of the
     /// same generator. (As far as there are not too many moves to try.)
     #[must_use]
-    pub fn of_all_paths(cubes: &[Cube], generators: Option<&[usize]>) -> Order {
+    pub(crate) fn of_all_paths(moves: &Moves, generators: Option<&[usize]>) -> Order {
         if let Some(generators) = generators {
             return Order::by_generator(generators);
         }
         let mut undone = HashSet::new();
-        if cubes.len() * cubes.len() <= MAX_TRIED {
-            for (a, first) in (0..).zip(cubes) {
-                let pairs = (0..).zip(cubes).map(|(b, next)| (vec![a, b], next));
-                let undoing = pairs.filter(|(_, next)| first.compose(**next).is_solved());
-                undone.extend(undoing.map(|(pair, _)| pair));
+        if moves.len * moves.len <= MAX_TRIED {
+            for a in moves.all() {
+                let first = moves.turn((Cube::solved(), 0), a);
+                let undoing = moves.all().filter(|&b| {
+                    let (cube, grip) = moves.turn(first, b);
+                    cube.is_solved() && grip == 0
+                });
+                undone.extend(undoing.map(|b| vec![a, b]));
             }
         }
-        Order::without(cubes.len(), &undone)
+        Order::without(moves, &undone)
     }
 
     /// The order that forbids two moves of a generator in a row.
@@ -117,8 +180,8 @@ impl Order {
     }
 
     /// The order that forbids the sequences `forbidden` (none of them inside
-    /// another) of `n_moves` moves.
-    fn without(n_moves: usize, forbidden: &HashSet<Vec<MoveIndex>>) -> Order {
+    /// another) of `moves`.
+    fn without(moves: &Moves, forbidden: &HashSet<Vec<MoveIndex>>) -> Order {
         // A state for each beginning of a forbidden sequence: the longest one
         // that the moves made end with.
         let mut beginnings: Vec<&[MoveIndex]> = forbidden
@@ -140,9 +203,8 @@ impl Order {
                 state
             }
         };
-        let moves = 0..MoveIndex::try_from(n_moves).unwrap_or(MoveIndex::MAX);
         let table: Vec<Vec<Option<usize>>> = (0..beginnings.len())
-            .map(|state| moves.clone().map(|mv| next(state, mv)).collect())
+            .map(|state| moves.all().map(|mv| next(state, mv)).collect())
             .collect();
         Order::smallest(&table)
     }
@@ -221,11 +283,14 @@ impl Order {
 }
 
 /// What the moves do on one side of a search: that of the cube (0) or that of
-/// its inverse (1).
+/// its inverse (1). Each side has a grip: that in which the cube is held after
+/// the moves made on it. On the second side these are the last moves of the
+/// solution, from the grip at its end backwards.
 pub(crate) struct Side {
-    /// Each move on this side's cube (which it follows).
-    pub(crate) moved: Vec<Cube>,
-    /// Each move seen from the other side: what comes before its cube.
+    /// On this side's cube (which each move follows).
+    pub(crate) moved: Moves,
+    /// Each move (`Moves::at`) seen from the other side: what comes before
+    /// its cube.
     pub(crate) other: Vec<Cube>,
     pub(crate) order: Order,
 }
@@ -233,16 +298,18 @@ pub(crate) struct Side {
 impl Side {
     pub(crate) fn both(set: &GeneratorSet) -> [Side; 2] {
         let moves = set.moves().iter();
-        let cubes: Vec<Cube> = moves.clone().map(|mv| Cube::from_cubie(&mv.cube)).collect();
-        let inverses: Vec<Cube> = cubes.iter().map(|cube| cube.inverse()).collect();
+        let effects: Vec<Effect> = moves.clone().map(|mv| set.effect(mv)).collect();
+        let inverses: Vec<Effect> = effects.iter().map(Effect::inverse).collect();
         let generators: Vec<usize> = moves.map(|mv| mv.generator).collect();
         let generators = (set.metric() == Metric::Htm).then_some(&generators[..]);
-        let side = |moved: &[Cube], other: &[Cube]| Side {
-            moved: moved.to_vec(),
-            other: other.to_vec(),
-            order: Order::new(moved, generators),
-        };
-        [side(&cubes, &inverses), side(&inverses, &cubes)]
+        [effects, inverses].map(|effects| {
+            let turns = Moves::new(set, &effects);
+            Side {
+                other: turns.cubes.iter().map(|cube| cube.inverse()).collect(),
+                order: Order::new(&turns, generators),
+                moved: turns,
+            }
+        })
     }
 }
 
@@ -250,13 +317,10 @@ impl Side {
 mod tests {
     use super::*;
 
-    fn cubes_and_order(text: &str, metric: Metric) -> (Vec<Cube>, Order) {
+    fn moves_and_order(text: &str, metric: Metric) -> (Moves, Order) {
         let set = GeneratorSet::parse(text, metric).unwrap();
-        let moves = set.moves().iter();
-        let cubes: Vec<Cube> = moves.clone().map(|mv| Cube::from_cubie(&mv.cube)).collect();
-        let generators: Vec<usize> = moves.map(|mv| mv.generator).collect();
-        let order = Order::new(&cubes, (metric == Metric::Htm).then_some(&generators));
-        (cubes, order)
+        let [side, _] = Side::both(&set);
+        (side.moved, side.order)
     }
 
     /// The paths that are kept reach every position by a shortest path, also
@@ -277,26 +341,33 @@ mod tests {
             ("U, D, R, L, F, B", Cw, 7),
             ("R U R' U', F2, U", Qtm, 9),
             ("U2, R2", Qtm, 20),
+            ("R, U, M", Qtm, 7),
+            ("R, U, r2", Htm, 5),
+            ("r, u", Qtm, 9),
+            ("r U, F", Cw, 12),
         ] {
-            let (moves, order) = cubes_and_order(text, metric);
-            let mut seen: HashSet<CubieCube> = HashSet::from([CubieCube::SOLVED]);
-            let mut all = vec![Cube::solved()];
-            let mut kept = vec![(Cube::solved(), START)];
+            let (moves, order) = moves_and_order(text, metric);
+            let start = (Cube::solved(), 0);
+            let number = |(cube, grip): (Cube, GripIndex)| (cube.to_cubie(), grip);
+            let mut seen: HashSet<_> = HashSet::from([number(start)]);
+            let mut all = vec![start];
+            let mut kept = vec![(start, START)];
             let (mut positions, mut paths) = (0, 0);
             for length in 1..=lengths {
                 let next = all
                     .iter()
-                    .flat_map(|cube| moves.iter().map(|mv| cube.compose(*mv)));
-                all = next.filter(|cube| seen.insert(cube.to_cubie())).collect();
-                let next = kept.iter().flat_map(|&(cube, state)| {
+                    .flat_map(|&held| moves.all().map(move |mv| (held, mv)))
+                    .map(|(held, mv)| moves.turn(held, mv));
+                all = next.filter(|&held| seen.insert(number(held))).collect();
+                let next = kept.iter().flat_map(|&(held, state)| {
                     let follow = order.after(state).iter();
-                    follow.map(move |&(mv, state)| (cube, mv, state))
+                    follow.map(move |&(mv, state)| (held, mv, state))
                 });
                 kept = next
-                    .map(|(cube, mv, state)| (cube.compose(moves[usize::from(mv)]), state))
+                    .map(|(held, mv, state)| (moves.turn(held, mv), state))
                     .collect();
-                let reached: HashSet<_> = kept.iter().map(|(cube, _)| cube.to_cubie()).collect();
-                let here = all.iter().map(|cube| cube.to_cubie());
+                let reached: HashSet<_> = kept.iter().map(|&(held, _)| number(held)).collect();
+                let here = all.iter().map(|&held| number(held));
                 let missed = here.filter(|cube| !reached.contains(cube)).count();
                 assert_eq!(missed, 0, "{text} {metric:?} at {length} moves");
                 positions += all.len();
@@ -314,7 +385,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn rules_that_are_found() {
-        let of = |text, metric| cubes_and_order(text, metric).1;
+        let of = |text, metric| moves_and_order(text, metric).1;
         let moves = |order: &Order, state| -> Vec<MoveIndex> {
             order.after(state).iter().map(|&(mv, _)| mv).collect()
         };

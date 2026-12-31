@@ -1,9 +1,20 @@
 //! A set of generators, the moves that it gives in a metric, and how
 //! sequences of them are written.
+//!
+//! Slices and wide moves turn the whole cube too (`layers`), so that the same
+//! move does something else after them. `GeneratorSet::grips` are the ways in
+//! which the cube can be held then. A cube is solved in whichever grip.
+//!
+//! Often the grip does not matter: with the turns of all faces and slices, say,
+//! the moves of any grip do the same as those of the first one, in another
+//! order. Then a solution is searched for as if the cube were held as at
+//! first throughout, and its moves are renamed when it is written.
 
-use super::group::Group;
+use super::effect::{from_first, Effect};
+use super::group::Solvable;
 use super::word::{repeated, Word, WordError};
 use crate::cubie::{format_moves, CubieCube};
+use crate::layers::{face_turns, layer, Grip};
 use crate::metric::Metric;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -49,16 +60,18 @@ impl Generator {
             Ok(word) => word,
             Err(error) => return Err(SetError::Word { text, error }),
         };
-        let repeats = powers(&word.cube).take_while(|cube| *cube != CubieCube::SOLVED);
+        let repeats = powers(&word.effect).take_while(|effect| *effect != Effect::NONE);
         let order = u32::try_from(repeats.count() + 1).unwrap_or(u32::MAX);
         Ok(Generator { text, word, order })
     }
 
     /// It `power` times (backwards if negative) as text: `(U L)10`, `U'`.
     fn write(&self, power: i32, text: &mut String) {
-        let is_face = matches!(self.text.as_str(), "U" | "D" | "R" | "L" | "F" | "B");
-        let is_one_turn = self.word.turns.len() == 1 && self.text.len() == 2;
-        if is_face || is_one_turn && power == 1 {
+        // (Of a single turn, the characters after the name of the layer.)
+        let symbols: Vec<char> = self.text.chars().collect();
+        let suffix = layer(&symbols).map(|(_, len)| symbols.len() - len);
+        let suffix = suffix.filter(|_| self.word.turns.len() == 1);
+        if suffix == Some(0) || suffix == Some(1) && power == 1 {
             text.push_str(&self.text);
         } else {
             let _ = write!(text, "({})", self.text);
@@ -72,9 +85,9 @@ impl Generator {
     }
 }
 
-/// `cube`, `cube` twice, three times, ...
-fn powers(cube: &CubieCube) -> impl Iterator<Item = CubieCube> + '_ {
-    std::iter::successors(Some(*cube), |last| Some(last.compose(cube)))
+/// `effect`, `effect` twice, three times, ...
+fn powers(effect: &Effect) -> impl Iterator<Item = Effect> + '_ {
+    std::iter::successors(Some(*effect), |last| Some(last.then(effect)))
 }
 
 /// A move: a generator, repeated.
@@ -83,8 +96,7 @@ pub struct Move {
     pub generator: usize,
     /// How often. (Negative: its inverse as often.)
     pub power: i32,
-    /// What it does to a solved cube.
-    pub cube: CubieCube,
+    pub effect: Effect,
 }
 
 /// A set of generators with its moves in a metric.
@@ -93,7 +105,8 @@ pub struct GeneratorSet {
     metric: Metric,
     generators: Vec<Generator>,
     moves: Vec<Move>,
-    group: Group,
+    grips: Vec<Grip>,
+    solvable: Solvable,
 }
 
 impl GeneratorSet {
@@ -123,21 +136,28 @@ impl GeneratorSet {
         let mut moves = Vec::new();
         for (i, generator) in generators.iter().enumerate() {
             let order = i32::try_from(generator.order).unwrap_or(i32::MAX);
-            for (power, cube) in (1..order).zip(powers(&generator.word.cube)) {
+            for (power, effect) in (1..order).zip(powers(&generator.word.effect)) {
                 let is_move = match metric {
                     Metric::Qtm => power == 1 || power == order - 1,
                     Metric::Cw => power == 1,
                     Metric::Htm | Metric::Atm => true,
                 };
-                if is_move && seen.insert(cube) {
+                if is_move && seen.insert(effect) {
                     let backwards = metric != Metric::Cw && power > order / 2;
                     moves.push(Move {
                         generator: i,
                         power: if backwards { power - order } else { power },
-                        cube,
+                        effect,
                     });
                 }
             }
+        }
+        let mut grips = vec![Grip::FIRST];
+        if any_grip_is_the_first(&moves) {
+            let mut seen = HashSet::from([CubieCube::SOLVED]);
+            moves.retain(|mv| seen.insert(mv.effect.cube));
+        } else {
+            grips = all_grips(&moves);
         }
         if moves.is_empty() {
             return Err(SetError::NoMoves);
@@ -145,12 +165,16 @@ impl GeneratorSet {
         if moves.len() > MAX_MOVES {
             return Err(SetError::TooManyMoves(moves.len()));
         }
-        let group = Group::generated_by(generators.iter().map(|g| &g.word.cube));
+        let solvable = Solvable::new(grips.len(), |grip| {
+            let effects = generators.iter().map(|generator| generator.word.effect);
+            effects.map(|e| seen_from_first(&grips, grip, &e)).collect()
+        });
         Ok(GeneratorSet {
             metric,
             generators,
             moves,
-            group,
+            grips,
+            solvable,
         })
     }
 
@@ -170,35 +194,59 @@ impl GeneratorSet {
         &self.moves
     }
 
-    /// The group that the generators generate: the cubes that they solve.
+    /// The grips that the moves lead to and that matter, the first one first.
     #[must_use]
-    pub fn group(&self) -> &Group {
-        &self.group
+    pub fn grips(&self) -> &[Grip] {
+        &self.grips
+    }
+
+    /// The cubes that the generators solve.
+    #[must_use]
+    pub fn solvable(&self) -> &Solvable {
+        &self.solvable
+    }
+
+    /// What a move does, as far as it matters.
+    #[must_use]
+    pub fn effect(&self, mv: &Move) -> Effect {
+        let mut effect = mv.effect;
+        if self.grips.len() == 1 {
+            effect.grip = Grip::FIRST;
+        }
+        effect
+    }
+
+    /// What a move of effect `effect` does from grip `grip`, seen from the
+    /// first one, and the grip after it. (By their numbers in `grips`.)
+    #[must_use]
+    pub fn seen_from_first(&self, grip: usize, effect: &Effect) -> (CubieCube, usize) {
+        seen_from_first(&self.grips, grip, effect)
+    }
+
+    fn effects(&self) -> HashSet<Effect> {
+        self.moves.iter().map(|mv| self.effect(mv)).collect()
     }
 
     /// Whether every move can be undone by one move.
     #[must_use]
     pub fn is_symmetric(&self) -> bool {
-        let cubes: HashSet<_> = self.moves.iter().map(|mv| mv.cube).collect();
-        cubes.iter().all(|cube| cubes.contains(&cube.inverse()))
+        let effects = self.effects();
+        effects.iter().all(|mv| effects.contains(&mv.inverse()))
     }
 
     /// Whether every move is an odd permutation of the corners, so that the
     /// lengths of a cube's solutions are all even or all odd.
     #[must_use]
     pub fn has_parity(&self) -> bool {
-        self.moves.iter().all(|mv| mv.cube.corner_parity() == 1)
+        let mut moves = self.moves.iter();
+        moves.all(|mv| mv.effect.cube.corner_parity() == 1)
     }
 
     /// Whether `other` has the same moves (however its generators are
     /// written).
     #[must_use]
     pub fn same_moves(&self, other: &GeneratorSet) -> bool {
-        let cubes = |set: &GeneratorSet| -> HashSet<_> {
-            let cubes = set.moves.iter().map(|mv| mv.cube);
-            cubes.collect()
-        };
-        cubes(self) == cubes(other)
+        self.effects() == other.effects()
     }
 
     /// The generators as text, which `parse` reads.
@@ -208,12 +256,29 @@ impl GeneratorSet {
         texts.join(", ")
     }
 
+    /// The moves with these numbers. If the grip does not matter, they are
+    /// numbered as if the cube were held as at first throughout: those that
+    /// do the same as it is held.
+    fn as_held<'a>(&'a self, moves: &'a [MoveIndex]) -> impl Iterator<Item = &'a Move> {
+        let mut grip = Grip::FIRST;
+        let is_renamed = self.grips.len() == 1;
+        moves.iter().filter_map(move |&mv| {
+            let mv = self.moves.get(usize::from(mv))?;
+            if !is_renamed || grip == Grip::FIRST {
+                grip = grip.then(mv.effect.grip);
+                return Some(mv);
+            }
+            let cube = from_first(&mv.effect.cube, grip.inverse());
+            let held = self.moves.iter().find(|mv| mv.effect.cube == cube)?;
+            grip = grip.then(held.effect.grip);
+            Some(held)
+        })
+    }
+
     /// The generators of a sequence of moves, each with how often it is
     /// repeated (negative: its inverse).
     fn steps(&self, moves: &[MoveIndex]) -> Vec<(&Generator, i32)> {
-        let moves = moves
-            .iter()
-            .filter_map(|&mv| self.moves.get(usize::from(mv)));
+        let moves = self.as_held(moves);
         let mut steps: Vec<(usize, i32)> = Vec::new();
         for mv in moves {
             match steps.last_mut() {
@@ -245,7 +310,8 @@ impl GeneratorSet {
         text
     }
 
-    /// The face turns of a sequence of moves: those of `write`'s text.
+    /// The turns of faces that do the same as a sequence of moves but for how
+    /// the cube is held (`layers::face_turns`): those of `write`'s text.
     #[must_use]
     pub fn face_turns(&self, moves: &[MoveIndex]) -> Vec<u8> {
         let steps = self.steps(moves).into_iter();
@@ -256,25 +322,71 @@ impl GeneratorSet {
                 power < 0,
             )
         });
-        turns.collect()
+        let mut grip = Grip::FIRST;
+        face_turns(&turns.collect::<Vec<_>>(), &mut grip)
     }
 
     /// One line about the set, for people.
     #[must_use]
     pub fn describe(&self) -> String {
         let parts = self.generators.iter().map(|generator| {
-            let turns = format_moves(&generator.word.turns);
-            format!("({turns}) of order {}", generator.order)
+            let mut grip = Grip::FIRST;
+            let turns = format_moves(&face_turns(&generator.word.turns, &mut grip));
+            let turned = if grip == Grip::FIRST {
+                ""
+            } else {
+                " and a turn of the whole cube"
+            };
+            format!("({turns}){turned} of order {}", generator.order)
         });
         let parts: Vec<String> = parts.collect();
-        let order = self.group.order();
+        let grips = match self.grips.len() {
+            1 => String::new(),
+            n => format!(" in {n} grips"),
+        };
         format!(
-            "{}; {} moves in {}; they reach {order} positions",
+            "{}; {} moves in {}; they reach {} positions{grips}",
             parts.join(", "),
             self.moves.len(),
             self.metric.name(),
+            self.solvable.count(),
         )
     }
+}
+
+/// Whether `moves` do the same, in some order, however the cube is held, and
+/// each of them turns the whole cube only as it stays the same move.
+fn any_grip_is_the_first(moves: &[Move]) -> bool {
+    let cubes: HashSet<CubieCube> = moves.iter().map(|mv| mv.effect.cube).collect();
+    let grips: HashSet<Grip> = moves.iter().map(|mv| mv.effect.grip).collect();
+    let is_same_after = |mv: &Move| from_first(&mv.effect.cube, mv.effect.grip) == mv.effect.cube;
+    let mut from_all = (grips.iter())
+        .filter(|grip| **grip != Grip::FIRST)
+        .flat_map(|grip| cubes.iter().map(|cube| from_first(cube, *grip)));
+    moves.iter().all(is_same_after) && from_all.all(|cube| cubes.contains(&cube))
+}
+
+/// The grips that `moves` lead to.
+fn all_grips(moves: &[Move]) -> Vec<Grip> {
+    let mut grips = vec![Grip::FIRST];
+    let mut i = 0;
+    while let Some(&grip) = grips.get(i) {
+        for mv in moves {
+            let next = grip.then(mv.effect.grip);
+            if !grips.contains(&next) {
+                grips.push(next);
+            }
+        }
+        i += 1;
+    }
+    grips
+}
+
+/// `GeneratorSet::seen_from_first`.
+fn seen_from_first(grips: &[Grip], grip: usize, effect: &Effect) -> (CubieCube, usize) {
+    let next = grips[grip].then(effect.grip);
+    let next = grips.iter().position(|&grip| grip == next);
+    (from_first(&effect.cube, grips[grip]), next.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -325,9 +437,9 @@ mod tests {
                 for (i, mv) in set.moves().iter().enumerate() {
                     let i = MoveIndex::try_from(i).unwrap();
                     let written = Word::parse(&set.write(&[i])).unwrap();
-                    assert_eq!(written.cube, mv.cube);
+                    assert_eq!(written.effect, mv.effect);
                     assert_eq!(written.turns, set.face_turns(&[i]));
-                    assert!(set.group().contains(&mv.cube));
+                    assert!(set.solvable().contains(&mv.effect.cube));
                 }
             }
         }
@@ -351,8 +463,8 @@ mod tests {
             SetError::NoMoves
         );
         assert!(matches!(
-            GeneratorSet::parse("U, R M", Metric::Htm),
-            Err(SetError::Word { text, .. }) if text == "R M"
+            GeneratorSet::parse("U, R x", Metric::Htm),
+            Err(SetError::Word { text, .. }) if text == "R x"
         ));
     }
 

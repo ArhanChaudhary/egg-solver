@@ -1,10 +1,13 @@
-//! Move sequences in the notation of algorithms: face turns (`U`, `R2`,
-//! `F'`), groups in parentheses, and a count and a prime after either:
-//! `(U L)10`, `(F R B)6'`, `(R U R' U')3`.
+//! Move sequences in the notation of algorithms: turns of faces (`U`, `R2`,
+//! `F'`), wide moves (`r`, `Rw2`), slices (`M`, `E'`, `S`), groups in
+//! parentheses, and a count and a prime after any of them: `(U L)10`,
+//! `(F R B)6'`, `(R U R' U')3`.
 
-use crate::cubie::{inverse_move, CubieCube, Move, FACE_NAMES};
+use super::effect::Effect;
+use crate::cubie::inverse_move;
+use crate::layers::{layer, Turn};
 
-/// The longest sequence, in face turns.
+/// The longest sequence, in turns.
 const MAX_TURNS: usize = 100_000;
 /// The most groups inside each other.
 const MAX_NESTING: usize = 64;
@@ -16,7 +19,8 @@ pub enum WordError {
     /// A character that begins no move.
     #[error(
         "`{symbol}` (character {position}) is not a move: the moves are turns of the faces \
-         U, D, R, L, F and B, as in R U2 F', and groups of them, as in (R U)3 and (R U)'"
+         U, D, R, L, F and B, as in R U2 F', wide moves, r or Rw, the slices M, E and S, and \
+         groups of them, as in (R U)3 and (R U)'"
     )]
     NotAMove { symbol: char, position: usize },
     /// A parenthesis without its partner.
@@ -26,17 +30,15 @@ pub enum WordError {
     #[error("groups are nested more than {MAX_NESTING} deep")]
     TooDeep,
     /// More than `MAX_TURNS` turns.
-    #[error("it has more than {MAX_TURNS} face turns")]
+    #[error("it has more than {MAX_TURNS} turns")]
     TooLong,
 }
 
-/// A sequence of face turns.
+/// A sequence of turns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Word {
-    /// The turns, numbered as `Move`.
-    pub turns: Vec<u8>,
-    /// What they do to a solved cube.
-    pub cube: CubieCube,
+    pub turns: Vec<Turn>,
+    pub effect: Effect,
 }
 
 impl Word {
@@ -56,10 +58,8 @@ impl Word {
                 position: parser.next + 1,
             });
         }
-        let cube = turns.iter().fold(CubieCube::SOLVED, |cube, &turn| {
-            Move::from_index(turn.into()).map_or(cube, |mv| cube.apply_move(mv))
-        });
-        Ok(Word { turns, cube })
+        let effect = Effect::of(&turns);
+        Ok(Word { turns, effect })
     }
 }
 
@@ -71,7 +71,7 @@ struct Parser {
 
 impl Parser {
     /// The turns up to the end of the text or of the group.
-    fn sequence(&mut self, nesting: usize) -> Result<Vec<u8>, WordError> {
+    fn sequence(&mut self, nesting: usize) -> Result<Vec<Turn>, WordError> {
         if nesting > MAX_NESTING {
             return Err(WordError::TooDeep);
         }
@@ -81,11 +81,12 @@ impl Parser {
             if symbol == ')' {
                 break;
             }
-            self.next += 1;
             if symbol.is_whitespace() {
+                self.next += 1;
                 continue;
             }
             let part = if symbol == '(' {
+                self.next += 1;
                 let part = self.sequence(nesting + 1)?;
                 if self.next == self.text.len() {
                     return Err(WordError::Unbalanced {
@@ -95,12 +96,12 @@ impl Parser {
                 self.next += 1;
                 part
             } else {
-                let face = (0..).zip(FACE_NAMES).find(|&(_, name)| name == symbol);
-                let (face, _) = face.ok_or(WordError::NotAMove {
+                let (layer, len) = layer(&self.text[start..]).ok_or(WordError::NotAMove {
                     symbol,
                     position: start + 1,
                 })?;
-                vec![3 * face]
+                self.next += len;
+                vec![3 * layer]
             };
             let part = self.suffixed(&part)?;
             if turns.len() + part.len() > MAX_TURNS {
@@ -113,7 +114,7 @@ impl Parser {
 
     /// `part` as often as the count after it says, backwards if there is a
     /// prime.
-    fn suffixed(&mut self, part: &[u8]) -> Result<Vec<u8>, WordError> {
+    fn suffixed(&mut self, part: &[Turn]) -> Result<Vec<Turn>, WordError> {
         let digits = self.text[self.next..].iter();
         let digits: String = digits.take_while(|c| c.is_ascii_digit()).collect();
         self.next += digits.len();
@@ -133,11 +134,11 @@ impl Parser {
     }
 }
 
-/// `turns` repeated `count` times, or what undoes that. (Of a single face
+/// `turns` repeated `count` times, or what undoes that. (Of a single layer
 /// one turn at most.)
 #[must_use]
-pub fn repeated(turns: &[u8], count: usize, inverse: bool) -> Vec<u8> {
-    let turns: Vec<u8> = if inverse {
+pub fn repeated(turns: &[Turn], count: usize, inverse: bool) -> Vec<Turn> {
+    let turns: Vec<Turn> = if inverse {
         turns.iter().rev().map(|&turn| inverse_move(turn)).collect()
     } else {
         turns.to_vec()
@@ -181,7 +182,24 @@ mod tests {
         }
         let long = Word::parse("(U L)104").unwrap();
         assert_eq!(long.turns.len(), 208);
-        assert_eq!(long.cube, Word::parse("(U L)'").unwrap().cube);
+        assert_eq!(long.effect, Word::parse("(U L)'").unwrap().effect);
+    }
+
+    #[test]
+    fn slices_and_wide_moves() {
+        let word = |text: &str| Word::parse(text).unwrap();
+        for (text, same) in [
+            ("(M U)2", "M U M U"),
+            ("(Rw U M2)'", "M2 U' r'"),
+            ("M3 r5 (E)2'", "M' r E2"),
+            ("(r U)0 S4", ""),
+        ] {
+            assert_eq!(word(text), word(same), "{text}");
+        }
+        // (The U after r is the face that was F.)
+        assert_eq!(word("r U").effect.cube, word("L F").effect.cube);
+        assert_ne!(word("r U").effect, word("L F").effect);
+        assert_eq!(word("(M U)4 (M U)4'").effect, Effect::NONE);
     }
 
     #[test]
@@ -195,7 +213,8 @@ mod tests {
     fn what_is_wrong_is_said() {
         let not_a_move = |symbol, position| WordError::NotAMove { symbol, position };
         for (text, error) in [
-            ("U M", not_a_move('M', 3)),
+            ("U m", not_a_move('m', 3)),
+            ("U Mw", not_a_move('w', 4)),
             ("x", not_a_move('x', 1)),
             ("U ' ", not_a_move('\'', 3)),
             ("U''", not_a_move('\'', 3)),

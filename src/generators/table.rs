@@ -8,6 +8,10 @@
 //! edges. An entry is the least number of moves among the cubes with its
 //! coordinate.
 //!
+//! If the moves turn the whole cube (`GeneratorSet::grips`), a cube is looked
+//! up as it is seen from the grip that it is held in: so one table serves for
+//! all of them.
+//!
 //! A search also asks for the inverses of cubes, which are solved by the
 //! inverses of the moves. If those are not moves themselves (CW), the table
 //! has a second half for them.
@@ -17,7 +21,7 @@
 //! two slots of each 64, which no coordinate has, hold a minimum for those of
 //! code 0.
 
-use super::order::{Side, State, START};
+use super::order::{GripIndex, Moves, Side, State, START};
 use super::set::GeneratorSet;
 use crate::coord::{cocsep, edge_masks, ESLOT, N_COCSEP, N_SLOTS};
 use crate::gen::progress;
@@ -39,7 +43,10 @@ pub struct Table {
     k: u32,
     base: u8,
     halves: usize,
-    /// Bounds by `cocsep` alone, for each half.
+    /// For each grip, the symmetry that shows a cube as it is seen from there.
+    views: Vec<u8>,
+    /// Bounds by `cocsep` alone (as seen from the first grip), for each half
+    /// and grip.
     corners: Vec<u8>,
 }
 
@@ -65,6 +72,21 @@ fn index(cube: Cube, half: usize, k: u32) -> u64 {
     let (e_slice, _, flips) = edge_masks(cube);
     let row = (class as u64) << k | u64::from(flips >> (12 - k));
     row << 9 | u64::from(ESLOT[(e_slice & 0xFFF) as usize])
+}
+
+/// `GeneratorSet::grips` as symmetries (`Table::views`).
+fn views(set: &GeneratorSet) -> Vec<u8> {
+    let grips = set.grips().iter();
+    grips.map(|grip| grip.inverse().symmetry()).collect()
+}
+
+/// `cube`, held in `grip`, as it is seen from there.
+#[inline(always)]
+fn seen(cube: Cube, grip: GripIndex, views: &[u8]) -> Cube {
+    if views.len() == 1 {
+        return cube;
+    }
+    cube.transform(views[usize::from(grip)].into())
 }
 
 /// What is taken off the minima of a table's groups, to fit 4 bits.
@@ -101,13 +123,24 @@ impl Table {
         corners.max(self.base + 3)
     }
 
-    /// The entry of the cube of side `side` of a search, and its bound by the
-    /// corners alone.
+    /// The entry of the cube of side `side` of a search, held in `grip`, and
+    /// its bound by the corners alone. `TURNS`: whether there are several
+    /// grips.
     #[inline(always)]
-    pub(crate) fn index(&self, cube: Cube, side: usize) -> (u64, u8) {
+    pub(crate) fn index<const TURNS: bool>(
+        &self,
+        cube: Cube,
+        side: usize,
+        grip: GripIndex,
+    ) -> (u64, u8) {
         let half = side & (self.halves - 1);
-        let corners = self.corners[cocsep(cube) + half * N_COCSEP];
-        (index(cube, half, self.k), corners)
+        if !TURNS {
+            let corners = self.corners[cocsep(cube) + half * N_COCSEP];
+            return (index(cube, half, self.k), corners);
+        }
+        let corners = half * self.views.len() + usize::from(grip);
+        let corners = self.corners[cocsep(cube) + corners * N_COCSEP];
+        (index(seen(cube, grip, &self.views), half, self.k), corners)
     }
 
     #[inline(always)]
@@ -142,9 +175,9 @@ impl Table {
         bound.max(corners)
     }
 
-    /// The bound of the cube of side `side`.
-    pub(crate) fn bound(&self, cube: Cube, side: usize) -> u8 {
-        self.value(self.index(cube, side))
+    /// The bound of the cube of side `side`, held in `grip`.
+    pub(crate) fn bound(&self, cube: Cube, side: usize, grip: GripIndex) -> u8 {
+        self.value(self.index::<true>(cube, side, grip))
     }
 
     /// Make the table of `set` with `k` and `base` on `threads` threads.
@@ -171,13 +204,15 @@ impl Table {
         let words = unsafe { table.memory.words() }?;
         fill(words, threads)?;
         // (The cubes that `n` moves solve are the inverses of what `n` moves
-        // make, so products of what the moves do on the other side.)
+        // make, so products of what the moves do on the other side. Those that
+        // are solved in another grip than the first look the same as these.)
         let sides = Side::both(set);
         for depth in 0..=base + 2 {
             for half in 0..table.halves {
                 let pass = Pass {
                     words,
                     side: &sides[1 - half],
+                    views: &table.views,
                     half,
                     k,
                     base,
@@ -199,6 +234,7 @@ impl Table {
             k,
             base,
             halves,
+            views: views(set),
             corners: (0..halves)
                 .flat_map(|half| corner_depths(&sides[1 - half].moved))
                 .collect(),
@@ -218,23 +254,29 @@ fn fill(words: &[AtomicU64], threads: usize) -> Result<(), WorkerPanicked> {
     Ok(())
 }
 
-/// The least number of moves to each `cocsep` coordinate from solved. (0 for
-/// those that the moves do not reach.)
-fn corner_depths(moves: &[Cube]) -> Vec<u8> {
-    let mut depths = vec![u8::MAX; N_COCSEP];
-    let mut last = vec![Cube::solved()];
-    depths[cocsep(Cube::solved())] = 0;
+/// For each grip, the least number of moves to each `cocsep` coordinate from
+/// solved in any grip. (0 for those that the moves do not reach.)
+fn corner_depths(moves: &Moves) -> Vec<u8> {
+    let coordinate = |(cube, grip): (Cube, GripIndex)| cocsep(cube) + usize::from(grip) * N_COCSEP;
+    let mut depths = vec![u8::MAX; moves.n_grips() * N_COCSEP];
+    let mut last: Vec<_> = moves
+        .all_grips()
+        .map(|grip| (Cube::solved(), grip))
+        .collect();
+    for solved in &last {
+        depths[coordinate(*solved)] = 0;
+    }
     // (Lengths beyond any target count as the last one.)
     let lengths = (1..u8::MAX - 1).chain(std::iter::repeat(u8::MAX - 1));
     for depth in lengths {
         let mut next = Vec::new();
-        for cube in &last {
-            for mv in moves {
-                let cube = cube.compose(*mv);
-                let to = &mut depths[cocsep(cube)];
+        for held in &last {
+            for mv in moves.all() {
+                let held = moves.turn(*held, mv);
+                let to = &mut depths[coordinate(held)];
                 if *to == u8::MAX {
                     *to = depth;
-                    next.push(cube);
+                    next.push(held);
                 }
             }
         }
@@ -256,6 +298,7 @@ fn corner_depths(moves: &[Cube]) -> Vec<u8> {
 struct Pass<'p> {
     words: &'p [AtomicU64],
     side: &'p Side,
+    views: &'p [u8],
     half: usize,
     k: u32,
     base: u8,
@@ -279,12 +322,12 @@ const TASKS: usize = 20_000;
 
 impl Pass<'_> {
     fn run(&self, threads: usize) -> Result<(), WorkerPanicked> {
-        let mut tasks = vec![(Cube::solved(), START)];
+        let mut tasks = vec![((Cube::solved(), 0), START)];
         let mut left = self.depth;
         while left > 1 && tasks.len() < TASKS {
-            let longer = tasks.iter().flat_map(|&(cube, state)| {
+            let longer = tasks.iter().flat_map(|&(held, state)| {
                 let follow = self.side.order.after(state).iter();
-                follow.map(move |&(mv, state)| (self.turn(cube, mv.into()), state))
+                follow.map(move |&(mv, state)| (self.side.moved.turn(held, mv), state))
             });
             tasks = longer.collect();
             left -= 1;
@@ -296,8 +339,8 @@ impl Pass<'_> {
                 ring: [Marks::NONE; Marks::LEN],
                 next: 0,
             };
-            while let Some(&(cube, state)) = tasks.get(next.fetch_add(1, Relaxed)) {
-                self.walk(cube, state, left, &mut marks);
+            while let Some(&(held, state)) = tasks.get(next.fetch_add(1, Relaxed)) {
+                self.walk(held, state, left, &mut marks);
                 progress::advance(1);
             }
             for index in marks.ring {
@@ -307,31 +350,26 @@ impl Pass<'_> {
         Ok(())
     }
 
-    #[inline(always)]
-    fn turn(&self, cube: Cube, mv: usize) -> Cube {
-        cube.compose(self.side.moved[mv])
-    }
-
-    /// Mark the products of `cube` and `left` more moves.
-    fn walk(&self, cube: Cube, state: State, left: u8, marks: &mut Marks) {
+    /// Mark the products of a cube and `left` more moves.
+    fn walk(&self, held: (Cube, GripIndex), state: State, left: u8, marks: &mut Marks) {
         if left == 0 {
-            self.ask(cube, marks);
+            self.ask(held, marks);
             return;
         }
         for &(mv, state) in self.side.order.after(state) {
-            let cube = self.turn(cube, mv.into());
+            let held = self.side.moved.turn(held, mv);
             if left == 1 {
-                self.ask(cube, marks);
+                self.ask(held, marks);
             } else {
-                self.walk(cube, state, left - 1, marks);
+                self.walk(held, state, left - 1, marks);
             }
         }
     }
 
-    /// Prefetch the entry of `cube`, and mark one prefetched before.
+    /// Prefetch the entry of a cube, and mark one prefetched before.
     #[inline(always)]
-    fn ask(&self, cube: Cube, marks: &mut Marks) {
-        let index = index(cube, self.half, self.k);
+    fn ask(&self, (cube, grip): (Cube, GripIndex), marks: &mut Marks) {
+        let index = index(seen(cube, grip, self.views), self.half, self.k);
         if let Some(word) = self.words.get((index / 32) as usize) {
             // SAFETY: a word of the table.
             unsafe { crate::prefetch::read_once(std::ptr::from_ref(word).cast::<u8>()) };
@@ -394,6 +432,7 @@ pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::cubie::{CubieCube, Rng};
+    use crate::generators::effect::Effect;
     use crate::metric::Metric;
     use std::collections::{HashMap, HashSet};
 
@@ -409,25 +448,31 @@ mod tests {
             ("U, R, F D", Metric::Qtm, 2, 5),
             ("U, R", Metric::Cw, 0, 17),
             ("U2, F", Metric::Htm, 0, 12),
+            ("U, R, M", Metric::Qtm, 1, 4),
+            ("r, U", Metric::Cw, 0, 11),
+            ("R, U, F, D, L, B, M, E, S", Metric::Htm, 1, 1),
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let table = Table::generate(&set, k, base, 3, |_| {}).unwrap();
-            let sides = Side::both(&set);
-            for half in 0..table.halves {
+            // (What solves the cubes of a half, undone.)
+            let effects: Vec<Effect> = set.moves().iter().map(|mv| set.effect(mv)).collect();
+            let moves = [effects.iter().map(Effect::inverse).collect(), effects];
+            for (half, moves) in moves.iter().enumerate().take(table.halves) {
                 let mut least = HashMap::new();
-                let mut seen = HashSet::from([CubieCube::SOLVED]);
-                let mut reached = vec![Cube::solved()];
+                let mut known = HashSet::from([CubieCube::SOLVED]);
+                let mut reached = vec![CubieCube::SOLVED];
                 for depth in 0..=base + 2 {
                     if depth > 0 {
-                        let moves = &sides[1 - half].moved;
+                        // (Cubes as they are held, without grips.)
                         let next = reached
                             .iter()
-                            .flat_map(|cube| moves.iter().map(|mv| cube.compose(*mv)));
-                        reached = next.filter(|cube| seen.insert(cube.to_cubie())).collect();
+                            .flat_map(|cube| moves.iter().map(|mv| mv.on(cube)));
+                        reached = next.filter(|cube| known.insert(*cube)).collect();
                     }
                     for cube in &reached {
-                        least.entry(index(*cube, half, k)).or_insert(depth);
-                        assert!(table.bound(*cube, half) <= depth);
+                        let cube = Cube::from_cubie(cube);
+                        least.entry(index(cube, half, k)).or_insert(depth);
+                        assert!(table.bound(cube, half, 0) <= depth);
                     }
                 }
                 let slots = (N_COCSEP * N_SLOTS) << k;
@@ -480,20 +525,26 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn corner_bounds() {
-        let set = GeneratorSet::parse("U L, F R B", Metric::Cw).unwrap();
-        let sides = Side::both(&set);
-        let mut rng = Rng(2);
-        for half in 0..2 {
-            let depths = corner_depths(&sides[1 - half].moved);
-            assert_eq!(depths.iter().filter(|depth| **depth < 1).count(), 1);
-            for _ in 0..200 {
-                let mut cube = Cube::solved();
-                for length in 1..40u8 {
-                    let mv = rng.below_usize(2);
-                    let next = cube.compose(sides[1 - half].moved[mv]);
-                    assert!(depths[cocsep(next)] <= depths[cocsep(cube)] + 1);
-                    assert!(depths[cocsep(next)] <= length);
-                    cube = next;
+        for (text, grips) in [("U L, F R B", 1), ("U L, r F", 4)] {
+            let set = GeneratorSet::parse(text, Metric::Cw).unwrap();
+            assert_eq!(set.grips().len(), grips);
+            let sides = Side::both(&set);
+            let mut rng = Rng(2);
+            for half in 0..2 {
+                let moves = &sides[1 - half].moved;
+                let depths = corner_depths(moves);
+                let depth = |(cube, grip): (Cube, GripIndex)| {
+                    depths[cocsep(cube) + usize::from(grip) * N_COCSEP]
+                };
+                assert_eq!(depths.iter().filter(|depth| **depth < 1).count(), grips);
+                for _ in 0..200 {
+                    let mut held = (Cube::solved(), 0);
+                    for length in 1..40u8 {
+                        let next = moves.turn(held, rng.below_u8(2).into());
+                        assert!(depth(next) <= depth(held) + 1);
+                        assert!(depth(next) <= length);
+                        held = next;
+                    }
                 }
             }
         }

@@ -465,7 +465,7 @@ fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitC
         let message = "--generators goes with none of --parts, --dfs, --codes and derived tables";
         return Err(BadInput(message.to_string()).into());
     }
-    let order = set.group().order();
+    let order = set.solvable().count();
     if order <= positions::MAX_ORDER {
         return Err(BadInput(format!(
             "these generators reach only {order} positions: `solve --generators` needs no table \

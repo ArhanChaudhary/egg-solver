@@ -166,10 +166,10 @@ pub fn generators_cube(
         Err(crate::cubie::CubeInputError::Facelets(_)) => input_cube(text),
         Ok(cube) => Ok(cube),
         Err(_) => Word::parse(text)
-            .map(|word| word.cube)
+            .map(|word| word.effect.on(&crate::cubie::CubieCube::SOLVED))
             .map_err(|error| format!("cannot parse {text:?}: {error}")),
     }?;
-    if set.is_some_and(|set| !set.group().contains(&cube)) {
+    if set.is_some_and(|set| !set.solvable().contains(&cube)) {
         return Err(format!("{text:?} cannot be solved with these generators"));
     }
     Ok(cube)

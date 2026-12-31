@@ -58,7 +58,7 @@ fn the_six_faces_solve_as_the_face_turns() {
 #[test]
 fn two_generators_solve_what_they_scramble() {
     let set = GeneratorSet::parse("U L, F R B", Metric::Qtm).unwrap();
-    assert_eq!(set.group().order(), 43_252_003_274_489_856_000);
+    assert_eq!(set.solvable().count(), 43_252_003_274_489_856_000);
     let table = Table::generate(&set, 0, best_base(&set, 0), 4, |_| {}).unwrap();
     let search = Search::new(&table);
     let sequences: Vec<Vec<MoveIndex>> = (0..40)

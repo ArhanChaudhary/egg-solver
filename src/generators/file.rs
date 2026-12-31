@@ -221,7 +221,7 @@ mod tests {
                 for side in [0, 1] {
                     let mut cube = Cube::solved();
                     for _ in 0..100 {
-                        assert_eq!(table.bound(cube, side), read.bound(cube, side));
+                        assert_eq!(table.bound(cube, side, 0), read.bound(cube, side, 0));
                         cube = cube.apply_move(crate::cubie::Move::ALL[rng.below_usize(18)]);
                     }
                 }
@@ -258,7 +258,7 @@ mod tests {
             ("base 17", "base 250"),
             ("metric qtm", "metric atm"),
             ("metric qtm", "metric cw"),
-            ("generators U L", "generators U M"),
+            ("generators U L", "generators U X"),
             ("checksum", "sum"),
         ] {
             assert!(text.contains(from));

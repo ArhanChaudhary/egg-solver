@@ -10,8 +10,14 @@
 //! each move between them. So where moves can be undone by a move, one child
 //! far from solved rules its node out, and in HTM, where all repeats of a
 //! generator are a move apart, all children by the same generator.
+//!
+//! If the moves turn the whole cube, both sides are kept as seen from the
+//! first grip, with the grips that they are held in: that before the moves
+//! left, and that after them. The latter is one of those in which a cube can
+//! end up solved. All of them are looked up, and the other side is moved only
+//! once a single one is left.
 
-use super::order::{State, START};
+use super::order::{GripIndex, Side, State, START};
 use super::search::{Search, Sequences, MAX_LENGTH};
 use super::set::MoveIndex;
 use crate::pool::{self, Outcome, Prefix, Visit};
@@ -20,6 +26,11 @@ use crate::symstart::SymFilter;
 
 /// The most children looked up at once.
 pub(super) const CHUNK: usize = 16;
+
+/// The most lookups at once: those of a chunk, or of a job's root for one
+/// side and each of 24 grips of the other.
+const LOOKUPS: usize = 25;
+const _: () = assert!(CHUNK <= LOOKUPS);
 
 /// The most moves of a job.
 pub(super) const MAX_JOB_LEN: usize = 12;
@@ -41,6 +52,10 @@ struct Node {
     /// The move that led here, and its side.
     mv: MoveIndex,
     mv_side: u8,
+    /// The grips of the sides: of the second one only if `ends` is one.
+    grips: [GripIndex; 2],
+    /// The grips in which the solution can end, a bit each.
+    ends: u32,
     /// The moves from here (of `Order::after`): the current chunk from
     /// `first` to `next`, then those not looked up yet up to `end`.
     first: MoveIndex,
@@ -63,6 +78,8 @@ impl Node {
             side: 0,
             mv: 0,
             mv_side: 0,
+            grips: [0; 2],
+            ends: 1,
             first: 0,
             next: 0,
             end: 0,
@@ -72,12 +89,40 @@ impl Node {
         }
     }
 
+    /// The grip of `side`.
+    #[inline(always)]
+    fn grip<const TURNS: bool>(&self, side: usize) -> GripIndex {
+        if TURNS {
+            self.grips[side]
+        } else {
+            0
+        }
+    }
+
+    /// Set the grips in which the solution can end.
+    #[inline(always)]
+    #[expect(clippy::cast_possible_truncation, reason = "at most 32")]
+    fn end_in(&mut self, ends: u32) {
+        self.ends = ends;
+        if ends.is_power_of_two() {
+            self.grips[1] = ends.trailing_zeros() as GripIndex;
+        }
+    }
+
+    /// Whether the node is a solution, if no moves are left.
+    #[inline(always)]
+    fn is_solved<const TURNS: bool>(&self) -> bool {
+        let can_end = !TURNS || self.ends >> self.grips[0] & 1 == 1;
+        self.bounds == [0; 2] && can_end && self.cubes[0].is_solved()
+    }
+
     /// Choose the side to move, that with fewer moves, else with the larger
     /// bound, and begin with its moves.
     #[inline(always)]
-    fn enter(&mut self, search: &Search, once: bool) {
+    fn enter<const TURNS: bool>(&mut self, search: &Search, once: bool) {
         let n_moves = [0, 1].map(|side| search.order(side, once).after(self.states[side]).len());
-        let side = usize::from((n_moves[1], self.bounds[0]) < (n_moves[0], self.bounds[1]));
+        let is_second = (n_moves[1], self.bounds[0]) < (n_moves[0], self.bounds[1]);
+        let side = usize::from(is_second && (!TURNS || self.ends.is_power_of_two()));
         (self.first, self.next, self.open) = (0, 0, 0);
         #[expect(
             clippy::cast_possible_truncation,
@@ -94,6 +139,8 @@ impl Node {
 /// open children and moves are the part.
 pub(super) struct Piece {
     nodes: Vec<Node>,
+    /// `Lane::ends` of the last one.
+    ends: [u32; CHUNK],
     prefix: Prefix<Job>,
 }
 
@@ -112,21 +159,29 @@ enum Stage {
     Open,
 }
 
-/// See the module docs.
-pub(super) struct Lane {
+/// See the module docs. `TURNS`: whether the moves turn the whole cube, that
+/// is, there are several grips.
+pub(super) struct Lane<const TURNS: bool> {
     stage: Stage,
     /// The current node.
     depth: usize,
     /// The lookups made, by child (at the root, by side): the entry and the
     /// bound by corners.
-    lookups: [(u64, u8); CHUNK],
+    lookups: [(u64, u8); LOOKUPS],
+    /// The grip that the children are looked up in on the other side, and
+    /// those to look them up in after it, a bit each.
+    grip: GripIndex,
+    grips_left: u32,
     prefix: Prefix<Job>,
     outcome: Outcome<MoveIndex>,
     /// (One more than the longest path.)
     nodes: Box<[Node]>,
+    /// Of each node's chunk, the grips in which the solution can end after
+    /// each child, if there are several grips.
+    ends: Box<[[u32; CHUNK]]>,
 }
 
-impl pool::Lane for Lane {
+impl<const TURNS: bool> pool::Lane for Lane<TURNS> {
     type Rules<'a> = Search<'a>;
     type Notation = Sequences;
     type Move = MoveIndex;
@@ -135,15 +190,18 @@ impl pool::Lane for Lane {
     const GROUP: usize = 1;
     type Batch = ();
 
-    fn new() -> Lane {
+    fn new() -> Self {
         let node = Node::new([Cube::solved(); 2]);
         Lane {
             stage: Stage::Open,
             depth: 0,
-            lookups: [(0, 0); CHUNK],
+            lookups: [(0, 0); LOOKUPS],
+            grip: 0,
+            grips_left: 0,
             prefix: Prefix::default(),
             outcome: Outcome::default(),
             nodes: vec![node; usize::from(MAX_LENGTH) + 2].into(),
+            ends: vec![[0; CHUNK]; usize::from(MAX_LENGTH) + 2].into(),
         }
     }
 
@@ -156,8 +214,13 @@ impl pool::Lane for Lane {
     }
 
     fn turn_other(search: &Search, cube: Cube, job: &[MoveIndex]) -> Cube {
-        let turns = job.iter().map(|&mv| search.sides[0].other[usize::from(mv)]);
-        turns.fold(cube, |cube, turn| turn.compose(cube))
+        let (mut cubes, mut grip) = ([Cube::solved(), cube], 0);
+        for &mv in job {
+            let at = search.sides[0].moved.at(grip, mv);
+            cubes = search.turn(cubes, 0, at);
+            grip = search.sides[0].moved.grips[at];
+        }
+        cubes[1]
     }
 
     fn moves_after(
@@ -204,7 +267,11 @@ impl pool::Lane for Lane {
                     return Visit::Pending;
                 }
             }
-            Stage::Other => self.read_other(search),
+            Stage::Other => {
+                if self.read_other(search) {
+                    return Visit::Pending;
+                }
+            }
             Stage::Open => {}
             Stage::Start | Stage::Root => {
                 if let Some(visit) = self.enter(search) {
@@ -260,6 +327,7 @@ impl pool::Lane for Lane {
         nodes.push(given);
         Some(Piece {
             nodes,
+            ends: self.ends[i],
             prefix: self.prefix,
         })
     }
@@ -267,6 +335,7 @@ impl pool::Lane for Lane {
     fn start_piece(&mut self, piece: &Piece) {
         self.nodes[..piece.nodes.len()].copy_from_slice(&piece.nodes);
         self.depth = piece.nodes.len() - 1;
+        self.ends[self.depth] = piece.ends;
         self.stage = Stage::Open;
         self.prefix = piece.prefix;
         self.outcome.root_bounds = None;
@@ -277,7 +346,7 @@ impl pool::Lane for Lane {
 /// The fewest moves left at a node that is split for another lane.
 const MIN_SPLIT: u8 = 4;
 
-impl Lane {
+impl<const TURNS: bool> Lane<TURNS> {
     /// A visit to the job's root: how it ends, or `None` if the search of its
     /// children begins.
     #[cold]
@@ -286,28 +355,44 @@ impl Lane {
         let root = &mut self.nodes[0];
         if self.stage == Stage::Start {
             for &mv in self.prefix.moves::<MoveIndex>() {
-                root.cubes = search.turn(root.cubes, 0, mv);
+                let moved = &search.sides[0].moved;
+                let at = moved.at(root.grips[0], mv);
+                root.cubes = search.turn(root.cubes, 0, at);
+                root.grips[0] = moved.grips[at];
             }
             root.states[0] = search.order(0, once).state_after(self.prefix.moves());
-            if self.outcome.root_bounds.is_none() {
+            if self.outcome.root_bounds.is_none() || TURNS {
                 self.stage = Stage::Root;
-                for (side, cube) in root.cubes.into_iter().enumerate() {
-                    self.lookups[side] = search.table.index(cube, side);
-                    search.table.prefetch(self.lookups[side].0);
+                let first = [(0, root.grips[0])].into_iter();
+                let sides = first.chain((0..search.n_grips).map(|grip| (1, grip)));
+                for (lookup, (side, grip)) in self.lookups.iter_mut().zip(sides) {
+                    *lookup = search.table.index::<TURNS>(root.cubes[side], side, grip);
+                    search.table.prefetch(lookup.0);
                 }
-                self.outcome.stats.lookups += 2;
+                self.outcome.stats.lookups += 1 + u64::from(search.n_grips);
                 return Some(Visit::Pending);
             }
         }
-        let looked_up = || [0, 1].map(|side| search.table.value(self.lookups[side]));
-        let bounds = self.outcome.root_bounds.unwrap_or_else(looked_up);
+        let bounds = if self.stage == Stage::Root {
+            let mut bounds = [search.table.value(self.lookups[0]), u8::MAX];
+            let mut ends = 0;
+            for grip in 0..search.n_grips {
+                let bound = search.table.value(self.lookups[1 + usize::from(grip)]);
+                ends |= u32::from(bound <= root.remaining) << grip;
+                bounds[1] = bounds[1].min(bound);
+            }
+            root.end_in(ends);
+            bounds
+        } else {
+            self.outcome.root_bounds.unwrap_or_default()
+        };
         self.outcome.root_bounds = Some(bounds);
         self.stage = Stage::Open;
         if bounds[0].max(bounds[1]) > root.remaining || root.cubes[0].is_solved() {
             return Some(Visit::Done);
         }
         root.bounds = bounds;
-        root.enter(search, once);
+        root.enter::<TURNS>(search, once);
         None
     }
 
@@ -321,9 +406,10 @@ impl Lane {
             .after(node.states[side]);
         let moves = &moves[usize::from(node.next)..usize::from(node.end)];
         let moves = &moves[..moves.len().min(search.chunk)];
+        let held = (node.cubes[side], node.grip::<TURNS>(side));
         for (&(mv, _), lookup) in moves.iter().zip(&mut self.lookups) {
-            let cube = node.cubes[side].compose(search.sides[side].moved[usize::from(mv)]);
-            *lookup = search.table.index(cube, side);
+            let (cube, grip) = search.sides[side].moved.turn(held, mv);
+            *lookup = search.table.index::<TURNS>(cube, side, grip);
             search.table.prefetch(lookup.0);
         }
         node.first = node.next;
@@ -351,31 +437,68 @@ impl Lane {
         if node.open == 0 {
             return false;
         }
+        if TURNS {
+            self.grips_left = if node.side == 0 {
+                node.ends
+            } else {
+                1 << node.grips[0]
+            };
+            node.other_bounds = [u8::MAX; CHUNK];
+            self.ends[self.depth] = [0; CHUNK];
+        }
+        self.ask_other(search);
+        true
+    }
+
+    /// Look the open children of the chunk up on the other side, in the next
+    /// of `grips_left`.
+    #[inline(always)]
+    fn ask_other(&mut self, search: &Search) {
+        #[expect(clippy::cast_possible_truncation, reason = "at most 32")]
+        if TURNS {
+            self.grip = self.grips_left.trailing_zeros() as GripIndex;
+            self.grips_left &= self.grips_left.wrapping_sub(1);
+        }
+        let node = &self.nodes[self.depth];
         let side = usize::from(node.side);
         let moves = search
             .order(side, self.outcome.once)
             .after(node.states[side]);
+        let Side { moved, other, .. } = &search.sides[side];
         for child in bits(node.open) {
             let (mv, _) = moves[usize::from(node.first) + child];
-            let cube = search.sides[side].other[usize::from(mv)].compose(node.cubes[1 - side]);
-            self.lookups[child] = search.table.index(cube, 1 - side);
+            let at = moved.at(node.grip::<TURNS>(side), mv);
+            let cube = other[at].compose(node.cubes[1 - side]);
+            self.lookups[child] = search.table.index::<TURNS>(cube, 1 - side, self.grip);
             search.table.prefetch(self.lookups[child].0);
         }
         self.outcome.stats.lookups += u64::from(node.open.count_ones());
         self.stage = Stage::Other;
-        true
     }
 
-    /// Read the bounds of the chunk's children on the other side.
+    /// Read the bounds of the chunk's children on the other side. True if they
+    /// are looked up in another grip now.
     #[inline(always)]
-    fn read_other(&mut self, search: &Search) {
+    fn read_other(&mut self, search: &Search) -> bool {
         let node = &mut self.nodes[self.depth];
         for child in bits(node.open) {
-            node.other_bounds[child] = search.table.value(self.lookups[child]);
+            let bound = search.table.value(self.lookups[child]);
+            if TURNS {
+                let can_end = u32::from(bound < node.remaining);
+                self.ends[self.depth][child] |= can_end << self.grip;
+                node.other_bounds[child] = node.other_bounds[child].min(bound);
+            } else {
+                node.other_bounds[child] = bound;
+            }
+        }
+        if TURNS && self.grips_left != 0 {
+            self.ask_other(search);
+            return true;
         }
         let bounds = node.other_bounds;
         node.keep(search, self.outcome.once, node.open, &bounds);
         self.stage = Stage::Open;
+        false
     }
 
     /// Go into the next open child of the path and look its first chunk up,
@@ -405,14 +528,25 @@ impl Lane {
                 .order(side, self.outcome.once)
                 .after(node.states[side]);
             let (mv, state) = moves[usize::from(node.first) + i];
-            child.cubes = search.turn(node.cubes, side, mv);
+            let turns = &search.sides[side].moved;
+            let at = turns.at(node.grip::<TURNS>(side), mv);
+            child.cubes = search.turn(node.cubes, side, at);
+            if TURNS {
+                child.grips = node.grips;
+                child.grips[side] = turns.grips[at];
+                child.end_in(if side == 1 {
+                    1 << child.grips[1]
+                } else {
+                    self.ends[self.depth][i]
+                });
+            }
             child.states = node.states;
             child.states[side] = state;
             child.bounds[side] = node.moved_bounds[i];
             child.bounds[1 - side] = node.other_bounds[i];
             child.remaining = node.remaining - 1;
             (child.mv_side, child.mv) = (node.side, mv);
-            if child.bounds == [0; 2] && child.cubes[0].is_solved() {
+            if child.is_solved::<TURNS>() {
                 if child.remaining > 0 {
                     continue;
                 }
@@ -420,7 +554,7 @@ impl Lane {
                 return Visit::Found;
             }
             if child.remaining > 0 {
-                child.enter(search, self.outcome.once);
+                child.enter::<TURNS>(search, self.outcome.once);
                 self.depth += 1;
             }
         }

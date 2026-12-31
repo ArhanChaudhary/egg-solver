@@ -236,7 +236,7 @@ mod tests {
 
     fn states(set: &[&str]) -> Vec<CubieCube> {
         set.iter()
-            .map(|g| Word::parse(g).unwrap().cube)
+            .map(|g| Word::parse(g).unwrap().effect.cube)
             .collect()
     }
 

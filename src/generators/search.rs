@@ -1,14 +1,15 @@
 //! The search for shortest solutions with generators: IDA* from both ends of
 //! the solution, bounded by a table (`table`), on the threads of `pool`.
 
+use super::effect::Effect;
 use super::lane::{Lane, CHUNK, MAX_JOB_LEN};
-use super::order::{Order, Side, START};
+use super::order::{GripIndex, Order, Side, START};
 use super::set::{GeneratorSet, MoveIndex};
 use super::table::Table;
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
 use crate::parallel::{on_threads, WorkerPanicked};
-use crate::pool::{Output, Rules, Shared, Source};
+use crate::pool::{self, Output, Rules, Shared, Source};
 use crate::simd::Cube;
 use crate::solutions::{Notation, Options, Solutions};
 use crate::solver::Stats;
@@ -41,6 +42,8 @@ pub struct Search<'a> {
     /// The moves of the longest jobs of a search for one solution and for all.
     max_job_lens: [usize; 2],
     max_bound: u8,
+    /// The number of `GeneratorSet::grips`.
+    pub(super) n_grips: GripIndex,
     notation: Sequences,
 }
 
@@ -69,6 +72,7 @@ impl<'a> Search<'a> {
             max_job_lens: [&sides[0].order, &all_paths[0]].map(max_job_len),
             all_paths,
             max_bound: table.max_value(),
+            n_grips: GripIndex::try_from(set.grips().len()).unwrap_or(GripIndex::MAX),
             notation: Sequences::new(set),
             table,
             sides,
@@ -91,12 +95,13 @@ impl<'a> Search<'a> {
         self.max_job_lens[usize::from(!once)]
     }
 
-    /// A cube and its inverse, after move `mv` on `side`.
+    /// A cube and its inverse, after a move on `side` (of number `at`, by
+    /// `Moves::at`).
     #[inline(always)]
-    pub(super) fn turn(&self, cubes: [Cube; 2], side: usize, mv: MoveIndex) -> [Cube; 2] {
+    pub(super) fn turn(&self, cubes: [Cube; 2], side: usize, at: usize) -> [Cube; 2] {
         let Side { moved, other, .. } = &self.sides[side];
-        let turned = cubes[side].compose(moved[usize::from(mv)]);
-        let opposite = other[usize::from(mv)].compose(cubes[1 - side]);
+        let turned = cubes[side].compose(moved.cubes[at]);
+        let opposite = other[at].compose(cubes[1 - side]);
         if side == 0 {
             [turned, opposite]
         } else {
@@ -167,7 +172,26 @@ impl<'a> Search<'a> {
         stop: &AtomicBool,
         with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
     ) -> Result<(), WorkerPanicked> {
-        let shared = Shared::<Lane>::new(max_active, threads);
+        if self.n_grips > 1 {
+            self.run_on::<Lane<true>>(cubes, threads, lanes, max_active, stop, with_output)
+        } else {
+            self.run_on::<Lane<false>>(cubes, threads, lanes, max_active, stop, with_output)
+        }
+    }
+
+    fn run_on<L>(
+        &self,
+        cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
+        threads: usize,
+        lanes: usize,
+        max_active: usize,
+        stop: &AtomicBool,
+        with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
+    ) -> Result<(), WorkerPanicked>
+    where
+        L: for<'r> pool::Lane<Rules<'r> = Search<'r>, Notation = Sequences, Move = MoveIndex>,
+    {
+        let shared = Shared::<L>::new(max_active, threads);
         let next = AtomicUsize::new(0);
         let source = Source { cubes, next: &next };
         on_threads(threads, |_| {
@@ -200,11 +224,13 @@ impl Rules for Search<'_> {
     }
 
     fn has_solution(&self, cube: Cube) -> bool {
-        self.table.set().group().contains(&cube.to_cubie())
+        self.table.set().solvable().contains(&cube.to_cubie())
     }
 
     fn bounds(&self, sides: [Cube; 2]) -> [u8; 2] {
-        [0, 1].map(|side| self.table.bound(sides[side], side))
+        // (The solution can end in any grip.)
+        let last = (0..self.n_grips).map(|grip| self.table.bound(sides[1], 1, grip));
+        [self.table.bound(sides[0], 0, 0), last.min().unwrap_or(0)]
     }
 
     fn max_bound(&self) -> u8 {
@@ -234,7 +260,7 @@ impl Rules for Search<'_> {
 #[derive(Clone)]
 pub struct Sequences {
     /// What each move does, and in HTM its generator.
-    moves: Arc<[(CubieCube, Option<usize>)]>,
+    moves: Arc<[(Effect, Option<usize>)]>,
 }
 
 impl Sequences {
@@ -243,7 +269,7 @@ impl Sequences {
         let moves = set.moves().iter();
         Sequences {
             moves: moves
-                .map(|mv| (mv.cube, any_repeat.then_some(mv.generator)))
+                .map(|mv| (set.effect(mv), any_repeat.then_some(mv.generator)))
                 .collect(),
         }
     }
@@ -262,16 +288,19 @@ impl Notation for Sequences {
 
     /// (`Search::solve_all` says which ones are solutions.)
     fn canonical(&self, raw: &[MoveIndex]) -> Option<Vec<MoveIndex>> {
-        let mut positions = vec![CubieCube::SOLVED];
-        let mut last = None;
-        for &mv in raw {
-            let (cube, generator) = self.moves.get(usize::from(mv))?;
-            let position = positions.last()?.compose(cube);
-            if generator.is_some() && *generator == last || positions.contains(&position) {
+        // (What the moves from each position on do is that position undone, as
+        // it is held.)
+        let mut rest = Effect::NONE;
+        let mut positions = vec![rest.cube];
+        let mut next = None;
+        for &mv in raw.iter().rev() {
+            let (effect, generator) = self.moves.get(usize::from(mv))?;
+            rest = effect.then(&rest);
+            if generator.is_some() && *generator == next || positions.contains(&rest.cube) {
                 return None;
             }
-            positions.push(position);
-            last = *generator;
+            positions.push(rest.cube);
+            next = *generator;
         }
         Some(raw.to_vec())
     }
@@ -289,6 +318,7 @@ impl Notation for Sequences {
 mod tests {
     use super::*;
     use crate::cubie::Rng;
+    use crate::generators::word::Word;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
@@ -315,10 +345,12 @@ mod tests {
         let mut distances = HashMap::from([(CubieCube::SOLVED, 0)]);
         let mut last = vec![CubieCube::SOLVED];
         for distance in 1..=length {
-            let undo: Vec<_> = set.moves().iter().map(|mv| mv.cube.inverse()).collect();
+            let undo: Vec<_> = (set.moves().iter())
+                .map(|mv| set.effect(mv).inverse())
+                .collect();
             let next = last
                 .iter()
-                .flat_map(|cube| undo.iter().map(|mv| cube.compose(mv)));
+                .flat_map(|cube| undo.iter().map(|mv| mv.on(cube)));
             let next: HashSet<_> = next.filter(|cube| !distances.contains_key(cube)).collect();
             distances.extend(next.iter().map(|cube| (*cube, distance)));
             last = next.into_iter().collect();
@@ -347,6 +379,13 @@ mod tests {
             ("U, D, R, L, F, B", Metric::Qtm, 1, 5),
             (MANY, Metric::Qtm, 1, 4),
             (MANY, Metric::Cw, 1, 4),
+            ("R, U, M", Metric::Qtm, 1, 8),
+            ("R, U, M", Metric::Cw, 1, 11),
+            ("R, U, r", Metric::Htm, 1, 6),
+            ("r, u", Metric::Qtm, 1, 9),
+            ("R, r2 U', M2", Metric::Htm, 1, 5),
+            ("U, D, R, L, F, B, M, E, S", Metric::Htm, 1, 4),
+            ("U, D, R, L, F, B, M, E", Metric::Qtm, 1, 4),
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
@@ -365,6 +404,8 @@ mod tests {
                     let solution = solution.unwrap();
                     let end = cube.apply_moves(&set.face_turns(&solution));
                     assert_eq!(end, Some(CubieCube::SOLVED));
+                    let written = Word::parse(&set.write(&solution)).unwrap().effect;
+                    assert_eq!(written.on(cube), CubieCube::SOLVED);
                     assert_eq!(solution.len(), *distance, "{text} {metric:?}");
                 }
             }
@@ -383,6 +424,11 @@ mod tests {
             ("R U R' U', F, D2", Metric::Htm, 1, 4),
             (MANY, Metric::Qtm, 1, 3),
             (MANY, Metric::Cw, 1, 3),
+            ("R, U, M", Metric::Qtm, 1, 6),
+            ("R, U, M", Metric::Cw, 1, 8),
+            ("R, U, r", Metric::Htm, 1, 4),
+            ("r, u", Metric::Qtm, 1, 6),
+            ("U, D, R, L, F, B, M, E, S", Metric::Htm, 1, 3),
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let table = Table::generate(&set, 0, base, 4, |_| {}).unwrap();
@@ -399,10 +445,9 @@ mod tests {
                         let Some(path) = search.notation.canonical(&path) else {
                             continue;
                         };
-                        let does = |cube: CubieCube, mv: &MoveIndex| {
-                            cube.compose(&set.moves()[usize::from(*mv)].cube)
-                        };
-                        let cube = path.iter().fold(CubieCube::SOLVED, does).inverse();
+                        let effects = path.iter().map(|mv| search.notation.moves[*mv as usize].0);
+                        let effect = effects.fold(Effect::NONE, |done, mv| done.then(&mv));
+                        let cube = effect.cube.inverse();
                         all.entry(cube).or_default().push(path.clone());
                         next.push((path, cube));
                     }
@@ -451,9 +496,7 @@ mod tests {
             assert_eq!(found.len(), 1);
             found.remove(0)
         };
-        let near = (0..5).fold(CubieCube::SOLVED, |cube, _| {
-            cube.compose(&set.moves()[0].cube)
-        });
+        let near = (0..5).fold(CubieCube::SOLVED, |cube, _| set.moves()[0].effect.on(&cube));
         let short = list(near, &Options::max_length(1));
         assert!(short.solutions.is_empty() && short.optimal.is_none() && short.stopped.is_none());
         assert_eq!(list(near, &Options::max_length(5)).optimal, Some(5));
@@ -500,7 +543,7 @@ mod tests {
         let cubes = [
             CubieCube::random(&mut Rng(1)),
             CubieCube::SOLVED,
-            set.moves()[0].cube.inverse(),
+            set.moves()[0].effect.cube.inverse(),
         ];
         let solutions = solve(&search, &cubes, 2, 2);
         assert_eq!(solutions, [None, Some(vec![]), Some(vec![0])]);
