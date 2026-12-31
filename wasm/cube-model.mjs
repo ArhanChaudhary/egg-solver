@@ -13,8 +13,8 @@
 // Moves: U R F D L B turn that face a quarter turn clockwise as seen from
 // outside, X' anticlockwise, X2 half; X3 and X1 are accepted as X' and X,
 // as in egg-solver's parser. So are wide moves (r or Rw: a face with the
-// slice next to it) and slices (M E S, which turn as L D F do); these take
-// the centres along.
+// slice next to it), slices (M E S, which turn as L D F do) and rotations of
+// the whole cube (x y z, as R U F); these take the centres along.
 
 export const FACES = ['U', 'R', 'F', 'D', 'L', 'B'];
 export const SOLVED = FACES.map((f) => f.repeat(9)).join('');
@@ -52,13 +52,14 @@ const where = new Map(STICKERS.map((s, i) => [`${s.position}|${s.normal}`, i]));
 /** A quarter turn clockwise about the outward `axis` (seen from outside). */
 const turn = (axis, v) => add(scale(axis, dot(axis, v)), scale(cross(axis, v), -1));
 
-// The layers: the six faces, then those of the wide moves and the slices.
-// Each has a face that it turns with, and which cubies (by how far out they
-// are towards that face) it takes along.
+// The layers: the six faces, then those of the wide moves, the slices and the
+// whole cube. Each has a face that it turns with, and which cubies (by how far
+// out they are towards that face) it takes along.
 export const LAYERS = [
   ...FACES.map((name, face) => ({ name, face, takes: [1] })),
   ...FACES.map((name, face) => ({ name: name.toLowerCase(), face, takes: [0, 1] })),
   ...[['M', 'L'], ['E', 'D'], ['S', 'F']].map(([name, face]) => ({ name, face: FACES.indexOf(face), takes: [0] })),
+  ...[['x', 'R'], ['y', 'U'], ['z', 'F']].map(([name, face]) => ({ name, face: FACES.indexOf(face), takes: [-1, 0, 1] })),
 ];
 
 /**

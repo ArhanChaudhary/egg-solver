@@ -1,7 +1,7 @@
 // The cube to solve, on the demo page: an unfolded net of its 54 stickers
 // and the six colours to paint them with (pick a colour, then click or drag
 // over stickers). The centres cannot be painted: they say which face is which.
-// (A scramble with slices or wide moves leaves them elsewhere.)
+// (A scramble with slices, wide moves or rotations leaves them elsewhere.)
 // Sticker order and moves: cube-model.mjs.
 
 import { FACES, SOLVED, checkStickers } from './cube-model.mjs';

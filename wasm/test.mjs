@@ -120,8 +120,8 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     if (!model.isSolved(model.applyMoves(stickers, model.parseMoves(solution)))) fail(`${name}: model: ${solution} does not solve ${text}`);
     if (model.checkStickers([...stickers])) fail(`${name}: model rejects ${text}`);
   }
-  // Slices and wide moves, which turn the centres too.
-  for (const [text, length] of [["M E2 r U'", 6], ["Rw U r'", 3], ["M' U M", 5], ['l2 S d', 4], ["b f2 Lw u' E", 5]]) {
+  // Slices, wide moves and rotations, which turn the centres too.
+  for (const [text, length] of [["M E2 r U'", 6], ["Rw U r'", 3], ["M' U M", 5], ['l2 S d', 4], ["b f2 Lw u' E", 5], ["x y2 z'", 0], ["R x U y'", 2], ["z2 r D x'", 2]]) {
     const stickers = model.applyMoves(model.SOLVED, model.parseMoves(text));
     for (const cube of [text, stickers]) {
       const found = solver.solve(cube);
@@ -130,6 +130,7 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     }
   }
   if (!model.isSolved(model.applyMoves(model.SOLVED, model.parseMoves("r L'")))) fail('model: r L\' is a turn of the whole cube');
+  if (model.applyMoves(model.SOLVED, model.parseMoves("r L' x'")) !== model.SOLVED) fail('model: r L\' is x');
   // (Random states are too deep for h0 here: the model only checks that they are cubes.)
   for (const text of solver.randomCubes(7, 20)) {
     if (model.checkStickers([...text])) fail(`${name}: model rejects the random cube ${text}`);

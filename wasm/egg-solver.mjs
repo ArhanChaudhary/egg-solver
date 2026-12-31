@@ -494,8 +494,8 @@ export class EggSolver {
 
   /**
    * Solve one cube: a scramble ("R U2 F' ...", also with the wide moves r or
-   * Rw and the slices M E S) or a facelet string (54 stickers in the order
-   * U R F D L B, any six symbols). All lanes of all
+   * Rw, the slices M E S and the rotations x y z) or a facelet string (54
+   * stickers in the order U R F D L B, any six symbols). All lanes of all
    * threads work on it. `metric`: 'htm' (any face turn is one move), 'qtm'
    * (a half turn is two), 'atm' (turns of two opposite faces together are
    * one), 'stm' (turns of slices are moves too) or 'cw' (clockwise quarter
