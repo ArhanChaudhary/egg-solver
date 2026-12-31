@@ -1,0 +1,322 @@
+//! One cube with all threads: the scramble on the command line, or those typed
+//! at a prompt.
+
+use crate::engine::{with_engine, Engine, Run, Solution};
+use crate::interrupt::{catch_interrupt, final_status, release_interrupt, INTERRUPTED};
+use crate::listing::{check_listing, god, Listing};
+use crate::{length_text, print_json, Args};
+use anyhow::Context as _;
+use egg_solver::cli::BadInput;
+use egg_solver::cubie::CubieCube;
+use egg_solver::generators::search::MAX_LENGTH;
+use egg_solver::generators::set::GeneratorSet;
+use egg_solver::metric::Metric;
+use egg_solver::solutions::Options;
+use egg_solver::solver::Stats;
+use egg_solver::tables::file::TuneMode;
+use std::io::BufRead;
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
+
+/// The one scramble on stdin (blank lines skipped).
+pub fn only_line() -> anyhow::Result<String> {
+    let mut scramble = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.context("cannot read stdin")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if scramble.is_some() {
+            let message = "--fast is for exactly one scramble: leave it out for more";
+            return Err(BadInput(message.into()).into());
+        }
+        scramble = Some(line);
+    }
+    scramble.ok_or_else(|| BadInput("no scramble on stdin".into()).into())
+}
+
+/// What was found for one cube.
+enum Found {
+    Solution(Solution),
+    List(Listing),
+}
+
+/// `Found` in the JSON object of one cube.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum FoundReport {
+    Solution {
+        solution: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turns: Option<String>,
+        /// In the metric of the search.
+        length: usize,
+        metric: Metric,
+    },
+    List(Listing),
+}
+
+impl Found {
+    /// Fails unless every solution solves the cube.
+    fn check(&self) -> anyhow::Result<()> {
+        match self {
+            Found::Solution(solution) => anyhow::ensure!(
+                solution.ok,
+                "BAD: {} does not solve the scramble",
+                solution.moves
+            ),
+            Found::List(list) => anyhow::ensure!(
+                list.solutions.iter().all(|solution| solution.ok),
+                "BAD: a listed solution does not solve the scramble"
+            ),
+        }
+        Ok(())
+    }
+
+    fn report(self, metric: Metric) -> FoundReport {
+        match self {
+            Found::Solution(solution) => FoundReport::Solution {
+                solution: solution.moves,
+                turns: solution.turns,
+                length: solution.length,
+                metric,
+            },
+            Found::List(list) => FoundReport::List(list),
+        }
+    }
+
+    /// Print the text lines (`OUTPUT_HELP`).
+    fn print(&self, metric: Metric, max_solutions: usize) {
+        match self {
+            Found::Solution(solution) => {
+                println!("solution {}", solution.moves);
+                if let Some(turns) = &solution.turns {
+                    println!("turns    {turns}");
+                }
+                let length = length_text(metric, solution.length);
+                let note = match (metric, &solution.turns) {
+                    (Metric::Htm, _) => String::new(),
+                    (Metric::Cw, Some(_)) => "clockwise-turn metric; ".to_string(),
+                    _ => format!("{}; ", metric.long_name()),
+                };
+                println!("length   {length} ({note}optimal, verified)");
+            }
+            Found::List(list) => list.print(max_solutions),
+        }
+    }
+}
+
+/// The JSON object of one cube.
+#[derive(serde::Serialize)]
+struct OneReport<'a> {
+    /// (None: for a small group of generators.)
+    table: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generators: Option<String>,
+    threads: usize,
+    lanes: usize,
+    scramble: &'a str,
+    #[serde(flatten)]
+    found: FoundReport,
+    nodes: u64,
+    lookups: u64,
+    seconds: f64,
+    ms: f64,
+    nodes_per_second: f64,
+}
+
+/// Cubes solved one at a time, with all threads on each.
+struct OneCube<'a> {
+    args: &'a Args,
+    set: Option<&'a GeneratorSet>,
+    table: Option<&'a str>,
+    engine: &'a dyn Engine,
+    lanes: usize,
+    listing: Option<&'a Options<'a>>,
+}
+
+impl OneCube<'_> {
+    /// Solve `cube`, of `scramble`, or with `listing` list every solution
+    /// within those limits, and print that. Before it, `warmup` is solved.
+    #[expect(clippy::cast_precision_loss, reason = "statistics")]
+    fn run(
+        &self,
+        scramble: &str,
+        cube: CubieCube,
+        warmup: Option<CubieCube>,
+    ) -> anyhow::Result<()> {
+        let (args, threads) = (self.args, self.args.threads);
+        let metric = args.metric.metric;
+        let god = god(metric, self.set);
+        let cubes: Vec<CubieCube> = warmup.into_iter().chain([cube]).collect();
+        let last = cubes.len() - 1;
+        // (`found`: None for a cube without a solution.)
+        let result = Mutex::new(None);
+        let keep = |i: usize, found: Option<Found>, stats: Stats, seconds: f64| {
+            if i == last {
+                *result.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((found, stats, seconds));
+            }
+        };
+        let run = Run {
+            threads,
+            lanes: self.lanes,
+            max_active: 1,
+        };
+        if let Some(options) = self.listing {
+            let done = |i: usize, list: Listing, stats: Stats, seconds: f64| {
+                let found = (!list.unsolved(god)).then_some(Found::List(list));
+                keep(i, found, stats, seconds);
+            };
+            log::info!("listing, {metric}, {options:?}");
+            self.engine.list(&cubes, run, options, &done)?;
+        } else {
+            let done = |i: usize, solution: Option<Solution>, stats: Stats, seconds: f64| {
+                keep(i, solution.map(Found::Solution), stats, seconds);
+            };
+            self.engine.solve(&cubes, run, &done)?;
+        }
+        let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let Some((found, stats, seconds)) = result else {
+            // (Ctrl-C before the scramble's search began, e.g. in the warm-up.)
+            anyhow::ensure!(INTERRUPTED.load(Ordering::SeqCst), "not solved");
+            return Ok(());
+        };
+        let found = found.with_context(|| match god {
+            Some(god) => {
+                format!("no solution within {god} moves ({metric}): is the table damaged?")
+            }
+            None => format!(
+                "no solution within {MAX_LENGTH} moves ({metric}), and searches go no further"
+            ),
+        })?;
+        found.check()?;
+        // Match the precision of the plain-text solve output.
+        let seconds: f64 = format!("{seconds:.6}").parse()?;
+        let ms = seconds * 1000.0;
+        let nodes_per_second = if seconds > 0.0 {
+            stats.nodes as f64 / seconds
+        } else {
+            0.0
+        };
+        if args.json {
+            print_json(&OneReport {
+                table: self.table,
+                generators: self.set.map(GeneratorSet::text),
+                threads,
+                lanes: self.lanes,
+                scramble,
+                found: found.report(metric),
+                nodes: stats.nodes,
+                lookups: stats.lookups,
+                seconds,
+                ms,
+                nodes_per_second,
+            })?;
+        } else {
+            found.print(metric, args.max_solutions);
+            println!(
+                "time     {ms:.3} ms   ({:.1} M nodes, {:.0} M nodes/s)",
+                stats.nodes as f64 / 1e6,
+                nodes_per_second / 1e6
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Solve `scramble` with all threads.
+pub fn run_one(args: &Args, scramble: &str, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let set = args.generators()?;
+    let set = set.as_ref();
+    check_listing(args, set, listing)?;
+    let read = |text: &str| args.read_cube(text, set).map_err(BadInput);
+    let warmup = args
+        .warmup
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
+    let warmup = warmup.map(read).transpose()?;
+    let cube = read(scramble)?;
+    let table = args.table(set)?;
+    let table = table.as_deref();
+    if listing.is_some() {
+        catch_interrupt();
+    }
+    if !args.json {
+        print_setting(args, set, table);
+        println!("scramble {scramble}");
+    }
+    with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
+        let one = OneCube {
+            args,
+            set,
+            table,
+            engine,
+            lanes,
+            listing,
+        };
+        one.run(scramble, cube, warmup)
+    })?;
+    Ok(final_status(false))
+}
+
+/// Print what solves one cube.
+fn print_setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) {
+    println!("table    {}", table.unwrap_or("none"));
+    if let Some(set) = set {
+        println!("generators {}", set.text());
+    }
+    println!("threads  {} (all on this one cube)", args.threads);
+}
+
+/// Ask for scrambles on the terminal, and solve each with all threads.
+pub fn run_prompt(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
+    let set = args.generators()?;
+    let set = set.as_ref();
+    check_listing(args, set, listing)?;
+    let table = args.table(set)?;
+    let table = table.as_deref();
+    if !args.json {
+        print_setting(args, set, table);
+    }
+    with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
+        let one = OneCube {
+            args,
+            set,
+            table,
+            engine,
+            lanes,
+            listing,
+        };
+        eprintln!("Type a scramble, such as R U2 F', and press Enter (Ctrl-D ends).");
+        let mut lines = std::io::stdin().lines();
+        let mut left = args.count.unwrap_or(usize::MAX);
+        while left > 0 {
+            eprint!("> ");
+            let Some(line) = lines.next().transpose().context("cannot read stdin")? else {
+                eprintln!();
+                break;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match args.read_cube(&line, set) {
+                Ok(cube) => {
+                    // (Ctrl-C ends a list, but not the prompt after it.)
+                    if listing.is_some() {
+                        catch_interrupt();
+                    }
+                    one.run(line.trim(), cube, None)?;
+                    release_interrupt();
+                    if !args.json {
+                        println!();
+                    }
+                    left -= 1;
+                }
+                Err(message) => eprintln!("{message}"),
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    })
+}
