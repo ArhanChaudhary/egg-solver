@@ -81,14 +81,14 @@ impl Common {
 pub struct MetricArgs {
     /// The metric of the search: `htm` (any face turn is one move), `qtm`
     /// (quarter-turn metric: a half turn is two moves), `atm` (axial-turn
-    /// metric: turns of two opposite faces together are one move) or `cw`
-    /// (clockwise quarter turns are the only moves). A CW search can use any
-    /// table (a CW one bounds it best), a QTM search any but a CW one, an
-    /// HTM search an HTM or ATM one, an ATM search only an ATM one (`gen
-    /// --metric ...`).
+    /// metric: turns of two opposite faces together are one move), `stm`
+    /// (slice-turn metric: any turn of a face or of a slice is one move) or
+    /// `cw` (clockwise quarter turns are the only moves). A search can use a
+    /// table of its own metric (which bounds it best) and those of the ones
+    /// before it in this order: ATM, STM, HTM, QTM, CW (`gen --metric ...`).
     #[arg(
         long,
-        value_name = "htm|qtm|atm|cw",
+        value_name = "htm|qtm|atm|stm|cw",
         default_value = "htm",
         display_order = 80
     )]

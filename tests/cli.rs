@@ -1116,6 +1116,68 @@ fn atm_metric() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// `--metric stm`: `gen` makes an STM table, `solve` solves in STM on it and on
+/// an ATM one with slices written as such (as many moves as the length), also
+/// their face turns in JSON, lists solutions, and refuses an HTM table; an HTM
+/// solve takes the STM table, but not the dense one.
+#[test]
+fn stm_metric() {
+    let stm = Metric::Stm;
+    let table = metric_table(stm, "h48-stm", &["--codes", "min"]);
+    let dense = scratch_file("h0-stm-dense");
+    let args = ["0", "auto", &dense, "-t", "4", "--metric", "stm"];
+    ok(&run(GEN, &args, ""));
+    let checked = ok(&run(GEN, &["check", &dense], ""));
+    assert!(checked.contains(" stm dense\n"), "{checked}");
+    let cubes = "M\nR L' U\nM U R2 E F\n";
+    let solutions = ["M' (1s)", "U' M' (2s)", "F' E' R2 U' M' (5s)"];
+    for table in [&table, &dense] {
+        for concurrency in ["0", "1"] {
+            check_solutions(stm, table, concurrency, cubes, &solutions);
+        }
+    }
+    // The solutions solve the scrambles as they are written.
+    let output = ok(&solve_in(stm, &dense, &[], SCRAMBLES));
+    let lengths = lengths_of(&output);
+    for line in output.lines().filter(|line| line.starts_with("solved ")) {
+        let words: Vec<&str> = line.split(' ').collect();
+        let index: usize = words[1].parse().unwrap();
+        let moves = &words[5..words.len() - 1];
+        assert_eq!(moves.len(), lengths[index], "{line}");
+        let mut scrambles = SCRAMBLES.lines().filter(|line| !line.is_empty());
+        let scramble = scrambles.nth(index).unwrap();
+        let cube = egg_solver::cubie::parse_cube(&format!("{scramble} {}", moves.join(" ")));
+        assert_eq!(
+            cube.unwrap(),
+            egg_solver::cubie::CubieCube::SOLVED,
+            "{line}"
+        );
+    }
+    // JSON, --fast, lists.
+    let output = ok(&solve_in(stm, &table, &["--fast", "M2 U"], ""));
+    let turns = "\nsolution U' M2\nturns    U' R2 L2\nlength   2s (slice-turn metric; ";
+    assert!(output.contains(turns), "{output}");
+    let report = json(&solve_in(stm, &table, &["--fast", "--json", "M"], ""));
+    assert_eq!(report["metric"], "stm");
+    assert_eq!(
+        (&report["solution"], &report["turns"]),
+        (&"M'".into(), &"R' L".into())
+    );
+    let out = solve_in(stm, &dense, &["--max-length", "2"], "M2 E2\n");
+    let (list, total) = parse_lists(&ok(&out), 1);
+    assert_eq!(list[0].head[2..5], ["2", "2", "2"]);
+    assert!(total.ends_with(" metric stm"), "{total}");
+    // Tables of other metrics.
+    check_refused(&solve_in(stm, h0(), &[], cubes), "use --metric htm");
+    assert_eq!(
+        lengths_of(&ok(&solve_in(Metric::Htm, &table, &[], SCRAMBLES))),
+        lengths_of(&ok(&solve_in(Metric::Htm, h0(), &[], SCRAMBLES)))
+    );
+    for metric in [Metric::Htm, Metric::Atm] {
+        check_refused(&solve_in(metric, &dense, &[], cubes), "use --metric stm");
+    }
+}
+
 /// `--metric cw`: `gen` makes a CW table (also of a base above 12), `solve`
 /// solves with clockwise quarter turns on it and on an HTM table, with the
 /// lengths marked (`(Nc)`, `metric cw`), lists solutions, and refuses the CW

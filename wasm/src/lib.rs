@@ -34,7 +34,7 @@
     )
 )]
 
-use egg_solver::cubie::{format_moves, CubeInputError, CubieCube, Rng};
+use egg_solver::cubie::{CubeInputError, CubieCube, Rng};
 use egg_solver::gen::progress::{Overall, Shares};
 use egg_solver::lanes::share::{all_solutions, Pool, SEARCH_PROGRESS};
 use egg_solver::metric::Metric;
@@ -214,7 +214,7 @@ fn result_json(
 ) -> String {
     format!(
         r#"{{"index":{index},"moves":"{}","length":{},"metric":"{metric}","nodes":{},"lookups":{},"seconds":{seconds:.6}}}"#,
-        format_moves(solution),
+        metric.text(solution),
         metric.length(solution),
         stats.nodes,
         stats.lookups
@@ -666,7 +666,7 @@ fn solutions_json(
     let solutions = list.solutions.iter().map(|solution| {
         format!(
             r#"{{"moves":"{}","length":{}}}"#,
-            format_moves(solution),
+            metric.text(solution),
             metric.length(solution)
         )
     });

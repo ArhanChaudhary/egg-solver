@@ -11,13 +11,14 @@
 //!     them for h0 too, a check of one generator against the other).
 //!     `--metric qtm` makes a quarter-turn-metric table (for `solve
 //!     --metric qtm`; its trailer's layout is `h48-qtm`), `--metric atm` an
-//!     axial-turn-metric one (`h48-atm-dense-halves`, for ATM solves alone; with
-//!     `--codes min` `h48-atm`, by the generators of the others) and
+//!     axial-turn-metric one (`h48-atm-dense-halves`, for ATM and STM solves alone; with
+//!     `--codes min` `h48-atm`, by the generators of the others), `--metric
+//!     stm` a slice-turn-metric one (`h48-stm-dense-halves` or `h48-stm`) and
 //!     `--metric cw` one for clockwise turns only (`h48-cw`, by depth-first
 //!     passes for every k). (`gen generate ...` is the same.)
 //!     `--generators LIST` makes a table for `solve --generators`
 //!     (`generators::table`, a layout of its own).
-//! gen stamp <path> <k> <base> [--metric qtm|atm|cw]
+//! gen stamp <path> <k> <base> [--metric qtm|atm|stm|cw]
 //!     Add a trailer to a table file made before trailers (in place: the
 //!     trailer goes after the data, which is never written).
 //! gen check <path> [--json]
@@ -92,7 +93,7 @@ enum Command {
         base: u8,
         /// The metric of its distances (what `gen --metric` was when it was
         /// made).
-        #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm")]
+        #[arg(long, value_name = "htm|qtm|atm|stm|cw", default_value = "htm")]
         metric: Metric,
     },
     /// Recompute a table's distribution and checksum and compare them with
@@ -141,11 +142,12 @@ struct GenerateArgs {
     /// The metric of the distances: `htm` (any face turn is one move),
     /// `qtm` (the quarter-turn metric: a half turn is two moves) for `solve
     /// --metric qtm`, `atm` (the axial-turn metric: turns of two opposite
-    /// faces together are one move) for `solve --metric atm`, or `cw`
-    /// (clockwise quarter turns are the only moves) for `solve --metric cw`.
+    /// faces together are one move) for `solve --metric atm`, `stm` (the
+    /// slice-turn metric: any turn of a face or slice is one move) for `solve
+    /// --metric stm`, or `cw` (clockwise quarter turns are the only moves) for `solve --metric cw`.
     // (A field, not `cli::MetricArgs` flattened: clap's optional flattened
     // `GenerateArgs` would not see its arguments.)
-    #[arg(long, value_name = "htm|qtm|atm|cw", default_value = "htm")]
+    #[arg(long, value_name = "htm|qtm|atm|stm|cw", default_value = "htm")]
     metric: Metric,
     /// Make a table for `solve --generators`, of the number of moves with
     /// generators of your own: move sequences separated by commas, such as
@@ -157,9 +159,9 @@ struct GenerateArgs {
     /// many times less as the set has symmetries (48 with all faces alike).
     #[arg(long, value_name = "LIST")]
     generators: Option<String>,
-    /// The table's layout: `dense` (only with `--metric atm`, up to h10), a
-    /// stronger table of the same size, but for `solve --metric atm` alone,
-    /// or `min`, which other searches, `derive` and `compare` can read too.
+    /// The table's layout: `dense` (only with `--metric atm` and `stm`, up to
+    /// h10), a stronger table of the same size, but for `solve` with these two
+    /// metrics alone, or `min`, which other searches, `derive` and `compare` can read too.
     /// `auto`: `dense` wherever there is one.
     #[arg(long, value_name = "auto|dense|min", default_value = "auto", value_parser = parse_codes)]
     codes: ChosenCodes,

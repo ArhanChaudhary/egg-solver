@@ -111,7 +111,7 @@ fn solve_all_pinned(
 #[derive(Default, serde::Serialize)]
 struct Solution {
     moves: String,
-    /// The face turns that the moves are, if those are generators.
+    /// The face turns that the moves are, if those are generators or slices.
     #[serde(skip_serializing_if = "Option::is_none")]
     turns: Option<String>,
     /// In the metric of the search.
@@ -160,10 +160,11 @@ struct FaceTurns<'a>(Solver<'a>);
 
 impl FaceTurns<'_> {
     fn solution(&self, cube: Option<&CubieCube>, moves: &[u8]) -> Solution {
+        let metric = self.0.metric();
         Solution {
-            moves: format_moves(moves),
-            turns: None,
-            length: self.0.metric().length(moves),
+            moves: metric.text(moves),
+            turns: (metric == Metric::Stm).then(|| format_moves(moves)),
+            length: metric.length(moves),
             ok: solves(cube, moves),
         }
     }
@@ -353,7 +354,8 @@ fn with_engine<T>(
 /// Solve Rubik's cube scrambles from stdin optimally (fewest moves: any
 /// face turn is one move; with --metric qtm a quarter turn is one and a half
 /// turn two; with --metric atm turns of two opposite faces together are one;
-/// with --metric cw clockwise quarter turns are the only moves).
+/// with --metric stm turns of slices are moves too; with --metric cw clockwise
+/// quarter turns are the only moves).
 #[derive(Parser, Debug)]
 #[command(
     name = "solve",
@@ -502,10 +504,10 @@ Output, one line per cube in completion order, then a summary:
   total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> concurrency <c>
 <seconds> is the cube's time from its start to its solution (with -c 1, its
 latency). Every solution is verified: a wrong one is reported as BAD <index>
-and makes the exit status 1. With --metric qtm, atm or cw, <length> is of that
-metric, each solution is followed by it as (<length>q), (<length>a) or
-(<length>c), and the summary ends with metric qtm, atm or cw. With --json, the
-same as JSON lines (\"length\" in the metric):
+and makes the exit status 1. With --metric qtm, atm, stm or cw, <length> is of
+that metric, each solution is followed by it as (<length>q), (<length>a),
+(<length>s) or (<length>c), and the summary ends with metric qtm, atm, stm or
+cw. With --json, the same as JSON lines (\"length\" in the metric):
   {\"type\":\"solved\",\"index\":..,\"moves\":..,\"length\":..,\"metric\":\"htm\",\"nodes\":..,\"lookups\":..,\"seconds\":..,\"ok\":true}
   {\"type\":\"total\",\"cubes\":..,\"wall\":..,\"wall_per_cube\":..,\"nodes_per_cube\":..,\"threads\":..,\"lanes\":..,\"concurrency\":..,\"metric\":\"htm\"}
 
@@ -516,9 +518,9 @@ With --fast:
   solution <moves>
   length   <n> moves (optimal, verified)
   time     <ms> ms   (<n> M nodes, <rate> M nodes/s)
-(with --metric qtm: length <n>q, atm: <n>a, cw: <n>c; with --json one object: table, threads,
-lanes, scramble, solution, length, metric, nodes, lookups, seconds, ms,
-nodes_per_second).
+(with --metric qtm: length <n>q, atm: <n>a, stm: <n>s, cw: <n>c; with --json one
+object: table, threads, lanes, scramble, solution, length, metric, nodes,
+lookups, seconds, ms, nodes_per_second).
 
 With --all-optimal, --plus K or --max-length N, every distinct solution of
 each cube up to that length (commuting moves in one order, U D not D U; no
@@ -544,6 +546,10 @@ With --json: {\"type\":\"solutions\",\"index\":..,\"count\":..,\"optimal\":..,
 \"ok\":true} (\"stopped\": null, \"time\" or \"cancelled\"). With --fast: optimal,
 listed and (if so) truncated or stopped lines, then the solutions under a
 line per length.
+
+With --metric stm, turns of slices are written M, E and S, and the moves after
+them as the cube is held then: M U for R L' B. JSON and --fast also have the
+face turns, as with --generators.
 
 With --generators, solutions are written in the generators, a count and a
 prime meaning repeats and the inverse: (U L)2' (F R B). JSON also has their
@@ -870,7 +876,7 @@ fn fast_scramble(args: &Args) -> anyhow::Result<String> {
 }
 
 /// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,
-/// `27c` in CW.
+/// `16s` in STM, `27c` in CW.
 fn length_text(metric: Metric, length: usize) -> String {
     match metric {
         Metric::Htm => format!("{length} moves"),
