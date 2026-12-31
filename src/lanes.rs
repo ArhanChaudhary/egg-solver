@@ -1767,7 +1767,7 @@ pub fn run_lanes_atm(
     n_lanes: usize,
     done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
-    run_pool::<crate::atm::lane::Lane>(solver, cubes, next, stop, n_lanes, done);
+    run_pool::<crate::atm::lane::Lane<false>>(solver, cubes, next, stop, n_lanes, done);
 }
 
 /// `run_lanes` for a solver of CW (`crate::cw`): `run_pool`.

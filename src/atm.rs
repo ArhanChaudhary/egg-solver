@@ -74,10 +74,11 @@ fn choose_side(last: [u8; 2], bounds: [u8; 2], remaining: u8) -> (usize, u64) {
     }
 }
 
-/// The move that solves `cube`, if one that is allowed on both sides does.
-fn last_move(cube: Cube, last: [u8; 2]) -> Option<u8> {
+/// The move that solves `cube`, if one that is allowed on both sides does (and
+/// costs one, if `STM`).
+fn last_move<const STM: bool>(cube: Cube, last: [u8; 2]) -> Option<u8> {
     let [normal, inverse] = last.map(|axis| ALLOWED_AFTER[usize::from(axis) & 3]);
-    let mut todo = normal & inverse;
+    let mut todo = normal & inverse & if STM { !moves::DOUBLES } else { ALL_MOVES };
     while todo != 0 {
         let mv = todo.trailing_zeros() as usize;
         todo &= todo - 1;

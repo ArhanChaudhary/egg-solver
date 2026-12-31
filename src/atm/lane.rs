@@ -19,9 +19,16 @@
 //!
 //! A job moves one side only: after a move on it, it has at most 30 moves,
 //! while the other side has at least 36 (`super::choose_side`).
+//!
+//! In STM (`Lane<true>`) a move costs one or two of the moves left
+//! (`moves::slice_cost`), and the moves of an axis are one or two apart
+//! (`moves::NEAR`). So a move of two needs a bound that is one lower, and is
+//! left out as soon as a move next to it has no solution, which most of them
+//! have: moves of one are looked up first.
 
 use super::moves::{
-    premove_inverse, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, N_MOVES, PER_AXIS,
+    premove_inverse, slice_cost, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, NEAR, N_MOVES,
+    PER_AXIS,
 };
 use super::order::{self, State};
 use super::{choose_side, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
@@ -68,6 +75,39 @@ const fn to_fields(moves: u64) -> u64 {
 #[expect(clippy::cast_possible_truncation, reason = "a move")]
 const fn move_of(bit: usize) -> u8 {
     (bit - bit / FIELD) as u8
+}
+
+/// The bit of a move in a word of fields.
+const fn bit_of(mv: u8) -> usize {
+    mv as usize + mv as usize / PER_AXIS
+}
+
+/// The moves that cost two in STM.
+const DOUBLES: u64 = to_fields(moves::DOUBLES);
+
+/// `NEAR`, by the bit of a move in its field. (The last one is of none.)
+static NEAR_BIT: [u64; FIELD] = {
+    let mut near = [0; FIELD];
+    let mut turn = 0;
+    while turn < PER_AXIS {
+        near[turn] = NEAR[turn];
+        turn += 1;
+    }
+    near
+};
+
+/// The moves that have no solution if move `mv` of the same axis, a bit, is at
+/// least `excess` moves further from solved than the moves left at their node,
+/// in STM: a move that is `d` moves from it is at most `d` closer, and needs to
+/// be as much closer as it costs.
+const fn ruled_out(bit: usize, excess: u64) -> u64 {
+    let axis = bit / FIELD * FIELD;
+    let (near, doubles) = (NEAR_BIT[bit % FIELD] << axis, DOUBLES & 0xFFFF << axis);
+    match excess {
+        0 => near & doubles,
+        1 => near | doubles,
+        _ => moves::AXIS_MOVES << axis,
+    }
 }
 
 /// The last step of a node, which looks up moves. (The others look up the
@@ -386,9 +426,11 @@ enum Phase {
 
 /// See the module docs.
 #[repr(C, align(64))]
-pub(crate) struct Lane {
+pub(crate) struct Lane<const STM: bool> {
     /// The moves whose bounds were asked for (0: none).
     asked: u64,
+    /// (STM) The moves next to these.
+    near: u64,
     /// The number of that visit in its round.
     visit: u8,
     depth: usize,
@@ -405,7 +447,7 @@ pub(crate) struct Lane {
     nodes: [Node; MAX_NODES],
 }
 
-impl pool::Lane for Lane {
+impl<const STM: bool> pool::Lane for Lane<STM> {
     type Rules<'a> = Solver<'a>;
     type Notation = Metric;
     type Move = u8;
@@ -424,8 +466,12 @@ impl pool::Lane for Lane {
     }
 
     fn moves_after(_: &Solver, job: &[u8], once: bool, with: impl FnMut(u8)) {
-        let after = |state, &mv: &u8| order::after::<false>(state, mv, once);
+        let after = |state, &mv: &u8| order::after::<STM>(state, mv, once);
         bits(order::allowed(job.iter().fold(NO_AXIS, after))).for_each(with);
+    }
+
+    fn cost(job: &[u8]) -> usize {
+        job.iter().map(|&mv| usize::from(cost::<STM>(mv))).sum()
     }
 
     fn keep(filter: &SymFilter, job: &[u8]) -> bool {
@@ -436,9 +482,10 @@ impl pool::Lane for Lane {
         3
     }
 
-    fn new() -> Lane {
+    fn new() -> Lane<STM> {
         Lane {
             asked: 0,
+            near: 0,
             visit: 0,
             depth: 0,
             open_nodes: 0,
@@ -464,7 +511,8 @@ impl pool::Lane for Lane {
         self.depth = 0;
         self.open_nodes = 0;
         self.nodes[0] = Node::new(cubes);
-        self.nodes[0].remaining = target.saturating_sub(self.prefix.len());
+        let cost: u8 = prefix.iter().map(|&mv| cost::<STM>(mv)).sum();
+        self.nodes[0].remaining = target.saturating_sub(cost);
         self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
         self.phase = Phase::Root;
@@ -576,7 +624,17 @@ impl pool::Lane for Lane {
     }
 }
 
-impl Lane {
+/// What a move costs, in STM if `STM`.
+#[inline(always)]
+fn cost<const STM: bool>(mv: u8) -> u8 {
+    if STM {
+        slice_cost(mv.into())
+    } else {
+        1
+    }
+}
+
+impl<const STM: bool> Lane<STM> {
     /// Look up the job's root, or go on from there. `Some` if the visit, or
     /// the job, ends there.
     #[cold]
@@ -631,7 +689,7 @@ impl Lane {
 
     /// The state after the job's moves.
     fn state(&self) -> State {
-        let after = |state, &mv: &u8| order::after::<false>(state, mv, self.outcome.once);
+        let after = |state, &mv: &u8| order::after::<STM>(state, mv, self.outcome.once);
         self.prefix.moves().iter().fold(NO_AXIS, after)
     }
 
@@ -644,9 +702,23 @@ impl Lane {
         // The axes whose value is at least the moves left, those above them,
         // which are pruned, and those one further, which prune the node.
         let excess = (values | TOPS) - u64::from(node.remaining) * ONES;
-        let fail = whole_axes(excess & TOPS);
-        let prune = whole_axes((excess - ONES) & TOPS);
-        let far = (excess - 2 * ONES) & TOPS;
+        let mut fail = whole_axes(excess & TOPS);
+        let mut prune = whole_axes((excess - ONES) & TOPS);
+        let mut far = (excess - 2 * ONES) & TOPS;
+        // By axis: 1 if its move looked up costs two.
+        let mut twos = 0;
+        let mut asked = self.asked;
+        if STM {
+            // (As `ruled_out`. The moves of a class are next to all others.)
+            let near = self.near;
+            prune = (fail & near & DOUBLES) | (prune & (near | DOUBLES)) | whole_axes(far);
+            fail |= whole_axes((excess + ONES) & TOPS) & DOUBLES;
+            if step == MOVES {
+                twos = (((asked & DOUBLES) + (TOPS - ONES)) & TOPS) >> 15;
+            }
+            far = (excess - 2 * ONES - twos) & TOPS;
+            asked &= node.todo;
+        }
         // (Axes after the first of the last kind do not count.)
         let counted = far ^ far.wrapping_sub(1);
         let kept = if far == 0 { !prune } else { 0 };
@@ -656,7 +728,7 @@ impl Lane {
         // Moves are looked up now, whatever their value. Those of a class are
         // still to look up on the moved side if it passes.
         let moves = if step == MOVES { u64::MAX } else { 0 };
-        let asked = self.asked & counted;
+        let asked = asked & counted;
         let known = asked & (fail | moves);
         self.outcome.stats.nodes += u64::from(known.count_ones());
         let todo = node.todo & !known & kept;
@@ -665,34 +737,35 @@ impl Lane {
         node.values[step] = values;
         node.step = (node.step + u8::from(step != MOVES)) % 4;
         let first_far = far & counted;
-        if (excess - 3 * ONES) & first_far != 0 {
-            let value = values >> (first_far.trailing_zeros() as usize & 0x30) & 0xF;
-            self.prune_path(value);
+        if (excess - 3 * ONES - twos) & first_far != 0 {
+            let axis = first_far.trailing_zeros() as usize & 0x30;
+            self.prune_path((values >> axis & 0xF) - 1 - (twos >> axis & 1));
         }
         todo
     }
 
-    /// Prune the path above the current node, which is at least `value` moves
-    /// from solved: its parent is at least one less, and so on. (As with the
-    /// bounds of children: `super`.)
+    /// Prune the path above the current node, which is at least `bound` moves
+    /// from solved: its parent is at least one less (or two), and so on. (As
+    /// with the bounds of children: `super`.)
     #[cold]
-    fn prune_path(&mut self, value: u64) {
-        let (mut bound, mut mv) = (value, self.nodes[self.depth].mv);
+    fn prune_path(&mut self, bound: u64) {
+        let (mut bound, mut mv) = (bound, self.nodes[self.depth].mv);
         for depth in (0..self.depth).rev() {
             let node = &mut self.nodes[depth];
-            let remaining = u64::from(node.remaining);
-            bound = bound.saturating_sub(1);
-            if bound <= remaining {
+            let cost = u64::from(cost::<STM>(mv));
+            let Some(excess) = bound.checked_sub(node.remaining.into()) else {
                 break;
-            }
-            node.open &= if bound > remaining + 1 {
-                0
-            } else {
-                !(moves::AXIS_MOVES << (FIELD * usize::from(AXIS_OF[usize::from(mv)])))
+            };
+            node.open &= match excess {
+                0 if !STM => break,
+                _ if excess > cost => 0,
+                _ if STM => !ruled_out(bit_of(mv), excess),
+                _ => !(moves::AXIS_MOVES << (FIELD * usize::from(AXIS_OF[usize::from(mv)]))),
             };
             if node.open == 0 {
                 self.open_nodes &= !(1 << depth);
             }
+            bound = bound.saturating_sub(cost);
             mv = node.mv;
         }
     }
@@ -709,14 +782,25 @@ impl Lane {
         // (Bits 0, 16 and 32 to 0, 1 and 2.)
         let set = (axes >> 15).wrapping_mul(1 << 32 | 1 << 17 | 1 << 2) >> 32 & 7;
         let list = AXIS_LISTS[set as usize];
-        // The lowest move of each axis, or its class.
-        let lowest = |axis: usize| (todo >> (FIELD * axis)).trailing_zeros();
+        // The lowest move of each axis, or its class. (In STM of those that
+        // cost one, if there are any.)
+        let mut first = todo;
+        if STM {
+            let singles = todo & !DOUBLES;
+            first = singles | (todo & !whole_axes((singles + (TOPS - ONES)) & TOPS));
+        }
+        let lowest = |axis: usize| (first >> (FIELD * axis)).trailing_zeros();
+        // (On the moved side a turn comes last, on the other one first.)
+        let moves = step == MOVES;
+        if STM {
+            let near = |axis: usize| NEAR_BIT[lowest(axis) as usize % FIELD] << (FIELD * axis);
+            let near = near(0) | near(1) | near(2);
+            self.near = select_unpredictable(moves, near, u64::MAX);
+        }
         let lowest = (lowest(0) | lowest(1) << 8 | lowest(2) << 16) + 0x0020_1000;
         let class = (u32::from(CLASS_TURNS) + 4 * u32::from(node.step)) * 0x0101_0101 + 0x0002_0100;
         let cube = u32::from(CUBES + visit) * 0x0101_0101;
-        // (On the moved side a turn comes last, on the other one first.)
-        let moves = step == MOVES;
-        let lowest_moves = todo & !(todo - (axes >> 15));
+        let lowest_moves = first & !(first - (axes >> 15));
         let (left, right) = select_unpredictable(moves, (cube, lowest), (class, cube));
         self.asked = select_unpredictable(moves, lowest_moves, CLASS_FIELDS[step]);
         self.visit = visit;
@@ -762,19 +846,25 @@ impl Lane {
                 0 => node.other_bound,
                 _ => (node.values[class] >> (FIELD * axis)) as u8,
             };
-            if other_bound == 0 && child.cubes[0].is_solved() {
+            let remaining = node.remaining - cost::<STM>(mv);
+            if remaining > 0 && other_bound == 0 && child.cubes[0].is_solved() {
                 continue;
             }
-            if node.remaining == 2 {
-                if let Some(solution) = self.solution_by_last(depth, mv) {
+            if remaining <= 1 {
+                let solution = if remaining == 1 {
+                    self.solution_by_last(depth, mv)
+                } else {
+                    self.solution_by_double(depth, mv)
+                };
+                if let Some(solution) = solution {
                     self.depth = depth;
                     self.outcome.solution = solution;
                     return Err(Visit::Found);
                 }
                 continue;
             }
-            let state = order::after::<false>(node.state, mv, self.outcome.once);
-            child.enter(state, other_bound, node.remaining - 1, mv);
+            let state = order::after::<STM>(node.state, mv, self.outcome.once);
+            child.enter(state, other_bound, remaining, mv);
             self.depth = depth + 1;
             return Ok(child.todo);
         }
@@ -787,8 +877,19 @@ impl Lane {
         let side = usize::from(self.side);
         let mut last = [NO_AXIS; 2];
         last[side] = AXIS_OF[usize::from(mv)];
-        let end = last_move(self.nodes[depth + 1].cubes[side ^ 1], last)?;
+        let end = last_move::<STM>(self.nodes[depth + 1].cubes[side ^ 1], last)?;
         Some(self.path(depth + 1, &[(side, mv), (NORMAL, end)]))
+    }
+
+    /// The solution by the move `mv` of node `depth`, which costs all moves
+    /// left there (two), if it is one. (The node of that move has its cubes.)
+    #[cold]
+    fn solution_by_double(&self, depth: usize, mv: u8) -> Option<Vec<u8>> {
+        let side = usize::from(self.side);
+        // (Made on the inverse, it comes next to the job's last move.)
+        let merges = side != NORMAL && order::last_axis(self.state()) == AXIS_OF[usize::from(mv)];
+        let is_solution = !merges && self.nodes[depth + 1].cubes[0].is_solved();
+        is_solution.then(|| self.path(depth + 1, &[(side, mv)]))
     }
 
     /// The root of the job has no moves left to search, but for the last one
@@ -801,7 +902,7 @@ impl Lane {
             return Visit::Done;
         }
         root.remaining = 0;
-        match last_move(root.cubes[usize::from(self.side ^ 1)], [last, NO_AXIS]) {
+        match last_move::<STM>(root.cubes[usize::from(self.side ^ 1)], [last, NO_AXIS]) {
             Some(end) => {
                 self.outcome.solution = self.path(1, &[(NORMAL, end)]);
                 Visit::Found

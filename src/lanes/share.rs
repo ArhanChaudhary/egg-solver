@@ -590,7 +590,7 @@ pub struct Pool<'a> {
     pause_after_publish: bool,
     /// The state of a pool in ATM and in CW (its cubes are `cubes` and
     /// `next`).
-    atm: Box<crate::pool::Shared<crate::atm::lane::Lane>>,
+    atm: Box<crate::pool::Shared<crate::atm::lane::Lane<false>>>,
     cw: Box<crate::pool::Shared<crate::cw::lane::Lane>>,
 }
 

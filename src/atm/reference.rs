@@ -24,7 +24,7 @@ struct Node {
 fn search(run: &mut Search, node: &Node, remaining: u8) -> Result<u8, End> {
     if remaining == 1 {
         run.stats.nodes += 1;
-        if let Some(mv) = last_move(node.cubes[NORMAL], node.last) {
+        if let Some(mv) = last_move::<false>(node.cubes[NORMAL], node.last) {
             run.path[NORMAL].push(mv);
             let solution = solution(&run.path);
             run.path[NORMAL].pop();
