@@ -39,14 +39,14 @@ const fail = (message) => {
   const key = (p, n) => `${p.map(Math.round)}|${n.map(Math.round)}`;
   const slot = new Map(model.STICKERS.map((s, i) => [key(s.position, s.normal), i]));
   const labels = [...Array(54).keys()].map((i) => String.fromCharCode(48 + i)).join('');
-  for (let face = 0; face < 6; face++) {
+  for (let layer = 0; layer < 6; layer++) {
     for (const turns of [1, 2, 3]) {
-      const after = model.applyMove(labels, { face, turns });
-      const [axis, angle] = [NORMALS[face], turnAngle({ turns })];
+      const after = model.applyMove(labels, { layer, turns });
+      const [axis, angle] = [NORMALS[layer], turnAngle({ turns })];
       model.STICKERS.forEach((s, i) => {
         const inLayer = s.position.reduce((sum, v, a) => sum + v * axis[a], 0) === 1;
         const to = inLayer ? slot.get(key(rotate(s.position, axis, angle), rotate(s.normal, axis, angle))) : i;
-        if (after[to] !== labels[i]) fail(`3D picture: ${model.moveName({ face, turns })} takes sticker ${i} to ${to}, not where the model does`);
+        if (after[to] !== labels[i]) fail(`3D picture: ${model.moveName({ layer, turns })} takes sticker ${i} to ${to}, not where the model does`);
       });
     }
   }
@@ -112,6 +112,16 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
     if (!model.isSolved(model.applyMoves(stickers, model.parseMoves(solution)))) fail(`${name}: model: ${solution} does not solve ${text}`);
     if (model.checkStickers([...stickers])) fail(`${name}: model rejects ${text}`);
   }
+  // Slices and wide moves, which turn the centres too.
+  for (const [text, length] of [["M E2 r U'", 6], ["Rw U r'", 3], ["M' U M", 5], ['l2 S d', 4], ["b f2 Lw u' E", 5]]) {
+    const stickers = model.applyMoves(model.SOLVED, model.parseMoves(text));
+    for (const cube of [text, stickers]) {
+      const found = solver.solve(cube);
+      if (found.length !== length) fail(`${name}: ${found.length} moves for ${text}, not ${length}`);
+      if (!model.isSolved(model.applyMoves(stickers, model.parseMoves(found.moves)))) fail(`${name}: model: ${found.moves} does not solve ${text}`);
+    }
+  }
+  if (!model.isSolved(model.applyMoves(model.SOLVED, model.parseMoves("r L'")))) fail('model: r L\' is a turn of the whole cube');
   // (Random states are too deep for h0 here: the model only checks that they are cubes.)
   for (const text of solver.randomCubes(7, 20)) {
     if (model.checkStickers([...text])) fail(`${name}: model rejects the random cube ${text}`);

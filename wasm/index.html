@@ -158,7 +158,7 @@ const TEXT = {
   listingLength: 'Listing solutions of {length}… {seconds} s',
   hard: '(a hard cube: these can take minutes)',
   stopping: 'Stopping…',
-  notScramble: "That is not a scramble: use the letters U R F D L B, each alone or followed by ' or 2.",
+  notScramble: "That is not a scramble: use the letters U R F D L B, M E S for slices and r or Rw for wide moves, each alone or followed by ' or 2.",
   alreadySolved: 'This cube is already solved.',
   unsolvable: 'This cube cannot be solved: {reason}.',
   // in the order of `checkStickers`'s `reason`
@@ -608,11 +608,11 @@ $('random').onclick = () => {
   const axis = (face) => face % 3;
   const moves = [];
   while (moves.length < 25) {
-    const face = Math.floor(Math.random() * 6);
+    const layer = Math.floor(Math.random() * 6);
     const [last, before] = [moves.at(-1), moves.at(-2)];
-    if (last?.face === face) continue;
-    if (last && before && axis(last.face) === axis(face) && axis(before.face) === axis(face)) continue;
-    moves.push({ face, turns: 1 + Math.floor(Math.random() * 3) });
+    if (last?.layer === layer) continue;
+    if (last && before && axis(last.layer) === axis(layer) && axis(before.layer) === axis(layer)) continue;
+    moves.push({ layer, turns: 1 + Math.floor(Math.random() * 3) });
   }
   field.value = formatMoves(moves);
   typed();
@@ -645,7 +645,7 @@ const solve = async () => {
     return;
   }
   const cube = net.stickers();
-  if (cube === SOLVED) {
+  if (isSolved(cube)) {
     status(TEXT.alreadySolved);
     return;
   }

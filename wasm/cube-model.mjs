@@ -12,7 +12,9 @@
 //
 // Moves: U R F D L B turn that face a quarter turn clockwise as seen from
 // outside, X' anticlockwise, X2 half; X3 and X1 are accepted as X' and X,
-// as in egg-solver's parser.
+// as in egg-solver's parser. So are wide moves (r or Rw: a face with the
+// slice next to it) and slices (M E S, which turn as L D F do); these take
+// the centres along.
 
 export const FACES = ['U', 'R', 'F', 'D', 'L', 'B'];
 export const SOLVED = FACES.map((f) => f.repeat(9)).join('');
@@ -50,22 +52,32 @@ const where = new Map(STICKERS.map((s, i) => [`${s.position}|${s.normal}`, i]));
 /** A quarter turn clockwise about the outward `axis` (seen from outside). */
 const turn = (axis, v) => add(scale(axis, dot(axis, v)), scale(cross(axis, v), -1));
 
+// The layers: the six faces, then those of the wide moves and the slices.
+// Each has a face that it turns with, and which cubies (by how far out they
+// are towards that face) it takes along.
+const LAYERS = [
+  ...FACES.map((name, face) => ({ name, face, takes: [1] })),
+  ...FACES.map((name, face) => ({ name: name.toLowerCase(), face, takes: [0, 1] })),
+  ...[['M', 'L'], ['E', 'D'], ['S', 'F']].map(([name, face]) => ({ name, face: FACES.indexOf(face), takes: [0] })),
+];
+
 /**
- * `QUARTER[face][i]`: where a clockwise quarter turn of `face` takes sticker
- * i (stickers off the layer stay).
+ * `QUARTER[layer][i]`: where a clockwise quarter turn of `layer` takes
+ * sticker i (stickers off the layer stay).
  */
-const QUARTER = FRAMES.map(([axis]) => STICKERS.map((s, i) => {
-  if (dot(s.position, axis) !== 1) return i;
+const QUARTER = LAYERS.map(({ face, takes }) => STICKERS.map((s, i) => {
+  const [axis] = FRAMES[face];
+  if (!takes.includes(dot(s.position, axis))) return i;
   return where.get(`${turn(axis, s.position)}|${turn(axis, s.normal)}`);
 }));
 
-/** A move: { face (0..5), turns (1, 2 or 3 quarter turns clockwise) }. */
-export function moveName({ face, turns }) {
-  return FACES[face] + ['', '', '2', "'"][turns];
+/** A move: { layer (0..5: that face), turns (1, 2 or 3 quarter turns clockwise) }. */
+export function moveName({ layer, turns }) {
+  return LAYERS[layer].name + ['', '', '2', "'"][turns];
 }
 
 /**
- * Parse moves as egg-solver does: face letters with an optional suffix
+ * Parse moves as egg-solver does: names of layers with an optional suffix
  * (2, ', 3 or 1), spaces optional. Returns null if the text has anything
  * else.
  */
@@ -75,14 +87,18 @@ export function parseMoves(text) {
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
     if (/\s/.test(ch)) continue;
-    const face = FACES.indexOf(ch);
-    if (face < 0) return null;
+    let layer = LAYERS.findIndex(({ name }) => name === ch);
+    if (layer < 0) return null;
+    if (layer < 6 && chars[i + 1] === 'w') {
+      layer += 6;
+      i++;
+    }
     const suffix = chars[i + 1];
     let turns = 1;
     if (suffix === '2') turns = 2;
     else if (suffix === "'" || suffix === '3') turns = 3;
     if ('123\''.includes(suffix ?? 'x')) i++;
-    moves.push({ face, turns });
+    moves.push({ layer, turns });
   }
   return moves;
 }
@@ -91,15 +107,15 @@ export const formatMoves = (moves) => moves.map(moveName).join(' ');
 
 /** The moves that undo `moves`: reversed, each turned the other way. */
 export function invertMoves(moves) {
-  return moves.slice().reverse().map(({ face, turns }) => ({ face, turns: 4 - turns }));
+  return moves.slice().reverse().map(({ layer, turns }) => ({ layer, turns: 4 - turns }));
 }
 
 /** The stickers (a 54-character string) after `move`. */
-export function applyMove(stickers, { face, turns }) {
+export function applyMove(stickers, { layer, turns }) {
   let s = [...stickers];
   for (let t = 0; t < turns; t++) {
     const out = s.slice();
-    QUARTER[face].forEach((to, from) => { out[to] = s[from]; });
+    QUARTER[layer].forEach((to, from) => { out[to] = s[from]; });
     s = out;
   }
   return s.join('');

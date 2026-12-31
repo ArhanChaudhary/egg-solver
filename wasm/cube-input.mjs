@@ -1,6 +1,7 @@
 // The cube to solve, on the demo page: an unfolded net of its 54 stickers
 // and the six colours to paint them with (pick a colour, then click or drag
-// over stickers). The centres are fixed: they say which face is which.
+// over stickers). The centres cannot be painted: they say which face is which.
+// (A scramble with slices or wide moves leaves them elsewhere.)
 // Sticker order and moves: cube-model.mjs.
 
 import { FACES, SOLVED, checkStickers } from './cube-model.mjs';
@@ -78,12 +79,13 @@ export class CubeInput {
       this.net.append(rect);
       this.rects.push(rect);
     }
+    this.names = [];
     for (const face of FACES) {
       const [c0, r0] = NET[face];
       const t = el('text', { x: PAD + (c0 + 1.5) * CELL, y: PAD + (r0 + 1.5) * CELL + 4, 'text-anchor': 'middle' }, SVG);
-      if (face === 'R' || face === 'B' || face === 'F') t.classList.add('ci-dark');
       t.textContent = face;
       this.net.append(t);
+      this.names.push(t);
     }
     this.palette = el('div', { class: 'ci-palette', role: 'group', 'aria-label': text.palette });
     this.swatches = {};
@@ -146,6 +148,7 @@ export class CubeInput {
 
   render() {
     this.rects.forEach((r, i) => r.setAttribute('fill', COLOURS[this.cells[i]]));
+    this.names.forEach((t, face) => t.classList.toggle('ci-dark', 'RFB'.includes(this.cells[9 * face + 4])));
   }
 
   /** The stickers as a 54-letter string (faces U R F D L B, each row by row). */
@@ -164,7 +167,8 @@ export class CubeInput {
   static painted() {
     try {
       const text = localStorage.getItem(STORE) ?? '';
-      const ok = text.length === 54 && [...text].every((c, i) => (i % 9 === 4 ? c === FACES[Math.floor(i / 9)] : FACES.includes(c)));
+      const centres = new Set([...text].filter((_, i) => i % 9 === 4));
+      const ok = text.length === 54 && [...text].every((c) => FACES.includes(c)) && centres.size === 6;
       return ok ? text : null;
     } catch {
       return null;

@@ -152,15 +152,15 @@ export class Cube3D {
   }
 
   /**
-   * Animate `move` from the cube `before` over `ms` milliseconds, then show
+   * Animate `move`, of a face, from the cube `before` over `ms` milliseconds, then show
    * `after` (the cube it makes). Resolves to true when the turn has ended, or
    * to false if `show` or another turn replaced it.
    */
   turn(before, move, after, ms) {
     this.show(before);
     const run = this.run;
-    const axis = NORMALS[move.face];
-    this.turning = { face: move.face, angle: 0 };
+    const axis = NORMALS[move.layer];
+    this.turning = { face: move.layer, angle: 0 };
     CELLS.forEach(({ position }, i) => {
       if (dot(position, axis) === 1) this.layer.append(this.cells[i].g);
     });
