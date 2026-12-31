@@ -586,18 +586,31 @@ fn share_reached(set: &GeneratorSet, coordinates: &Coordinates) -> f64 {
     share.min(1.0)
 }
 
-/// The base for a table of `set` with `k`: the largest one so that its number
-/// of moves leads to no more than half of the entries, whose distances are then
-/// known by the minima alone, and that generation reaches with no more than
-/// `MOST_PER_ENTRY` products per entry in its last pass.
+/// The base for a table of `set` with `k`.
 #[must_use]
-#[expect(clippy::cast_precision_loss, reason = "an estimate")]
 pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
+    base_within(set, k, f64::INFINITY)
+}
+
+/// The base for a table of `set` with `k` that is made in seconds: a search
+/// takes about a third longer than with `best_base`.
+#[must_use]
+pub fn quick_base(set: &GeneratorSet, k: u32) -> u8 {
+    base_within(set, k, 1e9)
+}
+
+/// The largest base for a table of `set` with `k` so that its number of moves
+/// leads to no more than half of the entries, whose distances are then known by
+/// the minima alone, and that generation reaches with no more than
+/// `MOST_PER_ENTRY` products per entry in its last pass, and `most` in all.
+#[expect(clippy::cast_precision_loss, reason = "an estimate")]
+fn base_within(set: &GeneratorSet, k: u32, most: f64) -> u8 {
     const MOST_PER_ENTRY: f64 = 20.0;
     let coordinates = Coordinates::new(set, k);
     // (The first two slots of each 64 have no coordinate.)
     let entries = (rows(set, k) / coordinates.corners.halves as u64 * 495) as f64;
     let entries = entries * share_reached(set, &coordinates);
+    let most = (MOST_PER_ENTRY * entries).min(most / coordinates.corners.halves as f64);
     let mut walk = Walk::new(&coordinates, 0);
     let order = &walk.side().order;
     // Of the products of the last length, those in each state.
@@ -622,7 +635,7 @@ pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
         }
         let last: f64 = states.iter().sum();
         reached = [reached[0] + last, reached[0], reached[1]];
-        if last > MOST_PER_ENTRY * entries || reached[2] > 0.5 * entries || last == 0.0 {
+        if last > most || reached[2] > 0.5 * entries || last == 0.0 {
             return (length - 1).saturating_sub(2);
         }
     }
@@ -850,6 +863,10 @@ mod tests {
         ] {
             let set = GeneratorSet::parse(text, metric).unwrap();
             assert_eq!(best_base(&set, k), base, "{text} {metric:?}");
+        }
+        for (metric, base) in [(Metric::Cw, 26), (Metric::Qtm, 16), (Metric::Htm, 2)] {
+            let set = GeneratorSet::parse("U L, F R B", metric).unwrap();
+            assert_eq!(quick_base(&set, 4), base, "{metric:?}");
         }
     }
 
