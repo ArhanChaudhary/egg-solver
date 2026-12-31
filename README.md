@@ -77,8 +77,9 @@ moves, on a table made for them:
 `gen 7 auto tables/two --generators "U L, F R B" --metric qtm`.
 With `--metric qtm` a move is a generator or its inverse, with `htm` any number
 of repeats of one, and with `ctm` a generator as it is written. A random cube
-can take minutes or longer. Slices and wide moves can be generators too: with
-`"U, D, R, L, F, B, M, E, S"`, a turn of a slice is one move. See the
+can take minutes or longer with these two. Slices and wide moves can be
+generators too: with `"U, D, R, L, F, B, M, E, S"`, a turn of a slice is one
+move, and a random cube takes about a second. See the
 [user guide](docs/reference/USER_GUIDE.md#generators-of-your-own).
 
 `--all-optimal` lists every distinct optimal solution instead of one,
