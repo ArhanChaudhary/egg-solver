@@ -250,6 +250,8 @@ impl OneCube<'_> {
             };
             self.engine.solve(&cubes, run, &done)
         };
+        // (The result takes the place of the live lines.)
+        let _held = screen::hold();
         let seconds = watch.end().as_secs_f64();
         searched?;
         let result = result.into_inner().unwrap_or_else(PoisonError::into_inner);

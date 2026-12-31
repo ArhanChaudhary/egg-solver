@@ -9,8 +9,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How often the live lines are drawn. (What takes less is not shown.)
-const TICK: Duration = Duration::from_millis(100);
+/// When the live lines are drawn first (what takes less is not shown), and how
+/// often after that.
+const SOON: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(200);
 
 /// Live lines that a thread of their own keeps up to date until they are
 /// dropped.
@@ -29,12 +31,14 @@ impl Live {
         let draw = move || {
             let (ended, told) = &*until;
             let mut is_ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
-            loop {
-                let waited = told.wait_timeout_while(is_ended, TICK, |ended| !*ended);
+            for tick in std::iter::once(SOON).chain(std::iter::repeat(TICK)) {
+                let waited = told.wait_timeout_while(is_ended, tick, |ended| !*ended);
                 is_ended = waited.unwrap_or_else(PoisonError::into_inner).0;
                 if *is_ended {
                     return;
                 }
+                // (With the lines that `lines` prints.)
+                let _held = screen::hold();
                 screen::set_live(lines());
             }
         };

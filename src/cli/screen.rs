@@ -13,6 +13,9 @@ struct Screen {
     /// The line being typed, and the column of its cursor.
     input: Option<(String, usize)>,
     drawn: Frame,
+    /// How many `Held` there are, and the lines to print once there are none.
+    held: usize,
+    printed: Option<String>,
 }
 
 /// Rows of the terminal, with the cursor in the last one.
@@ -29,6 +32,8 @@ static SCREEN: Mutex<Screen> = Mutex::new(Screen {
         rows: Vec::new(),
         column: 0,
     },
+    held: 0,
+    printed: None,
 });
 
 /// Whether live lines are shown: stderr is a terminal.
@@ -169,28 +174,52 @@ impl Screen {
         Frame { rows, column }
     }
 
-    /// Draw `next`, below the lines of `printed`.
-    fn draw(&mut self, printed: Option<&str>, next: Frame, columns: usize) {
+    /// Draw `next`, below the lines that are to be printed.
+    fn draw(&mut self, next: Frame, columns: usize) {
+        let printed = self.printed.take();
         if printed.is_some() || self.drawn != next {
             // (In one write, without the cursor, and between two marks: a
             // terminal that knows them shows nothing half drawn.)
-            let text = self.drawn.replaced(printed, &next, columns);
+            let text = self.drawn.replaced(printed.as_deref(), &next, columns);
             write_err(&format!("\x1b[?2026h\x1b[?25l{text}\x1b[?25h\x1b[?2026l"));
             self.drawn = next;
         }
     }
 
+    /// Draw what has changed, unless that is to wait.
     fn redraw(&mut self) {
-        if *LIVE {
+        if *LIVE && self.held == 0 {
             let columns = columns();
-            self.draw(None, self.frame(columns), columns);
+            self.draw(self.frame(columns), columns);
         }
     }
 
     /// Print the lines of `text` above the live lines, on the terminal.
     fn print_above(&mut self, text: &str) {
-        let columns = columns();
-        self.draw(Some(text), self.frame(columns), columns);
+        self.printed = Some(match self.printed.take() {
+            Some(before) => format!("{before}\n{text}"),
+            None => text.to_string(),
+        });
+        self.redraw();
+    }
+}
+
+/// While there is one, changes are not drawn; then all of them are at once.
+#[must_use]
+#[derive(Debug)]
+pub struct Held(());
+
+/// Draw no changes until what this returns is dropped.
+pub fn hold() -> Held {
+    screen().held += 1;
+    Held(())
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut screen = screen();
+        screen.held -= 1;
+        screen.redraw();
     }
 }
 
@@ -222,7 +251,7 @@ pub fn print(text: &str) {
         return;
     }
     if has_live_lines {
-        screen.draw(None, Frame::default(), columns());
+        screen.draw(Frame::default(), columns());
     }
     let text = if *PRETTY { text } else { &plain(text) };
     // (As `println!`, without its panic if stdout is closed.)
