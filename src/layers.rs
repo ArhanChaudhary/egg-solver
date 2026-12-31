@@ -416,7 +416,7 @@ mod tests {
             assert_eq!(written(faces), slices, "{faces}");
         }
         let mut rng = crate::cubie::Rng(9);
-        for _ in 0..500 {
+        for _ in 0..if cfg!(miri) { 3 } else { 500 } {
             let faces: Vec<u8> = (0..12).map(|_| rng.below_u8(18)).collect();
             let faces = crate::metric::simplify(&faces);
             let turns = with_slices(&faces);
