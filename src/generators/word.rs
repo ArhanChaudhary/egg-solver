@@ -17,20 +17,16 @@ const MAX_NESTING: usize = 64;
 #[non_exhaustive]
 pub enum WordError {
     /// A character that begins no move.
-    #[error(
-        "`{symbol}` (character {position}) is not a move: the moves are turns of the faces \
-         U, D, R, L, F and B, as in R U2 F', wide moves, r or Rw, the slices M, E and S, and \
-         groups of them, as in (R U)3 and (R U)'"
-    )]
+    #[error("invalid move \"{symbol}\" at character {position}")]
     NotAMove { symbol: char, position: usize },
     /// A parenthesis without its partner.
-    #[error("the parenthesis at character {position} has no partner")]
+    #[error("unmatched parenthesis at character {position}")]
     Unbalanced { position: usize },
     /// More than `MAX_NESTING` groups inside each other.
-    #[error("groups are nested more than {MAX_NESTING} deep")]
+    #[error("groups nested deeper than {MAX_NESTING}")]
     TooDeep,
     /// More than `MAX_TURNS` turns.
-    #[error("it has more than {MAX_TURNS} turns")]
+    #[error("more than {MAX_TURNS} turns")]
     TooLong,
 }
 

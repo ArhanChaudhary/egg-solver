@@ -65,7 +65,7 @@ fn run(args: &Args) -> anyhow::Result<ExitCode> {
         let line = line.context("cannot read stdin")?;
         let Some(cube) = parse_moves(&line).and_then(|moves| CubieCube::SOLVED.apply_moves(&moves))
         else {
-            println!("parse error");
+            println!("invalid scramble");
             continue;
         };
         let start = std::time::Instant::now();

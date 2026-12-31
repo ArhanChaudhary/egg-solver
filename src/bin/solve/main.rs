@@ -356,7 +356,7 @@ fn run(args: &Args, scramble: Option<String>) -> anyhow::Result<ExitCode> {
         return run_one(args, &only_line()?, listing);
     }
     if args.warmup.is_some() {
-        return Err(BadInput("--warmup is for one SCRAMBLE, or --fast".into()).into());
+        return Err(BadInput("--warmup requires SCRAMBLE or --fast".into()).into());
     }
     run_batch(args, listing)
 }
@@ -414,8 +414,13 @@ impl Args {
             return Ok((None, Some(all)));
         }
         if !tables::is_folder(first) {
+            let is_path = first.contains(['/', '\\', '.', '-', '_']);
             std::fs::metadata(first).map_err(|error| {
-                BadInput(format!("{first:?} is no scramble, and no table: {error}"))
+                BadInput(if is_path {
+                    format!("cannot open table: {first}: {error}")
+                } else {
+                    cli::invalid_scramble(&all)
+                })
             })?;
         }
         let scramble = (!rest.is_empty()).then(|| rest.join(" "));
@@ -473,5 +478,5 @@ fn parse_time_limit(text: &str) -> Result<std::time::Duration, String> {
     let seconds = text.parse::<f64>().ok().filter(|&seconds| seconds > 0.0);
     seconds
         .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
-        .ok_or_else(|| "expected a number of seconds above 0, e.g. 60 or 0.5".to_string())
+        .ok_or_else(|| "expected seconds above 0".to_string())
 }

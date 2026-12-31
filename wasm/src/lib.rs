@@ -200,8 +200,8 @@ unsafe fn text_argument<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Strin
 /// without suffixes of all six faces would read as facelets.
 fn parse_cube(text: &str) -> Result<CubieCube, String> {
     egg_solver::cubie::parse_cube(text).map_err(|error| match error {
-        CubeInputError::Facelets(error) => error.to_string(),
-        _ => format!("neither a scramble nor 54 facelets: {text:?}"),
+        CubeInputError::Facelets(_) => error.to_string(),
+        _ => format!("invalid scramble or stickers: {text:?}"),
     })
 }
 

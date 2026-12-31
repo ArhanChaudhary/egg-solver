@@ -32,16 +32,16 @@ pub const MAX_MOVES: usize = 10_000;
 #[non_exhaustive]
 pub enum SetError {
     /// A generator that cannot be read.
-    #[error("generator `{text}`: {error}")]
+    #[error("invalid generator {text:?}: {error}")]
     Word { text: String, error: WordError },
     /// ATM, whose moves are pairs of face turns.
-    #[error("generators have no {}: use htm, qtm or ctm", .0.long_name())]
+    #[error("generators do not support {0} (supported: htm, qtm, cw)")]
     Metric(Metric),
     /// No generator changes the cube.
-    #[error("no generator changes the cube")]
+    #[error("generators have no effect")]
     NoMoves,
     /// More than `MAX_MOVES` moves.
-    #[error("the generators have {0} moves, more than {MAX_MOVES}")]
+    #[error("generators have {0} moves (maximum: {MAX_MOVES})")]
     TooManyMoves(usize),
 }
 

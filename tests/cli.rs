@@ -450,11 +450,11 @@ fn sticker_strings_are_cubes() {
         (vec!["--fast", "--table", table, twisted], String::new()),
     ] {
         let out = run(SOLVE, &args, &input);
-        check_refused(&out, "54 stickers, which are not a cube");
+        check_refused(&out, "invalid stickers: ");
         assert!(!text(&out.stdout).contains("solved 1"));
     }
     let out = run(SOLVE, &[table], "R\nhello\n");
-    check_refused(&out, "line 2: cannot parse \"hello\"");
+    check_refused(&out, "line 2: invalid scramble: \"hello\"");
 }
 
 /// Input without a scramble fails before a table is opened (the path of none
@@ -462,19 +462,19 @@ fn sticker_strings_are_cubes() {
 #[test]
 fn solve_requires_explicit_input() {
     let missing = scratch_file("not-a-table");
-    for args in [vec!["--fast", "--table", &missing], vec![&missing]] {
+    for args in [&["--fast", "--table", &missing][..], &["--table", &missing]] {
         for input in ["", " \n\t\n"] {
-            let out = run(SOLVE, &args, input);
+            let out = run(SOLVE, args, input);
             check_refused(&out, "no scramble");
             assert_eq!(text(&out.stdout), "");
         }
     }
-    let neither = format!("{missing:?} is no scramble, and no table: ");
+    let neither = format!("cannot open table: {missing}: ");
     for args in [&[&missing[..], "R"][..], &["--fast", &missing, "R"]] {
         check_refused(&run(SOLVE, args, ""), &neither);
     }
     let out = run(SOLVE, &["--table", &missing, "--warmup", "U"], "R\n");
-    check_refused(&out, "--warmup is for one SCRAMBLE");
+    check_refused(&out, "--warmup requires SCRAMBLE");
     let out = run(SOLVE, &["--fast", "--table", &missing], "R\nU\n");
     check_refused(&out, "exactly one scramble");
     assert_eq!(text(&out.stdout), "");
@@ -759,7 +759,7 @@ fn egg_solver_legacy_form() {
     let words: Vec<&str> = lines[0].split(' ').collect();
     assert_eq!(words.len(), 8, "{stdout}");
     assert!(matches(&words[4..].join(" "), "(4) #s nodes #"), "{stdout}");
-    assert_eq!(lines[1], "parse error");
+    assert_eq!(lines[1], "invalid scramble");
 }
 
 #[test]
@@ -1458,10 +1458,13 @@ fn generators_refused() {
     let table = scratch_file("no-table");
     let make = |more: &[&str]| run(GEN, &[&["1", "auto", &table], more].concat(), "");
     let atm = ["--metric", "atm"];
-    check_refused(&make(&[&TWO, &atm[..]].concat()), "no axial-turn metric");
+    check_refused(
+        &make(&[&TWO, &atm[..]].concat()),
+        "generators do not support atm",
+    );
     check_refused(
         &make(&["--generators", "U L, x2"]),
-        "`x` (character 1) is not a move",
+        "invalid move \"x\" at character 1",
     );
     check_refused(
         &make(&["--generators", "U2, R2"]),
@@ -1510,7 +1513,7 @@ fn generators_refused() {
     let unsolvable = run(SOLVE, &small, "U L\nR\n");
     check_refused(
         &unsolvable,
-        "line 2: \"R\" cannot be solved with these generators",
+        "line 2: unsolvable with these generators: \"R\"",
     );
     // (A damaged table is found out by `gen check`.)
     let mut bytes = std::fs::read(&two).unwrap();
@@ -1633,13 +1636,15 @@ fn solve_scramble_arguments() {
         output.starts_with(&format!("table    {table}\n")),
         "{output}"
     );
-    for bad in ["R U X", "nothing"] {
-        let message = format!("{bad:?} is no scramble, and no table: ");
-        check_refused(&run_env(SOLVE, &[bad], "", &env), &message);
+    for (bad, message) in [
+        ("R U X", "invalid move: \"X\""),
+        ("nothing", "invalid scramble: \"nothing\""),
+    ] {
+        check_refused(&run_env(SOLVE, &[bad], "", &env), message);
     }
     check_refused(
         &run_env(SOLVE, &["R", "X"], "", &env),
-        "cannot parse \"R X\"",
+        "invalid move: \"X\"",
     );
 }
 

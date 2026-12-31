@@ -16,7 +16,7 @@ pub mod tables;
 use crate::generators::file::Header;
 use crate::generators::set::GeneratorSet;
 use crate::generators::table::Table;
-use crate::generators::word::Word;
+use crate::generators::word::{Word, WordError};
 use crate::metric::Metric;
 use crate::solver::Solver;
 use crate::tables::file::{LoadMode, LoadOptions, ShmPages, TuneMode};
@@ -133,14 +133,12 @@ pub fn solver<'a>(
 /// # Errors
 /// A `BadInput` if there is no such set.
 pub fn generators(text: &str, metric: Metric) -> anyhow::Result<Option<GeneratorSet>> {
-    let set = |text: &str| {
-        GeneratorSet::parse(text, metric)
-            .map_err(|error| BadInput(format!("--generators: {error}")))
-    };
+    let set =
+        |text: &str| GeneratorSet::parse(text, metric).map_err(|error| BadInput(error.to_string()));
     let (asked, faces) = (set(text)?, set("U, D, R, L, F, B")?);
     log::info!("generators: {}", asked.describe());
     if asked.same_moves(&faces) && !asked.turns_the_cube() {
-        log::info!("generators: these are the turns of the six faces");
+        log::info!("generators: same as face turns");
         return Ok(None);
     }
     Ok(Some(asked))
@@ -153,9 +151,34 @@ pub fn generators(text: &str, metric: Metric) -> anyhow::Result<Option<Generator
 /// With the message to print, if `text` is neither.
 pub fn input_cube(text: &str) -> Result<crate::cubie::CubieCube, String> {
     crate::cubie::parse_cube(text).map_err(|error| match error {
-        crate::cubie::CubeInputError::Facelets(_) => format!("cannot use {text:?}: {error}"),
-        _ => format!("cannot parse {text:?}"),
+        crate::cubie::CubeInputError::Facelets(_) => error.to_string(),
+        _ => invalid_scramble(text),
     })
+}
+
+/// The message for a `text` that is no scramble: names the first invalid move
+/// if there are other words.
+#[must_use]
+pub fn invalid_scramble(text: &str) -> String {
+    invalid_word(text, |word| crate::cubie::parse_moves(word).is_some())
+}
+
+/// `invalid_scramble`, with the moves that `is_valid` says.
+fn invalid_word(text: &str, is_valid: impl Fn(&str) -> bool) -> String {
+    match text.split_whitespace().find(|word| !is_valid(word)) {
+        Some(word) if word != text.trim() => format!("invalid move: {word:?}"),
+        _ => format!("invalid scramble: {text:?}"),
+    }
+}
+
+/// `cannot open table`, with its path unless `error` names it.
+#[must_use]
+pub fn cannot_open(path: &str, error: &TableError) -> String {
+    if error.to_string().contains(path) {
+        "cannot open table".to_string()
+    } else {
+        format!("cannot open table {path}")
+    }
 }
 
 /// The options for the generators of `set`, for messages.
@@ -178,10 +201,15 @@ pub fn generators_cube(
         Ok(cube) => Ok(cube),
         Err(_) => Word::parse(text)
             .map(|word| word.effect.on(&crate::cubie::CubieCube::SOLVED))
-            .map_err(|error| format!("cannot parse {text:?}: {error}")),
+            .map_err(|error| match error {
+                WordError::NotAMove { .. } if !text.contains(['(', ')']) => {
+                    invalid_word(text, |word| Word::parse(word).is_ok())
+                }
+                error => format!("invalid scramble: {text:?}: {error}"),
+            }),
     }?;
     if set.is_some_and(|set| !set.solvable().contains(&cube)) {
-        return Err(format!("{text:?} cannot be solved with these generators"));
+        return Err(format!("unsolvable with these generators: {text:?}"));
     }
     Ok(cube)
 }

@@ -416,24 +416,22 @@ const FACELET_LETTERS: [char; 6] = ['U', 'R', 'F', 'D', 'L', 'B'];
 #[non_exhaustive]
 pub enum FaceletError {
     /// Not 54 stickers (whitespace aside).
-    #[error("{0} stickers, a cube has 54")]
+    #[error("expected 54 stickers, got {0}")]
     StickerCount(usize),
     /// Two centers of one color.
-    #[error("two centers are {0:?}")]
+    #[error("duplicate center {0:?}")]
     SameCenters(char),
     /// A sticker (numbered from 1) of a color that no center has.
-    #[error("sticker {sticker} is {color:?}, no center's color")]
+    #[error("unknown color {color:?} at sticker {sticker}")]
     UnknownColor { sticker: usize, color: char },
     /// The stickers at a corner position are no corner's colors.
-    #[error("corner {0}: no such piece")]
+    #[error("unknown corner at position {0}")]
     NoSuchCorner(usize),
     /// The stickers at an edge position are no edge's colors.
-    #[error("edge {0}: no such piece")]
+    #[error("unknown edge at position {0}")]
     NoSuchEdge(usize),
     /// Pieces of a cube, but in a position no face turns reach.
-    #[error(
-        "not a reachable position (a piece twice, a twisted corner, a flipped edge or two pieces swapped)"
-    )]
+    #[error("unsolvable: duplicate piece, twisted corner, flipped edge or swapped pieces")]
     Unreachable,
 }
 
@@ -616,13 +614,10 @@ pub fn parse_moves(text: &str) -> Option<Vec<u8>> {
 #[non_exhaustive]
 pub enum CubeInputError {
     /// 54 symbols of six kinds that are not the stickers of a cube.
-    #[error(
-        "it reads as 54 stickers, which are not a cube: {0} (a scramble of 54 moves \
-         without suffixes also reads as stickers: write one of its moves as U1)"
-    )]
+    #[error("invalid stickers: {0}")]
     Facelets(#[from] FaceletError),
     /// Neither moves nor 54 stickers.
-    #[error("neither a scramble nor 54 stickers")]
+    #[error("invalid scramble")]
     Neither,
 }
 

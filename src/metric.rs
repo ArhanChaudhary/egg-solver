@@ -252,8 +252,7 @@ impl std::str::FromStr for Metric {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Metric, String> {
-        Metric::parse(text)
-            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm, atm, stm or cw"))
+        Metric::parse(text).ok_or_else(|| "expected htm, qtm, atm, stm or cw".to_string())
     }
 }
 
