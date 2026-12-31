@@ -151,6 +151,29 @@ pub const fn from_face_turn(mv: Move) -> u8 {
     15 * (mv / 6) + if second { 4 * amount } else { amount } - 1
 }
 
+/// The move that face turns of one axis are, if they do anything.
+#[must_use]
+pub fn from_face_turns(turns: &[u8]) -> Option<u8> {
+    let mut amounts = [0; 2];
+    for &turn in turns {
+        amounts[usize::from(turn / 3 % 2)] += turn % 3 + 1;
+    }
+    let [first, second] = amounts.map(|amount| amount % 4);
+    let axis = turns.first()? / 6;
+    (first + 4 * second)
+        .checked_sub(1)
+        .map(|turn| 15 * axis + turn)
+}
+
+/// The moves that a move of two in STM can begin with: those of one that are
+/// one away from it. (None for a move of one.)
+pub fn halves(mv: u8) -> impl Iterator<Item = u8> {
+    let first = mv - mv % 15;
+    let is_double = DOUBLES >> mv & 1 == 1;
+    let near = NEAR[usize::from(mv % 15)] & !DOUBLES;
+    (first..first + 15).filter(move |half| is_double && near >> (half - first) & 1 == 1)
+}
+
 /// The move that symmetry `sym` makes of `mv` (`t m t⁻¹`).
 #[must_use]
 pub fn conjugate(sym: usize, mv: u8) -> u8 {
@@ -214,6 +237,15 @@ mod tests {
             assert_eq!(class_of(i % 15), class);
             assert_eq!(CLASS_MOVES[class] >> (i % 15) & 1, 1);
             assert_eq!(HALF_TURNS >> i & 1 == 1, class == 0);
+            assert_eq!(from_face_turns(&turns), Some(mv));
+            let begins = |half: u8| {
+                let rest = apply(cube_of(half.into()).inverse(), i);
+                (0..45u8).any(|mv| slice_cost(mv.into()) == 1 && rest.equals(cube_of(mv.into())))
+            };
+            let want = (0..45u8).filter(|&half| {
+                slice_cost(i) == 2 && half / 15 == mv / 15 && slice_cost(half.into()) == 1
+            });
+            assert!(halves(mv).eq(want.filter(|&half| begins(half))), "{mv}");
             if let [turn] = turns[..] {
                 assert_eq!(from_face_turn(Move::from_index(turn.into()).unwrap()), mv);
             }

@@ -32,7 +32,9 @@
 //!
 //! In ATM the turns of an axis are one move, and a detour is a contiguous
 //! run of whole moves that does nothing. The shortest have 4 moves (the
-//! loop above).
+//! loop above). In STM turns of an axis that are two moves are listed once,
+//! as turns of its faces, whichever two they are made of (`U D` is also `E'
+//! U2`), and a detour can begin or end between any two of these.
 //!
 //! # How the searches' output becomes that list
 //!
@@ -94,6 +96,7 @@
 //! jobs (the share mode at the flag once per round), never in their inner
 //! loops.
 
+use crate::atm::moves as axis;
 use crate::cubie::{CubieCube, Move};
 use crate::metric::{simplify, Metric};
 use crate::symstart::SymFilter;
@@ -116,7 +119,7 @@ pub struct Options<'a> {
     /// Moves above the optimal length (0: the optimal solutions only).
     pub plus: Option<u8>,
     /// The largest length listed (in the search's metric). Searches go up to
-    /// `Metric::max_target` at most (20 in HTM and ATM, 26 in QTM, 60 in CW).
+    /// `Metric::max_target` at most (20 in HTM, ATM and STM, 26 in QTM, 60 in CW).
     pub max_length: Option<u8>,
     /// The most solutions listed (at least 1; 0 is taken as 1). With
     /// more, the search stops and the list is marked truncated
@@ -303,7 +306,9 @@ fn partial_turns(metric: Metric, mv: u8) -> ([Option<u8>; 4], usize) {
 /// two moves, in a canonical sequence), times every combination of amounts
 /// of the run's moves. Two of these cubes are equal only at different cuts
 /// of one sequence order (within a run they all differ), so a detour is a
-/// repeated cube. In ATM the run is one move: no cut within it.
+/// repeated cube. In ATM the run is one move: no cut within it. In STM it is
+/// one, or two that can be made in several ways: a cut after each of the moves
+/// that it can begin with (`atm::moves::halves`).
 #[must_use]
 pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
     let turn = |cube: CubieCube, mv: Option<u8>| match mv.and_then(|mv| Move::from_index(mv.into()))
@@ -311,7 +316,7 @@ pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
         Some(mv) => cube.apply_move(mv),
         None => cube,
     };
-    let axial = metric == Metric::Atm;
+    let axial = metric.turns_axes();
     // (A few dozen cubes at most: compared one by one.)
     let mut seen: Vec<CubieCube> = Vec::with_capacity(4 * moves.len() + 1);
     seen.push(CubieCube::SOLVED);
@@ -325,6 +330,19 @@ pub fn has_detour(metric: Metric, moves: &[u8]) -> bool {
             Some(second) => partial_turns(metric, second),
             None => ([None; 4], 1),
         };
+        if metric == Metric::Stm {
+            let turns: Vec<u8> = [Some(*first), second].into_iter().flatten().collect();
+            let halves = axis::from_face_turns(&turns)
+                .into_iter()
+                .flat_map(axis::halves);
+            for half in halves {
+                let cube = axis::face_turns(half).fold(before, |cube, mv| turn(cube, Some(mv)));
+                if seen.contains(&cube) {
+                    return true;
+                }
+                seen.push(cube);
+            }
+        }
         for (i, &a) in first_turns.iter().take(n_first).enumerate() {
             for (j, &b) in second_turns.iter().take(n_second).enumerate() {
                 // (Nothing of either: the cut before the run, seen already.)

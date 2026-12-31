@@ -55,8 +55,9 @@ const KEY_PREFIX: u32 = 0x636f_0000;
 /// The segment key of a table: `KEY_PREFIX`, then k and base, a byte each
 /// (`ipcs -m` shows 0x636f0709 for h7 base 9). The top bit of the k byte is
 /// set for QTM (0x636f8709), the next one for ATM (0x636f4709), both for CW
-/// (0x636fc709), and the one after them for dense codes (0x636f6707), so that
-/// the tables of every layout can be loaded at once.
+/// (0x636fc709), the fourth one for STM (0x636f1709), and the third one for
+/// dense codes (0x636f6707), so that the tables of every layout can be loaded
+/// at once.
 #[must_use]
 pub fn table_key(meta: &H48Meta) -> u32 {
     let metric = match meta.metric {
@@ -64,6 +65,7 @@ pub fn table_key(meta: &H48Meta) -> u32 {
         Metric::Qtm => 0x8000,
         Metric::Atm => 0x4000,
         Metric::Cw => 0xC000,
+        Metric::Stm => 0x1000,
     };
     let codes = match meta.codes {
         Codes::Min => 0,
@@ -978,6 +980,8 @@ mod tests {
         assert_eq!(of(9, Metric::Atm, Codes::Min), 0x636f_4709);
         assert_eq!(of(7, Metric::Atm, Codes::Dense), 0x636f_6707);
         assert_eq!(of(14, Metric::Cw, Codes::Min), 0x636f_c70e);
+        assert_eq!(of(9, Metric::Stm, Codes::Min), 0x636f_1709);
+        assert_eq!(of(8, Metric::Stm, Codes::Dense), 0x636f_3708);
         assert_eq!(parse_key("0x636f0709"), Some(0x636f_0709));
         assert_eq!(parse_key("1668220681"), Some(0x636f_0709));
         for bad in ["0", "0x0", "x", "0x100000000", "-1", ""] {

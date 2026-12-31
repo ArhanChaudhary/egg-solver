@@ -201,9 +201,9 @@ impl Cocsep {
     /// The table with the depths of `metric`: `generate` for HTM; for the
     /// others the same classes and symmetries (which index the H48 tables of
     /// every metric) with the depths of a BFS over the metric's own moves,
-    /// the 12 quarter turns in QTM and the 45 turns of an axis in ATM (up to
-    /// 10 in QTM and 9 in HTM and ATM; the packed entries hold up to 15). In
-    /// CW, where the coordinates of a class are not equally far from solved,
+    /// the 12 quarter turns in QTM, the 45 turns of an axis in ATM and the 27
+    /// turns of a face or slice in STM (up to 10 in QTM and 9 in HTM, ATM and
+    /// STM; the packed entries hold up to 15). In CW, where the coordinates of a class are not equally far from solved,
     /// of a BFS over the coordinates (`clockwise_depths`).
     ///
     /// # Errors
@@ -215,6 +215,7 @@ impl Cocsep {
             Metric::Htm => return Ok(table),
             Metric::Qtm => depths_by(&table, &crate::gen::QUARTER_MOVES)?,
             Metric::Atm => depths_by(&table, &crate::gen::AXIS_MOVES)?,
+            Metric::Stm => depths_by(&table, &crate::gen::SLICE_MOVES)?,
             Metric::Cw => clockwise_depths()?,
         };
         table.distribution = distribution_of_depths(&depths)?;
@@ -902,6 +903,7 @@ pub fn default_base(k: u32) -> u8 {
 /// * ATM: distances are shorter and closer together. The fastest to search
 ///   for h5..h7; below, base 7 saves little and takes 15 to 30 times as long
 ///   to generate. From h8 on extrapolated.
+/// * STM: distances are between those of ATM and HTM. Not tuned yet.
 /// * CW: distances are the longest. The fastest to search for h0..h7, from h8
 ///   on extrapolated.
 #[must_use]
@@ -910,6 +912,7 @@ pub fn default_base_metric(k: u32, metric: Metric) -> u8 {
         Metric::Htm => default_base(k),
         Metric::Qtm => [9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12][k as usize],
         Metric::Atm => [6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8][k as usize],
+        Metric::Stm => [6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9][k as usize],
         Metric::Cw => [11, 12, 12, 13, 13, 14, 14, 14, 15, 15, 15, 16][k as usize],
     }
 }
@@ -943,7 +946,7 @@ pub enum Codes {
     /// (`H48Table`).
     #[default]
     Min,
-    /// More entries in the same bytes, for the ATM search alone (`dense`).
+    /// More entries in the same bytes, for ATM and STM searches (`dense`).
     Dense,
 }
 
@@ -952,7 +955,7 @@ impl Codes {
     #[must_use]
     pub const fn best(k: u32, metric: Metric) -> Codes {
         match metric {
-            Metric::Atm if k <= crate::dense::MAX_K => Codes::Dense,
+            Metric::Atm | Metric::Stm if k <= crate::dense::MAX_K => Codes::Dense,
             _ => Codes::Min,
         }
     }
@@ -1194,7 +1197,7 @@ pub fn meta_path(path: &str) -> String {
 
 /// Read a table's `k`, `base` and metric: from the file's trailer (`file`),
 /// else from its sidecar meta file (`meta_path`: `k base`, or `k base qtm`
-/// for a QTM table, `k base atm` for an ATM one, `k base cw` for a CW one).
+/// for a QTM table, or `atm`, `stm` or `cw`).
 ///
 /// # Errors
 /// If neither can be read, or they do not hold `k <= 11` and a base of at
@@ -1563,7 +1566,7 @@ mod tests {
             "x 8",
             "0 -1",
             "",
-            "0 8 stm",
+            "0 8 etm",
             "0 8 qtm x",
         ] {
             assert!(open_with(bad).is_err(), "meta {bad:?}");

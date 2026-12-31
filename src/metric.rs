@@ -6,6 +6,10 @@
 //! * ATM (axial-turn metric): the turns of two opposite faces together are
 //!   one move, by any amounts (`U`, `U2 D`, `R' L`): the length is the
 //!   number of runs of turns about one axis.
+//! * STM (slice-turn metric): any turn of a slice is one move, like one of a
+//!   face. A slice turned by itself is both faces next to it turned together
+//!   the other way (`M'` is `R L'`), and the whole cube with them. Other turns
+//!   of two opposite faces are two moves.
 //! * CW (clockwise turns only): the moves are the six clockwise quarter
 //!   turns. `U2` is written `U U` and `U'` is `U U U`: a turn of a face
 //!   costs one, two or three.
@@ -22,7 +26,8 @@
 //! same QTM length: `X X` is `X2`, and three turns of one axis (`U D U`) are
 //! two (`U2 D`). God's number is 20 in HTM and 26 in QTM. ATM has a search
 //! of its own, over the 45 turns of an axis (`atm`); its God's number is
-//! at most HTM's. CW has one too, over its six moves (`cw`); 60 moves are
+//! at most HTM's. That of STM is the same, with 18 of these turns charged two
+//! moves. CW has one too, over its six moves (`cw`); 60 moves are
 //! enough there (three for each of 20 face turns), far fewer suffice.
 //!
 //! Every quarter turn is an odd permutation of the corners (a 4-cycle), and
@@ -30,14 +35,15 @@
 //! cube have the parity of its corner permutation: iterations step by two.
 //!
 //! Table values of one metric are lower bounds for another only one way: an
-//! ATM distance is at most the HTM distance (a face turn is one ATM move),
-//! which is at most the QTM distance (a half turn is one HTM move but two
-//! QTM moves), which is at most the CW distance (a clockwise turn is a
-//! quarter turn). So ATM tables can bound a search in every metric, HTM
-//! tables all but ATM, QTM tables QTM and CW, and CW tables only CW.
+//! ATM distance is at most the STM distance (a turn of a face or slice is one
+//! ATM move), which is at most the HTM distance (a face turn is one STM move),
+//! which is at most the QTM distance (a half turn is one HTM move but two QTM
+//! moves), which is at most the CW distance (a clockwise turn is a quarter
+//! turn). So the tables of a metric can bound a search in it and in those
+//! after it: ATM, STM, HTM, QTM, CW.
 
 /// A move metric (see the module docs). (In JSON: `"htm"`, `"qtm"`,
-/// `"atm"` or `"cw"`.)
+/// `"atm"`, `"cw"` or `"stm"`.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "cli",
@@ -54,13 +60,21 @@ pub enum Metric {
     Atm,
     /// Clockwise quarter turns only.
     Cw,
+    /// Slice-turn metric: every turn of a face or of a slice is one move.
+    Stm,
 }
 
 impl Metric {
     /// Every metric.
-    pub const ALL: [Metric; 4] = [Metric::Htm, Metric::Qtm, Metric::Atm, Metric::Cw];
+    pub const ALL: [Metric; 5] = [
+        Metric::Htm,
+        Metric::Qtm,
+        Metric::Atm,
+        Metric::Cw,
+        Metric::Stm,
+    ];
 
-    /// The metric's name: `htm`, `qtm`, `atm` or `cw`.
+    /// The metric's name: `htm`, `qtm`, `atm`, `cw` or `stm`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -68,6 +82,7 @@ impl Metric {
             Metric::Qtm => "qtm",
             Metric::Atm => "atm",
             Metric::Cw => "cw",
+            Metric::Stm => "stm",
         }
     }
 
@@ -80,6 +95,7 @@ impl Metric {
             Metric::Qtm => " qtm",
             Metric::Atm => " atm",
             Metric::Cw => " cw",
+            Metric::Stm => " stm",
         }
     }
 
@@ -91,11 +107,12 @@ impl Metric {
             Metric::Qtm => "quarter-turn metric",
             Metric::Atm => "axial-turn metric",
             Metric::Cw => "clockwise quarter turns only",
+            Metric::Stm => "slice-turn metric",
         }
     }
 
-    /// The metric named `name` (`htm`, `qtm`, `atm` or `cw`, also called `ctm`,
-    /// the clockwise-turn metric; any case).
+    /// The metric named `name` (`htm`, `qtm`, `atm`, `stm` or `cw`, also called
+    /// `ctm`, the clockwise-turn metric; any case).
     #[must_use]
     pub fn parse(name: &str) -> Option<Metric> {
         let name = name.trim();
@@ -108,7 +125,7 @@ impl Metric {
     }
 
     /// The suffix of a length in this metric, as in "18f", "22q",
-    /// "14a" and "27c".
+    /// "14a", "27c" and "16s".
     #[must_use]
     pub const fn suffix(self) -> char {
         match self {
@@ -116,6 +133,7 @@ impl Metric {
             Metric::Qtm => 'q',
             Metric::Atm => 'a',
             Metric::Cw => 'c',
+            Metric::Stm => 's',
         }
     }
 
@@ -125,8 +143,15 @@ impl Metric {
         matches!(self, Metric::Qtm)
     }
 
+    /// Whether the search is over the turns of an axis (`atm`).
+    #[must_use]
+    pub const fn turns_axes(self) -> bool {
+        matches!(self, Metric::Atm | Metric::Stm)
+    }
+
     /// The length of a move sequence (of moves numbered as `cubie::Move`)
-    /// in this metric.
+    /// in this metric. (In STM a run of turns about one axis has that of what
+    /// it does in all.)
     #[must_use]
     pub fn length(self, moves: &[u8]) -> usize {
         match self {
@@ -137,6 +162,11 @@ impl Metric {
                 .sum(),
             Metric::Atm => moves.chunk_by(|a, b| a / 6 == b / 6).count(),
             Metric::Cw => moves.iter().map(|&mv| usize::from(mv % 3 + 1)).sum(),
+            Metric::Stm => moves
+                .chunk_by(|a, b| a / 6 == b / 6)
+                .filter_map(crate::atm::moves::from_face_turns)
+                .map(|mv| usize::from(crate::atm::moves::slice_cost(mv.into())))
+                .sum(),
         }
     }
 
@@ -162,12 +192,12 @@ impl Metric {
     }
 
     /// The last target a search tries: no position needs more moves. God's
-    /// number in HTM (20) and QTM (26); in ATM HTM's and in CW three times
-    /// that, upper bounds.
+    /// number in HTM (20) and QTM (26); in ATM and STM HTM's and in CW three
+    /// times that, upper bounds.
     #[must_use]
     pub const fn max_target(self) -> u8 {
         match self {
-            Metric::Htm | Metric::Atm => crate::solver::MAX_TARGET,
+            Metric::Htm | Metric::Atm | Metric::Stm => crate::solver::MAX_TARGET,
             Metric::Qtm => crate::solver::MAX_TARGET_QTM,
             Metric::Cw => 3 * crate::solver::MAX_TARGET,
         }
@@ -190,7 +220,8 @@ impl Metric {
         match self {
             Metric::Cw => true,
             Metric::Qtm => !matches!(of, Metric::Cw),
-            Metric::Htm => matches!(of, Metric::Htm | Metric::Atm),
+            Metric::Htm => matches!(of, Metric::Htm | Metric::Stm | Metric::Atm),
+            Metric::Stm => matches!(of, Metric::Stm | Metric::Atm),
             Metric::Atm => matches!(of, Metric::Atm),
         }
     }
@@ -207,7 +238,7 @@ impl std::str::FromStr for Metric {
 
     fn from_str(text: &str) -> Result<Metric, String> {
         Metric::parse(text)
-            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm, atm or cw"))
+            .ok_or_else(|| format!("unknown metric {text:?}: expected htm, qtm, atm, stm or cw"))
     }
 }
 
@@ -283,6 +314,20 @@ mod tests {
         ] {
             assert_eq!(Metric::Atm.length(&moves(text)), length, "{text}");
         }
+        for (text, length) in [
+            ("", 0),
+            ("R", 1),
+            ("R L'", 1),
+            ("R2 L2", 1),
+            ("L' R U D' F2", 3),
+            ("R L", 2),
+            ("R L2", 2),
+            ("R L R2", 1),
+            ("R R'", 0),
+            ("R U D2 L", 4),
+        ] {
+            assert_eq!(Metric::Stm.length(&moves(text)), length, "{text}");
+        }
         assert_eq!(Metric::parse("QTM"), Some(Metric::Qtm));
         assert_eq!(Metric::parse("Atm"), Some(Metric::Atm));
         assert_eq!(Metric::parse("CW"), Some(Metric::Cw));
@@ -290,7 +335,8 @@ mod tests {
         assert_eq!(Metric::Cw.write(&moves("D U D R' R2")), moves("U D D R"));
         assert_eq!(Metric::Cw.write(&moves("F' R2")), moves("F F F R R"));
         assert_eq!(Metric::parse("htm"), Some(Metric::Htm));
-        assert_eq!(Metric::parse("stm"), None);
+        assert_eq!(Metric::parse("stm"), Some(Metric::Stm));
+        assert_eq!(Metric::parse("etm"), None);
         assert_eq!(Metric::default(), Metric::Htm);
         assert!(Metric::Qtm.admits(Metric::Htm) && Metric::Qtm.admits(Metric::Qtm));
         assert!(Metric::Htm.admits(Metric::Htm) && !Metric::Htm.admits(Metric::Qtm));
@@ -299,7 +345,19 @@ mod tests {
             assert!(Metric::Cw.admits(metric));
             assert_eq!(metric.admits(Metric::Cw), metric == Metric::Cw);
         }
-        assert!(!Metric::Atm.admits(Metric::Htm) && !Metric::Atm.admits(Metric::Qtm));
+        // (From the shortest distances to the longest.)
+        let order = [
+            Metric::Atm,
+            Metric::Stm,
+            Metric::Htm,
+            Metric::Qtm,
+            Metric::Cw,
+        ];
+        for (i, search) in order.into_iter().enumerate() {
+            for (j, table) in order.into_iter().enumerate() {
+                assert_eq!(search.admits(table), j <= i, "{search} {table}");
+            }
+        }
         for mv in 0..18u8 {
             assert_eq!(move_cost(false, mv), 1);
             assert_eq!(move_cost(true, mv), if mv % 3 == 1 { 2 } else { 1 });
@@ -342,6 +400,15 @@ mod tests {
             for metric in Metric::ALL {
                 assert!(metric.length(&out) <= metric.length(&seq));
             }
+            let lengths = [
+                Metric::Atm,
+                Metric::Stm,
+                Metric::Htm,
+                Metric::Qtm,
+                Metric::Cw,
+            ]
+            .map(|metric| metric.length(&out));
+            assert!(lengths.is_sorted(), "{out:?} {lengths:?}");
         }
     }
 }

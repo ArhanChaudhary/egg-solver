@@ -16,7 +16,7 @@
 //! table's metric (for `egg_solver_generate`: HTM), 1 HTM, 2 QTM (the
 //! quarter-turn metric, on any table but a CW one), 3 ATM (the axial-turn
 //! metric, on an ATM table), 4 CW (clockwise quarter turns only, on any
-//! table).
+//! table), 5 STM (the slice-turn metric, on an STM or ATM table).
 //! Callers that pass fewer arguments get 0 (wasm fills missing arguments
 //! with zeros).
 
@@ -102,7 +102,7 @@ pub extern "C" fn egg_solver_after_initialize() {
 struct State {
     /// The cocsep tables of HTM, QTM, ATM and CW, each made on first use
     /// (`corners`).
-    corners: [Option<Cocsep>; 4],
+    corners: [Option<Cocsep>; 5],
     table: Option<H48Table>,
     /// A table file being copied in by the caller (`egg_solver_table_buffer`).
     incoming: Option<Memory>,
@@ -113,7 +113,7 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    corners: [None, None, None, None],
+    corners: [None, None, None, None, None],
     table: None,
     incoming: None,
     output: String::new(),
@@ -127,13 +127,14 @@ fn state() -> MutexGuard<'static, State> {
 
 /// The cocsep table of `metric` in the state (`State::corners`), made now
 /// if it is not yet (it takes ~0.2 s).
-fn corners(corners: &mut [Option<Cocsep>; 4], metric: Metric) -> Result<&Cocsep, String> {
-    let [htm, qtm, atm, cw] = corners;
+fn corners(corners: &mut [Option<Cocsep>; 5], metric: Metric) -> Result<&Cocsep, String> {
+    let [htm, qtm, atm, cw, stm] = corners;
     let corners = match metric {
         Metric::Htm => htm,
         Metric::Qtm => qtm,
         Metric::Atm => atm,
         Metric::Cw => cw,
+        Metric::Stm => stm,
     };
     match corners {
         Some(corners) => Ok(corners),
@@ -150,8 +151,9 @@ fn metric_of(metric: u32, table: Option<&H48Table>) -> Result<Metric, String> {
         2 => Ok(Metric::Qtm),
         3 => Ok(Metric::Atm),
         4 => Ok(Metric::Cw),
+        5 => Ok(Metric::Stm),
         _ => Err(format!(
-            "metric {metric}: 0 (the table's), 1 (htm), 2 (qtm), 3 (atm) or 4 (cw)"
+            "metric {metric}: 0 (the table's), 1 (htm), 2 (qtm), 3 (atm), 4 (cw) or 5 (stm)"
         )),
     }
 }
@@ -502,6 +504,7 @@ fn generate_shares(metric: Metric, base: u8) -> Shares {
         Metric::Htm => (15, 300, 500),
         Metric::Qtm => (30, 450, 170),
         Metric::Atm => (6, 300, 500),
+        Metric::Stm => (10, 300, 400),
         Metric::Cw => (10, 300, 185),
     };
     Shares {

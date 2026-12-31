@@ -48,6 +48,10 @@
 //! prefix_depth)` leaves per root, from a shallower prefix
 //! (`PREFIX_DEPTH_ATM`).
 //!
+//! STM tables: the prefix BFS takes the 27 turns of a face or slice, and the
+//! passes the 45 turns of an axis, 18 of which are two moves (as half turns
+//! are in QTM). About `18.6^(base + 2 - prefix_depth)` leaves per root.
+//!
 //! CW tables, for every k: the prefix BFS runs over the 6 counterclockwise
 //! quarter turns, and the passes walk sequences of face turns as in QTM, a
 //! turn costing as many moves as it has counterclockwise quarter turns.
@@ -60,7 +64,7 @@
 
 use super::{
     clear, decode_index, for_chunks, Chunks, Step, AXIS_MOVES, COUNTERCLOCKWISE_MOVES, EMPTY,
-    QUARTER_MOVES, RING,
+    QUARTER_MOVES, RING, SLICE_MOVES,
 };
 use crate::atm::moves as axis;
 use crate::coord::{cocsep, h11_key, index_sym, reduce_key, IndexShape, N_MSPLIT, N_SLOTS};
@@ -88,6 +92,8 @@ const PREFIX_DEPTH_QTM: u8 = 10;
 /// `PREFIX_DEPTH` of ATM tables (ATM depth 6 has about as many entries as
 /// HTM depth 8).
 const PREFIX_DEPTH_ATM: u8 = 6;
+/// `PREFIX_DEPTH` of STM tables.
+const PREFIX_DEPTH_STM: u8 = 7;
 /// `PREFIX_DEPTH` of CW tables.
 const PREFIX_DEPTH_CW: u8 = 11;
 /// Fewest moves that the last pass walks from each root. A root costs its
@@ -123,6 +129,7 @@ impl Settings {
             Metric::Htm => PREFIX_DEPTH,
             Metric::Qtm => PREFIX_DEPTH_QTM,
             Metric::Atm => PREFIX_DEPTH_ATM,
+            Metric::Stm => PREFIX_DEPTH_STM,
             Metric::Cw => PREFIX_DEPTH_CW,
         };
         let deepest = base.saturating_add(2).saturating_sub(LAST_PASS_MOVES);
@@ -190,7 +197,7 @@ struct Prefix {
     levels: Vec<Vec<u64>>,
     /// Per coset of the last level (a root of the passes), the moves that
     /// leave the prefix: the first moves of its paths (bits by `Move` index,
-    /// in ATM by `atm::moves`). None if a smaller key stands for the same
+    /// in ATM and STM by `atm::moves`). None if a smaller key stands for the same
     /// coset.
     root_moves: Vec<u64>,
 }
@@ -647,9 +654,9 @@ impl Run<'_, '_> {
         }
     }
 
-    /// `walk` in ATM: `remaining` more turns of an axis (`moves`: those
-    /// allowed next).
-    fn walk_axes<const DENSE: bool>(
+    /// `walk` in STM if `STM`, else in ATM: `remaining` more moves, by turns of
+    /// an axis (`moves`: those allowed next).
+    fn walk_axes<const STM: bool, const DENSE: bool>(
         &self,
         c: Cube,
         mut moves: u64,
@@ -659,17 +666,22 @@ impl Run<'_, '_> {
         while moves != 0 {
             let mv = moves.trailing_zeros() as usize;
             moves ^= moves.isolate_lowest_one();
+            let cost = if STM { axis::slice_cost(mv) } else { 1 };
+            if cost > remaining {
+                continue;
+            }
             let child = axis::apply(c, mv);
             let allowed = axis::ALL_MOVES & !axis::axis_moves(mv / axis::PER_AXIS);
-            match remaining {
-                0 | 1 => self.mark_leaf(child, marker),
-                2 => self.mark_axis_leaves(child, allowed, marker),
-                _ => self.walk_axes(child, allowed, remaining - 1, marker),
+            match remaining - cost {
+                0 => self.mark_leaf(child, marker),
+                1 if STM => self.mark_axis_leaves(child, allowed & !axis::DOUBLES, marker),
+                1 => self.mark_axis_leaves(child, allowed, marker),
+                left => self.walk_axes::<STM, DENSE>(child, allowed, left, marker),
             }
         }
     }
 
-    /// `mark_leaves` in ATM.
+    /// `mark_leaves` in ATM and STM.
     #[inline(never)]
     fn mark_axis_leaves<const DENSE: bool>(
         &self,
@@ -703,7 +715,8 @@ impl Run<'_, '_> {
         match metric {
             Metric::Htm => self.walk::<Htm, DENSE>(c, faces, remaining, marker),
             Metric::Qtm => self.walk::<Qtm, DENSE>(c, faces, remaining, marker),
-            Metric::Atm => self.walk_axes(c, moves, remaining, marker),
+            Metric::Atm => self.walk_axes::<false, DENSE>(c, moves, remaining, marker),
+            Metric::Stm => self.walk_axes::<true, DENSE>(c, moves, remaining, marker),
             Metric::Cw => self.walk::<Counterclockwise, DENSE>(c, faces, remaining, marker),
         }
     }
@@ -847,7 +860,7 @@ impl<'c> Generator<'c> {
         let max_base = metric.max_base();
         if codes == Codes::Dense && Codes::best(k, metric) != codes {
             return Err(TableError::Generate(format!(
-                "h{k} {metric}: dense tables hold ATM distances, up to h{}",
+                "h{k} {metric}: dense tables hold ATM or STM distances, up to h{}",
                 dense::MAX_K
             )));
         }
@@ -866,6 +879,7 @@ impl<'c> Generator<'c> {
                 Prefix::build::<false, _, _>(corners, &settings, &QUARTER_MOVES, faces, 2)
             }
             Metric::Atm => Prefix::build::<false, _, _>(corners, &settings, axes, axes, 2),
+            Metric::Stm => Prefix::build::<false, _, _>(corners, &settings, &SLICE_MOVES, axes, 2),
             Metric::Cw => {
                 Prefix::build::<true, _, _>(corners, &settings, &COUNTERCLOCKWISE_MOVES, faces, 4)
             }

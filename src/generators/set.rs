@@ -142,7 +142,7 @@ impl GeneratorSet {
     /// nothing.
     ///
     /// # Errors
-    /// If a generator cannot be read, the metric is ATM, or there are no
+    /// If a generator cannot be read, the metric is ATM or STM, or there are no
     /// moves or too many.
     pub fn parse(text: &str, metric: Metric) -> Result<GeneratorSet, SetError> {
         let generators = text
@@ -150,7 +150,7 @@ impl GeneratorSet {
             .filter(|part| !part.trim().is_empty())
             .map(Generator::new)
             .collect::<Result<Vec<_>, _>>()?;
-        if metric == Metric::Atm {
+        if metric.turns_axes() {
             return Err(SetError::Metric(metric));
         }
         let mut seen = HashSet::new();
@@ -161,7 +161,7 @@ impl GeneratorSet {
                 let is_move = match metric {
                     Metric::Qtm => power == 1 || power == order - 1,
                     Metric::Cw => power == 1,
-                    Metric::Htm | Metric::Atm => true,
+                    Metric::Htm | Metric::Atm | Metric::Stm => true,
                 };
                 if is_move && seen.insert(effect) {
                     let backwards = metric != Metric::Cw && power > order / 2;

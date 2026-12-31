@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 
 /// The corner table with depths of `metric` (made once each).
 pub fn corners(metric: Metric) -> &'static Cocsep {
-    static TABLES: [OnceLock<Cocsep>; 4] = [const { OnceLock::new() }; 4];
+    static TABLES: [OnceLock<Cocsep>; 5] = [const { OnceLock::new() }; 5];
     TABLES[metric as usize].get_or_init(|| Cocsep::generate_metric(metric).unwrap())
 }
 
@@ -40,7 +40,7 @@ pub fn new_h0(metric: Metric, base: u8) -> H48Table {
 
 /// h0 of `metric` with `base`, at most 16 (made once each).
 pub fn h0(metric: Metric, base: u8) -> &'static H48Table {
-    static TABLES: [[OnceLock<H48Table>; 17]; 4] = [const { [const { OnceLock::new() }; 17] }; 4];
+    static TABLES: [[OnceLock<H48Table>; 17]; 5] = [const { [const { OnceLock::new() }; 17] }; 5];
     TABLES[metric as usize][usize::from(base)].get_or_init(|| new_h0(metric, base))
 }
 

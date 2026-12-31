@@ -114,7 +114,7 @@ impl SymFilter {
         filter
     }
 
-    /// The filter without `dedup` (only `keep`): for the QTM search, whose
+    /// The filter without `dedup` (only `keep`): for the QTM and STM searches, whose
     /// jobs of one length can differ in cost, where the module's argument
     /// for `dedup` does not hold.
     #[must_use]
@@ -207,7 +207,7 @@ impl SymFilter {
         true
     }
 
-    /// `keep` for a job of turns of an axis (ATM, `atm::moves`). Consecutive
+    /// `keep` for a job of turns of an axis (ATM and STM, `atm::moves`). Consecutive
     /// moves turn different axes, so the image of a job is canonical as it
     /// is, and that of a prefix is a prefix of the image.
     #[must_use]

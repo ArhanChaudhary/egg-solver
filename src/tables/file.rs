@@ -7,14 +7,15 @@
 //! the code `distribution` and `checksum` of the data when known), padded
 //! with NUL bytes. Unknown keys are ignored, but not unknown layouts: a
 //! variant table must not be read as an h48 one. The layouts are `h48` (the
-//! index layout of `coord`, HTM distances), `h48-qtm`, `h48-atm` and `h48-cw`
-//! (the same with distances in that metric, which are no lower bounds for
-//! every search: `metric`) and `h48-atm-dense-halves` (`dense`).
+//! index layout of `coord`, HTM distances), `h48-qtm`, `h48-atm`, `h48-stm` and
+//! `h48-cw` (the same with distances in that metric, which are no lower bounds
+//! for every search: `metric`), `h48-atm-dense-halves` and
+//! `h48-stm-dense-halves` (`dense`).
 //!
 //! Files on hugetlbfs are whole 1 GiB pages; their trailer sits in the
 //! slack after the data, so that a table without one can be stamped in place
 //! (`gen stamp`). Tables without a trailer are described by a `<path>.meta`
-//! sidecar (`k base`, or `k base qtm`, `atm` or `cw`), or, for tables on
+//! sidecar (`k base`, or `k base qtm`, `atm`, `stm` or `cw`), or, for tables on
 //! hugetlbfs (and `/mnt/huge` paths), by `tables/<name>.hugemeta` in the build
 //! folder. A table can also be loaded
 //! into a shared memory segment that outlives the process (`LoadMode::Shm`,
@@ -34,12 +35,14 @@ pub(crate) const MAGIC: &str = "egg-solver h48 table v1\n";
 const LEGACY_MAGIC: &str = "cubeopt h48 table v1\n";
 /// The index layout of the tables this code reads and writes.
 pub const LAYOUT: &str = "h48";
-/// `LAYOUT` with QTM, ATM and CW distances (see the module docs).
+/// `LAYOUT` with QTM, ATM, STM and CW distances (see the module docs).
 pub const LAYOUT_QTM: &str = "h48-qtm";
 pub const LAYOUT_ATM: &str = "h48-atm";
+pub const LAYOUT_STM: &str = "h48-stm";
 pub const LAYOUT_CW: &str = "h48-cw";
-/// The layout of `dense`, with ATM distances.
+/// The layout of `dense`, with ATM and STM distances.
 pub const LAYOUT_ATM_DENSE: &str = "h48-atm-dense-halves";
+pub const LAYOUT_STM_DENSE: &str = "h48-stm-dense-halves";
 
 /// Page size of hugetlbfs mounts used for tables (files there are whole pages).
 pub const HUGE_PAGE: u64 = 1 << 30;
@@ -191,14 +194,14 @@ pub enum TableError {
     Generate(String),
     /// A search in a metric whose distances the table's values do not bound
     /// (QTM tables cannot bound an HTM search, CW tables bound only a CW
-    /// one, and an ATM search needs ATM tables).
+    /// one, and an ATM search needs ATM tables: `Metric::admits`).
     #[error("{table} table values are not lower bounds on {search} distances")]
     WrongMetric {
         search: crate::metric::Metric,
         table: crate::metric::Metric,
     },
-    /// A dense table, which only an ATM search reads, in another metric.
-    #[error("the table's layout is for the ATM search alone, not {0}")]
+    /// A dense table, which only ATM and STM searches read, in another metric.
+    #[error("the table's layout is for ATM and STM searches alone, not {0}")]
     DenseTable(crate::metric::Metric),
 }
 
@@ -233,6 +236,8 @@ fn layout(metric: Metric, codes: Codes) -> &'static str {
         (Metric::Qtm, _) => LAYOUT_QTM,
         (Metric::Atm, Codes::Min) => LAYOUT_ATM,
         (Metric::Atm, Codes::Dense) => LAYOUT_ATM_DENSE,
+        (Metric::Stm, Codes::Min) => LAYOUT_STM,
+        (Metric::Stm, Codes::Dense) => LAYOUT_STM_DENSE,
         (Metric::Cw, _) => LAYOUT_CW,
     }
 }
@@ -311,8 +316,12 @@ impl Trailer {
                 "layout" if values == [LAYOUT_QTM] => metric = Metric::Qtm,
                 "layout" if values == [LAYOUT_ATM] => metric = Metric::Atm,
                 "layout" if values == [LAYOUT_CW] => metric = Metric::Cw,
+                "layout" if values == [LAYOUT_STM] => metric = Metric::Stm,
                 "layout" if values == [LAYOUT_ATM_DENSE] => {
                     (metric, codes) = (Metric::Atm, Codes::Dense);
+                }
+                "layout" if values == [LAYOUT_STM_DENSE] => {
+                    (metric, codes) = (Metric::Stm, Codes::Dense);
                 }
                 "layout" => {
                     return Err(invalid(&format!("unsupported layout {values:?}")));

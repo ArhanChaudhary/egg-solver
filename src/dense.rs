@@ -1,4 +1,4 @@
-//! The dense layout of ATM tables (`tables::Codes::Dense`): in the bytes of
+//! The dense layout of ATM and STM tables (`tables::Codes::Dense`): in the bytes of
 //! hk, 1.6 times as many entries, each the minimum over fewer cosets.
 //!
 //! ATM depths lie close together: in h7 of base 7, 98% of the entries are 9
@@ -25,7 +25,7 @@
 //! from one another, as far as possible. (`U2 D2` is a half turn of the
 //! E-slice and one of the whole cube, which changes no coset's depth: it
 //! swaps the edges `FR` and `BL`, and `FL` and `BR`, and leaves the corner
-//! class as it is.) They are one move apart, so that cosets near the solved
+//! class as it is.) They are one move apart in both metrics, so that cosets near the solved
 //! one share an entry with others that are near. In h7, 65% of the entries
 //! are at least 10, against 45% if they merge msplits alike in three
 //! positions.
@@ -544,11 +544,18 @@ mod tests {
         assert!(turns > 10_000, "{turns}");
     }
 
-    /// Tables with a small base against brute force: the depth of every entry
-    /// within `base + 2` moves, by all sequences of so many.
+    /// Tables with a small base against brute force.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn tables_match_brute_force() {
+        check_tables(Metric::Atm);
+        check_tables(Metric::Stm);
+    }
+
+    /// Check the depth of every entry within `base + 2` moves, by all
+    /// sequences of so many.
+    fn check_tables(metric: Metric) {
+        /// (`last`: the axis last turned, `AXES` if it can be turned again.)
         fn walk(
             corners: &Cocsep,
             cube: Cube,
@@ -562,8 +569,16 @@ mod tests {
                 *known = depth.min(*known);
             });
             if depth < most {
-                for mv in (0..moves::N_MOVES).filter(|mv| mv / moves::PER_AXIS != last) {
-                    let axis = mv / moves::PER_AXIS;
+                let stm = corners.metric() == Metric::Stm;
+                let is_move = |&mv: &usize| {
+                    mv / moves::PER_AXIS != last && moves::slice_cost(mv) <= 1 + u8::from(!stm)
+                };
+                for mv in (0..moves::N_MOVES).filter(is_move) {
+                    let axis = if stm {
+                        moves::AXES
+                    } else {
+                        mv / moves::PER_AXIS
+                    };
                     walk(
                         corners,
                         moves::apply(cube, mv),
@@ -575,7 +590,7 @@ mod tests {
                 }
             }
         }
-        let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
+        let corners = Cocsep::generate_metric(metric).unwrap();
         let base = 2;
         let mut entries = HashMap::new();
         walk(&corners, Cube::solved(), 3, 0, base + 2, &mut entries);
@@ -587,8 +602,7 @@ mod tests {
                 *least = depth.min(*least);
             }
             let depth_of = |index: u64| depths.get(&index).copied().unwrap_or(base + 3);
-            let table =
-                crate::generate_best_table(&corners, k, base, Metric::Atm, 4, false).unwrap();
+            let table = crate::generate_best_table(&corners, k, base, metric, 4, false).unwrap();
             let mut counts = [0u64; 4];
             let near_lines: HashSet<u64> = depths.keys().map(|x| x >> LINE_SHIFT).collect();
             // SAFETY: the table is no longer written.
@@ -626,13 +640,18 @@ mod tests {
     }
 
     /// The searches find solutions of the same lengths on a dense table as on
-    /// an h48 one, and only ATM searches take it.
+    /// an h48 one, and only ATM and STM searches take it.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn searches_on_dense_tables() {
-        let corners = Cocsep::generate_metric(Metric::Atm).unwrap();
-        let table = crate::generate_table_metric(&corners, 1, 5, Metric::Atm, 4, false).unwrap();
-        let dense = crate::generate_best_table(&corners, 1, 5, Metric::Atm, 4, false).unwrap();
+        check_searches(Metric::Atm, 5);
+        check_searches(Metric::Stm, 6);
+    }
+
+    fn check_searches(metric: Metric, base: u8) {
+        let corners = Cocsep::generate_metric(metric).unwrap();
+        let table = crate::generate_table_metric(&corners, 1, base, metric, 4, false).unwrap();
+        let dense = crate::generate_best_table(&corners, 1, base, metric, 4, false).unwrap();
         let htm_corners = Cocsep::generate().unwrap();
         let solvers = [
             Solver::new(&corners, &table),
@@ -647,28 +666,28 @@ mod tests {
             })
             .collect();
         let lengths = solvers.map(|solver| {
-            assert_eq!(solver.metric(), Metric::Atm);
+            assert_eq!(solver.metric(), metric);
             let lengths: Vec<usize> = cubes
                 .iter()
                 .map(|cube| {
                     let moves = solver.solve(cube).0.unwrap();
                     assert_eq!(cube.apply_moves(&moves).unwrap(), CubieCube::SOLVED);
-                    Metric::Atm.length(&moves)
+                    metric.length(&moves)
                 })
                 .collect();
             let found = std::sync::Mutex::new(vec![0; cubes.len()]);
             let get = |i: usize| cubes.get(i).copied();
             crate::lanes::share::solve_all(&solver, &get, 3, 5, 2, &|i, moves, _, _| {
-                found.lock().unwrap()[i] = Metric::Atm.length(&moves.unwrap());
+                found.lock().unwrap()[i] = metric.length(&moves.unwrap());
             })
             .unwrap();
             assert_eq!(found.into_inner().unwrap(), lengths);
             lengths
         });
         assert!(lengths.iter().all(|x| *x == lengths[0]));
-        for metric in Metric::ALL {
-            let solver = Solver::with_metric(&corners, &dense, metric);
-            assert_eq!(solver.is_ok(), metric == Metric::Atm);
+        for search in Metric::ALL {
+            let solver = Solver::with_metric(&corners, &dense, search);
+            assert_eq!(solver.is_ok(), search == metric || search == Metric::Stm);
         }
     }
 }

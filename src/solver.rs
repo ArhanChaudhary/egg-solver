@@ -389,29 +389,28 @@ impl<'a> Solver<'a> {
 
     /// A solver with the tables' metric: CW if the table or the corner table
     /// holds CW distances (which bound no other), else QTM if one holds QTM
-    /// distances (likewise), ATM if both hold ATM distances, else HTM.
-    /// (`with_metric` chooses it.) A dense table is searched in ATM, without
-    /// the corner depths if they are not of ATM.
+    /// distances (likewise), then HTM and STM, and ATM if both hold ATM
+    /// distances. (`with_metric` chooses it.) A dense table is searched in its
+    /// own metric, without the corner depths if they do not bound that.
     #[must_use]
     pub fn new(corners: &'a Cocsep, table: &'a H48Table) -> Solver<'a> {
-        let metric = match (table.meta.metric, corners.metric()) {
-            _ if table.meta.codes == Codes::Dense => Metric::Atm,
-            (Metric::Cw, _) | (_, Metric::Cw) => Metric::Cw,
-            (Metric::Qtm, _) | (_, Metric::Qtm) => Metric::Qtm,
-            (Metric::Atm, Metric::Atm) => Metric::Atm,
-            _ => Metric::Htm,
+        let (of_table, of_corners) = (table.meta.metric, corners.metric());
+        let metric = if table.meta.codes == Codes::Dense || of_table.admits(of_corners) {
+            of_table
+        } else {
+            of_corners
         };
         Solver::build(corners, table, metric)
     }
 
     /// A solver of `metric`: CW on any tables, QTM on any but CW ones, HTM on
-    /// HTM or ATM tables, ATM on ATM tables (`Metric::admits`). Dense tables
-    /// are for ATM alone.
+    /// HTM, STM or ATM tables, STM on STM or ATM tables, ATM on ATM tables
+    /// (`Metric::admits`). Dense tables are for ATM and STM alone.
     ///
     /// # Errors
     /// `TableError::WrongMetric` for a table or corner table whose values are
     /// not lower bounds on distances in `metric`, `TableError::DenseTable` for
-    /// a dense table in another metric than ATM.
+    /// a dense table in another metric than ATM and STM.
     pub fn with_metric(
         corners: &'a Cocsep,
         table: &'a H48Table,
@@ -425,7 +424,7 @@ impl<'a> Solver<'a> {
                 });
             }
         }
-        if table.meta.codes == Codes::Dense && metric != Metric::Atm {
+        if table.meta.codes == Codes::Dense && !metric.turns_axes() {
             return Err(TableError::DenseTable(metric));
         }
         Ok(Solver::build(corners, table, metric))
@@ -450,7 +449,7 @@ impl<'a> Solver<'a> {
             base,
             max_value: match metric {
                 Metric::Htm => base + 3,
-                Metric::Qtm | Metric::Atm | Metric::Cw => (base + 3).max(corners.max_depth()),
+                _ => (base + 3).max(corners.max_depth()),
             },
             metric,
             sym_start: true,
@@ -464,8 +463,8 @@ impl<'a> Solver<'a> {
     }
 
     /// The job filter of a cube (`symstart`), or none if `sym_start` is off.
-    /// (In QTM without `dedup`: jobs of one length can differ in cost there,
-    /// and `symstart`'s argument for it assumes they do not.) `other`: the
+    /// (In QTM and STM without `dedup`: jobs of one length can differ in cost
+    /// there, and `symstart`'s argument for it assumes they do not.) `other`: the
     /// cube's inverse, in CW its twin (`cw`).
     #[must_use]
     pub fn sym_filter(&self, cube: Cube, other: Cube) -> SymFilter {
@@ -474,7 +473,7 @@ impl<'a> Solver<'a> {
         }
         match self.metric {
             Metric::Htm | Metric::Atm => SymFilter::new(cube, other),
-            Metric::Qtm => SymFilter::new(cube, other).without_dedup(),
+            Metric::Qtm | Metric::Stm => SymFilter::new(cube, other).without_dedup(),
             Metric::Cw => SymFilter::clockwise(cube, other),
         }
     }
@@ -684,8 +683,8 @@ impl<'a> Solver<'a> {
 
     /// Find one optimal solution: `None` if there is none within
     /// `MAX_TARGET` moves (`MAX_TARGET_QTM` in QTM; an unsolvable cube, or
-    /// a table whose bounds are too high). A QTM, ATM or CW solution is in
-    /// canonical form (`Metric::write`).
+    /// a table whose bounds are too high). A solution in
+    /// another metric than HTM is in canonical form (`Metric::write`).
     #[must_use]
     pub fn solve(&self, cube: &CubieCube) -> (Option<Vec<u8>>, Stats) {
         match self.metric {
@@ -695,6 +694,7 @@ impl<'a> Solver<'a> {
                 (solution.map(|moves| crate::metric::simplify(&moves)), stats)
             }
             Metric::Atm => self.solve_axes::<false>(cube),
+            Metric::Stm => self.solve_axes::<true>(cube),
             Metric::Cw => self.solve_cw(cube),
         }
     }
@@ -798,6 +798,7 @@ impl<'a> Solver<'a> {
             Metric::Htm => self.all_metric::<false>(cube, options),
             Metric::Qtm => self.all_metric::<true>(cube, options),
             Metric::Atm => self.all_axes::<false>(cube, options),
+            Metric::Stm => self.all_axes::<true>(cube, options),
             Metric::Cw => self.all_cw(cube, options),
         }
     }

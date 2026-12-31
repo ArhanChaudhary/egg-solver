@@ -17,13 +17,13 @@
 //! * `coord`: coordinates, the table indices of a cube.
 //! * `tables`: the corner table and the big H48 table (and its files,
 //!   `tables::file`); `gen` builds the latter, for any k.
-//! * `metric`: the half-turn (HTM, default), quarter-turn (QTM) and
-//!   axial-turn (ATM) metrics, and clockwise turns only (CW).
+//! * `metric`: the half-turn (HTM, default), quarter-turn (QTM), axial-turn
+//!   (ATM) and slice-turn (STM) metrics, and clockwise turns only (CW).
 //! * `solver`: a plain recursive IDA*, the reference search.
 //! * `lanes`: the fast search: many cubes per thread, interleaved so that
 //!   table loads overlap; `lanes::share` lets all threads work on a few
 //!   cubes.
-//! * `atm`, `cw`: the searches in ATM and CW, which `solver` and `lanes`
+//! * `atm`, `cw`: the searches in ATM and STM and in CW, which `solver` and `lanes`
 //!   start (`pool`, `reference`: what they share).
 //! * `symstart`: for cubes with a symmetry, one job of each class of
 //!   equivalent job prefixes.
@@ -239,7 +239,7 @@ pub fn generate_table_metric(
 }
 
 /// The table hk of `metric` that bounds searches of that metric best
-/// (`Codes::best`): `generate_table_metric`, in ATM up to h10 with dense codes.
+/// (`Codes::best`): `generate_table_metric`, in ATM and STM up to h10 with dense codes.
 ///
 /// # Errors
 /// As `generate_table_metric`.

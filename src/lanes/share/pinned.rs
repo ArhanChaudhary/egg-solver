@@ -56,7 +56,7 @@ impl Pool<'_> {
             Metric::Htm => self.run_pinned_metric::<false>(solver, nlanes, stop, done),
             Metric::Qtm => self.run_pinned_metric::<true>(solver, nlanes, stop, done),
             // (Not pinned: that is for the other metrics' round loop.)
-            Metric::Atm | Metric::Cw => {
+            Metric::Atm | Metric::Stm | Metric::Cw => {
                 self.run(solver, nlanes, stop, done);
             }
         }

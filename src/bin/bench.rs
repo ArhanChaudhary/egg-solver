@@ -12,9 +12,9 @@
 //!       at 1 thread, half the threads and all threads; prints the best
 //!       and saves it next to the table (`<table>.tune`).
 //! `--metric qtm` solves in the quarter-turn metric, `--metric atm` in the
-//! axial-turn metric and `--metric cw` with clockwise quarter turns only
-//! (lengths are of that metric). lanes = 0 uses the
-//! recursive single-cube solver.
+//! axial-turn metric, `--metric stm` in the slice-turn metric and `--metric cw`
+//! with clockwise quarter turns only (lengths are of that metric). lanes = 0
+//! uses the recursive single-cube solver.
 //! `--share[=C]` uses the work-sharing mode (`lanes::share`, `solve`'s
 //! search) with at most C cubes in progress at once (default: threads *
 //! lanes; 1 solves one cube at a time with all threads). The default lanes
@@ -139,7 +139,8 @@ fn run(
                     let stream = match metric {
                         Metric::Htm => stream_thread,
                         Metric::Qtm => stream_thread_qtm,
-                        Metric::Atm => stream_thread_atm,
+                        Metric::Atm => stream_thread_axes::<false>,
+                        Metric::Stm => stream_thread_axes::<true>,
                         Metric::Cw => stream_thread_cw,
                     };
                     stream(solver, cubes, &next, &stop, lanes, record);
@@ -243,9 +244,9 @@ fn stream_thread_qtm(
     egg_solver::lanes::run_lanes_metric::<true>(solver, cubes, next, stop, lanes, record);
 }
 
-/// `stream_thread` in ATM.
+/// `stream_thread` in STM if `STM`, else in ATM.
 #[inline(never)]
-fn stream_thread_atm(
+fn stream_thread_axes<const STM: bool>(
     solver: &Solver,
     cubes: &(dyn Fn(usize) -> Option<CubieCube> + Sync),
     next: &AtomicUsize,
@@ -253,7 +254,7 @@ fn stream_thread_atm(
     lanes: usize,
     record: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
-    egg_solver::lanes::run_lanes_atm(solver, cubes, next, stop, lanes, record);
+    egg_solver::lanes::run_lanes_axes::<STM>(solver, cubes, next, stop, lanes, record);
 }
 
 /// `stream_thread` in CW.

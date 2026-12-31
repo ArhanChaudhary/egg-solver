@@ -1,5 +1,6 @@
-//! The searches of ATM (axial-turn metric, `metric`): any turns of two
-//! opposite faces together are one move.
+//! The searches of ATM (axial-turn metric, `metric`), where any turns of two
+//! opposite faces together are one move, and of STM (slice-turn metric), where
+//! they are two unless they turn a slice.
 //!
 //! The search is that of the other metrics (`solver`: IDA* on the cube and
 //! its inverse at once, bounded by the corner and H48 tables), but over the
@@ -17,13 +18,17 @@
 //!   bound on that side is as large as the moves left.
 //! * No parity ties the length of a solution to the cube: targets step by 1.
 //!
-//! Tables must hold ATM distances (`Metric::admits`): those of the other
-//! metrics are longer. They have a layout of their own (`dense`), which tells
+//! In STM the turns of an axis are one move, or two that turn the same axis
+//! (`moves::slice_cost`), and one or two moves apart (`moves::NEAR`). Every
+//! class but the first has two of either cost.
+//!
+//! Tables must hold ATM distances, or in STM those or its own
+//! (`Metric::admits`): those of the other metrics are longer. They have a layout of their own (`dense`), which tells
 //! the few depths apart that count here; that of the other metrics will do.
 //!
 //! `reference` is the plain recursive search, `lane` the interleaved one,
 //! whose threads are those of `pool`: `lanes::run_lanes`, `lanes::share` and
-//! `Solver::solve` lead here for a solver of ATM. Solutions are face turns,
+//! `Solver::solve` lead here for a solver of ATM or STM. Solutions are face turns,
 //! in canonical order (`metric::simplify`).
 
 pub(crate) mod lane;

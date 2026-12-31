@@ -17,8 +17,9 @@
 //! A QTM table (`Generator::metric`) is the same BFS over the 12 quarter
 //! turns only: a half turn is two quarter turns, so the levels are the QTM
 //! distances of the cosets. An ATM table is the BFS over the 45 turns of an
-//! axis (`atm::moves`). (The move set is closed under inverses in these
-//! metrics, as the backward steps need.)
+//! axis (`atm::moves`), and an STM table that over the 27 of these which turn a
+//! face or a slice. (The move set is closed under inverses in these metrics, as
+//! the backward steps need.)
 //!
 //! A CW table cannot be made this way: an entry stands for a coset and its
 //! mirror images, but the way to a coset by clockwise turns goes to its
@@ -150,6 +151,20 @@ pub(crate) static AXIS_MOVES: [AxisTurn; axis::N_MOVES] = {
     let mut mv = 0u8;
     while (mv as usize) < axis::N_MOVES {
         moves[mv as usize] = AxisTurn(mv);
+        mv += 1;
+    }
+    moves
+};
+
+/// The 27 of these that are a move in STM.
+pub(crate) static SLICE_MOVES: [AxisTurn; 27] = {
+    let mut moves = [AxisTurn(0); 27];
+    let (mut n, mut mv) = (0, 0u8);
+    while (mv as usize) < axis::N_MOVES {
+        if axis::slice_cost(mv as usize) == 1 {
+            moves[n] = AxisTurn(mv);
+            n += 1;
+        }
         mv += 1;
     }
     moves
@@ -360,6 +375,7 @@ impl Generator<'_> {
                 Metric::Htm => self.run_steps::<_, FACES>(memory, &Move::ALL),
                 Metric::Qtm => self.run_steps::<_, FACES>(memory, &QUARTER_MOVES),
                 Metric::Atm => self.run_steps::<_, AXIS_BATCH>(memory, &AXIS_MOVES),
+                Metric::Stm => self.run_steps::<_, AXIS_BATCH>(memory, &SLICE_MOVES),
                 Metric::Cw => Err(TableError::Generate(
                     "CW tables are made by depth-first passes, not by BFS".into(),
                 )),
