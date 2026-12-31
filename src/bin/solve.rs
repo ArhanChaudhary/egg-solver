@@ -619,7 +619,7 @@ fn main() -> ExitCode {
         }
         args.table_flag = None;
     }
-    args.common.init_logging();
+    args.common.start();
     let result = if let Some(path) = &args.shm_load {
         // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
         unsafe { args.load.shm_load(path) }

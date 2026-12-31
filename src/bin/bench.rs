@@ -818,7 +818,7 @@ fn main() -> ExitCode {
             )
             .exit();
     };
-    cli.common.init_logging();
+    cli.common.start();
     cli::exit_status(
         "bench",
         run_command(command, cli.json).map(|()| ExitCode::SUCCESS),

@@ -52,9 +52,15 @@ impl Common {
         true
     }
 
-    /// Start logging to stderr: warnings only by default (none in normal
-    /// runs), more with each `-v`.
-    pub fn init_logging(self) {
+    /// Before a run: log to stderr, warnings only by default (none in normal
+    /// runs) and more with each `-v`, and end quietly if the output is closed
+    /// (`solve ... | head`).
+    pub fn start(self) {
+        #[cfg(unix)]
+        // SAFETY: the default handling.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
         let level = match self.verbose {
             0 => log::LevelFilter::Warn,
             1 => log::LevelFilter::Info,

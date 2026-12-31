@@ -321,7 +321,7 @@ fn main() -> ExitCode {
     if cli.common.print_completions::<Cli>() {
         return ExitCode::SUCCESS;
     }
-    cli.common.init_logging();
+    cli.common.start();
     let result = match cli.command {
         None => generate(&cli.generate),
         Some(Command::Generate(args)) => generate(&args),

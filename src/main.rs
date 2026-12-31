@@ -46,7 +46,7 @@ fn main() -> ExitCode {
     if args.common.print_completions::<Args>() {
         return ExitCode::SUCCESS;
     }
-    args.common.init_logging();
+    args.common.start();
     cli::exit_status("egg-solver", run(&args))
 }
 
