@@ -219,6 +219,11 @@ pub(crate) trait Lane: Sized {
         with: impl FnMut(Self::Move),
     );
 
+    /// What the moves of `job` add to the length of a solution.
+    fn cost(job: &[Self::Move]) -> usize {
+        job.len()
+    }
+
     /// Whether `filter` keeps `job`.
     fn keep(filter: &SymFilter, job: &[Self::Move]) -> bool;
 
@@ -1042,11 +1047,11 @@ fn iteration<L: Lane>(
         jobs = extend(rules, &cube, &jobs, job_len);
         job_len += 1;
     }
-    let remaining = usize::from(target).saturating_sub(job_len);
     // (The others stay for the longer targets.)
-    let (mut sorted, rest): (Vec<_>, Vec<_>) = jobs
-        .iter()
-        .partition(|job| usize::from(job.bounds[0].max(job.bounds[1])) <= remaining);
+    let (mut sorted, rest): (Vec<_>, Vec<_>) = jobs.iter().partition(|job| {
+        let bound = usize::from(job.bounds[0].max(job.bounds[1]));
+        L::cost(&job.moves.as_ref()[..job_len]) + bound <= target.into()
+    });
     let feasible = sorted.len();
     sorted.extend(rest);
     Iteration {
@@ -1115,8 +1120,9 @@ fn extend<L: Lane>(
     let mut longer = Vec::with_capacity(jobs.len() * n_moves);
     for job in jobs {
         L::moves_after(rules, &job.moves.as_ref()[..len], cube.once(), |mv| {
+            let cost = u8::try_from(L::cost(&[mv])).unwrap_or(u8::MAX);
             let mut child = Job {
-                bounds: job.bounds.map(|bound| bound.saturating_sub(1)),
+                bounds: job.bounds.map(|bound| bound.saturating_sub(cost)),
                 looked_up: false,
                 ..*job
             };
