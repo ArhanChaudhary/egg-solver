@@ -155,8 +155,9 @@ impl pool::Lane for Lane {
         [cube, cube.inverse()]
     }
 
-    fn turn_other(search: &Search, cube: Cube, mv: MoveIndex) -> Cube {
-        search.sides[0].other[usize::from(mv)].compose(cube)
+    fn turn_other(search: &Search, cube: Cube, job: &[MoveIndex]) -> Cube {
+        let turns = job.iter().map(|&mv| search.sides[0].other[usize::from(mv)]);
+        turns.fold(cube, |cube, turn| turn.compose(cube))
     }
 
     fn moves_after(

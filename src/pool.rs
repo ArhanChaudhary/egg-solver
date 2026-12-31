@@ -206,8 +206,8 @@ pub(crate) trait Lane: Sized {
     /// solved.
     fn sides(cube: Cube) -> [Cube; 2];
 
-    /// The second side after move `mv` on the first.
-    fn turn_other(rules: &Self::Rules<'_>, cube: Cube, mv: Self::Move) -> Cube;
+    /// The second side of a cube's search, `cube`, after `job` on the first.
+    fn turn_other(rules: &Self::Rules<'_>, cube: Cube, job: &[Self::Move]) -> Cube;
 
     /// Call `with` with each move that may follow those of `job`, in order, if
     /// every path is needed or only one to each position (`once`).
@@ -1129,10 +1129,7 @@ fn extend<L: Lane>(
     cube.filter.dedup(
         &mut longer,
         |job| &job.moves.as_ref()[..=len],
-        |job| {
-            let moves = job.moves.as_ref()[..=len].iter();
-            moves.fold(cube.cubes[1], |cube, &mv| L::turn_other(rules, cube, mv))
-        },
+        |job| L::turn_other(rules, cube.cubes[1], &job.moves.as_ref()[..=len]),
     );
     longer
 }

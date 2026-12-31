@@ -418,8 +418,9 @@ impl pool::Lane for Lane {
         super::sides(cube)
     }
 
-    fn turn_other(_: &Solver, cube: Cube, mv: u8) -> Cube {
-        premove_inverse(cube, mv.into())
+    fn turn_other(_: &Solver, cube: Cube, job: &[u8]) -> Cube {
+        let moves = job.iter().map(|&mv| mv.into());
+        moves.fold(cube, premove_inverse)
     }
 
     fn moves_after(_: &Solver, job: &[u8], once: bool, with: impl FnMut(u8)) {
