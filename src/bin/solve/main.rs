@@ -237,6 +237,12 @@ Examples:
   solve --all-optimal \"R L' F2\"              every optimal solution";
 
 const OUTPUT_HELP: &str = "\
+On a terminal the results are laid out to be read, and while a cube is solved
+there are lines about the search: each length that is done, how far the current
+one is, and how long it takes at most. Ctrl-C ends the search with what is
+known by then, and exit status 130. NO_COLOR=1 leaves the colours out. In files
+and pipes the output is as follows.
+
 Output, one line per cube in completion order, then a summary:
   solved <index> <length> <nodes> <seconds> <solution>
   total <cubes> cubes wall <s> wall/cube <s> nodes/cube <n> threads <t> lanes <l> concurrency <c>

@@ -96,7 +96,7 @@ target/release/gen check tables/htm-h7-base9
 <h2 id="solve-scrambles">Solve scrambles</h2>
 <pre><code class="language-sh"># One cube, using all selected threads:
 target/release/solve &quot;R U R' U' F2&quot;
-# Asks for scrambles, on a terminal:
+# Interactive, on a terminal:
 target/release/solve
 # Batch: one scramble per input line:
 target/release/solve &lt; testdata/random_state.txt
@@ -117,7 +117,7 @@ target/release/solve -c 1 &lt; testdata/random_state.txt
 <p>Each is a clockwise quarter turn; <code>2</code> after it makes it a half turn, <code>'</code> an anticlockwise one. So the case matters: <code>r</code> is not <code>R</code>. There are no turns of the whole cube (<code>x</code>, <code>y</code>, <code>z</code>).</p>
 <p>Slices and wide moves take centres along. The solution is for the cube as you hold it after the scramble: it starts with whatever face is on top then. By default it has face turns only. To have slices in it, solve in the <a href="#slice-turn-metric">slice-turn metric</a>; to have wide moves in it, name them as <a href="#generators-of-your-own">generators</a>.</p>
 <p>A cube can also be given as its 54 stickers instead of a scramble, wherever a scramble is read (<code>solve</code>, <code>bench</code> scramble files, <code>--warmup</code>): faces in the order U R F D L B, each read row by row as seen from outside (U with B at the top, D with F at the top, the side faces with U at the top), in any six symbols. This is what the web page shows for a random cube. A line of 54 symbols of six kinds without move suffixes is always read as stickers, also when the symbols are the face letters; if they are not the stickers of a cube that can be solved, it is an input error and nothing is solved. So a scramble of 54 moves of all six faces with no suffix at all must have one move written with the suffix <code>1</code> (<code>U1</code> is <code>U</code>).</p>
-<p>A scramble on the command line can be one argument or several. If the first argument is no scramble, it is the table, as with <code>--table</code>: <code>solve tables/htm-h7-base9 &quot;R U&quot;</code>. Without a scramble, <code>solve</code> reads stdin, or asks for scrambles if that is a terminal, until Ctrl-D; Ctrl-C stops a <a href="#all-solutions">list</a> there, and otherwise the program. <code>--fast</code> reads exactly one nonblank stdin line and prints the result as for a scramble on the command line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: <code>--warmup SCRAMBLE</code> adds one solve before the measured solve.</p>
+<p>A scramble on the command line can be one argument or several. If the first argument is no scramble, it is the table, as with <code>--table</code>: <code>solve tables/htm-h7-base9 &quot;R U&quot;</code>. Without a scramble, <code>solve</code> reads stdin, or is <a href="#interactive-mode">interactive</a> if that is a terminal. <code>--fast</code> reads exactly one nonblank stdin line and prints the result as for a scramble on the command line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: <code>--warmup SCRAMBLE</code> adds one solve before the measured solve.</p>
 <div class="table-wrap" role="region" aria-label="Solve scrambles" tabindex="0"><table id="docs-table-3"><caption>Solve scrambles</caption>
 <thead>
 <tr><th>Option</th><th>Meaning</th></tr>
@@ -127,7 +127,8 @@ target/release/solve -c 1 &lt; testdata/random_state.txt
 <tr><td><code>-l N</code> / <code>--lanes N</code></td><td>Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with <code>--metric cw</code>, 8 with <code>--generators</code>)</td></tr>
 <tr><td><code>-c 0</code></td><td>Allow the complete input batch in progress; the default</td></tr>
 <tr><td><code>-c 1</code></td><td>Complete one input before starting the next; workers still cooperate within a cube</td></tr>
-<tr><td><code>-n N</code></td><td>Read at most N scrambles in batch mode</td></tr>
+<tr><td><code>-n N</code></td><td>Read at most N scrambles from stdin</td></tr>
+<tr><td><code>-i</code> / <code>--interactive</code></td><td>The <a href="#interactive-mode">interactive mode</a>, also after a scramble, or with commands from a file or a pipe</td></tr>
 <tr><td><code>--table FILE</code> or <code>FOLDER</code></td><td>The <a href="#choose-and-generate-a-table">table</a>; the default is the folder <code>tables</code></td></tr>
 <tr><td><code>--json</code></td><td>Per-cube JSON and a batch total; one JSON result for one scramble</td></tr>
 <tr><td><code>--metric qtm</code></td><td>Solve in the <a href="#quarter-turn-metric">quarter-turn metric</a>; the default <code>htm</code> counts every face turn as one move</td></tr>
@@ -140,6 +141,38 @@ target/release/solve -c 1 &lt; testdata/random_state.txt
 </tbody>
 </table></div>
 <p><code>EGG_SOLVER_TABLE</code> can supply the table, a file or a folder, and <code>EGG_SOLVER_THREADS</code> the thread count. Each <code>EGG_SOLVER_*</code> setting also accepts the matching <code>CUBEOPT_*</code> name from the project's earlier name as a fallback; an explicitly set <code>EGG_SOLVER_*</code> name takes precedence.</p>
+<h3 id="what-the-search-is-doing">What the search is doing</h3>
+<p>If stderr is a terminal, <code>solve</code> shows its work there: the table that is made or loaded, and while a cube is solved a line for each length that is done and two about the current one:</p>
+<pre><code>half-turn metric · table tables/htm-h4-base8 · 8 threads
+  up to 16       44.6 ms   15.4 M nodes  no solution
+  depth 17        530 ms    205 M nodes  no solution
+  depth 18  ━━━━━━──────────────────  25%  up to 6 s left
+  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
+</code></pre>
+<p>A search tries one length after another until there is a solution. Lengths that take under 50 ms at the start are told in one line. The time left is that for the whole current length, estimated from its nodes: their number grows by about the same factor from one length to the next, which is measured on the two lengths before (before that, the usual factor of the metric is taken). One solution is mostly found long before all of its length is searched, hence <em>up to</em>; a <a href="#all-solutions">list</a> searches every length to its end. Which length has the solution is not known before: random cubes mostly need 17 or 18 moves in HTM. While a batch is solved, the line says how many of its cubes are; with <code>-c 1</code> there are also the two lines about the current cube.</p>
+<p>Ctrl-C ends the search. What is known by then is printed (for one solution, that there is none of so many moves or fewer), and the exit status is 130. Without a terminal, <code>-v</code> logs each length once it is done, and Ctrl-C ends the program at once unless solutions are listed.</p>
+<p>If stdout is a terminal, the results are laid out to be read, with colours (<code>NO_COLOR=1</code> leaves them out), and the cubes of a batch are numbered from 1. In files and pipes, and with <code>--json</code>, the output is the one that <code>solve --help</code> describes; scripts should read that.</p>
+<h3 id="interactive-mode">Interactive mode</h3>
+<p><code>solve</code> without a scramble on a terminal takes scrambles and commands while it solves:</p>
+<div class="table-wrap" role="region" aria-label="Interactive mode" tabindex="0"><table id="docs-table-4"><caption>Interactive mode</caption>
+<thead>
+<tr><th>Line</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>R U2 F'</code></td><td>Solve this cube (a scramble or 54 stickers), once those before it are done</td></tr>
+<tr><td><code>random</code>, <code>random 5</code></td><td>Solve a random cube, or five: 25 random face turns, or 40 moves of the <a href="#generators-of-your-own">generators</a></td></tr>
+<tr><td><code>stop</code>, Ctrl-C</td><td>End the running search, and forget the cubes that wait</td></tr>
+<tr><td><code>skip</code></td><td>End the running search, and go on with the next cube</td></tr>
+<tr><td><code>status</code></td><td>What is being done, and with which settings</td></tr>
+<tr><td><code>metric qtm</code></td><td>Go on in another metric</td></tr>
+<tr><td><code>generators U L, F R B</code>, <code>generators off</code></td><td>Go on with these generators, or with face turns</td></tr>
+<tr><td><code>solutions one</code>, <code>optimal</code>, <code>+1</code></td><td>Find one solution, all optimal ones, or all of at most so many moves more</td></tr>
+<tr><td><code>table FILE</code> or <code>FOLDER</code>, <code>threads N</code></td><td>Go on with another table, or number of threads</td></tr>
+<tr><td><code>help</code>, <code>quit</code> (or Ctrl-D)</td><td>The commands; stop and leave</td></tr>
+</tbody>
+</table></div>
+<p>The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.</p>
+<p><code>solve -i &lt; commands.txt</code> does the same with the lines of a file, and ends once all cubes are solved; lines that start with <code>#</code> are skipped. The results are printed as for a scramble on the command line, with <code>--json</code> as one object each. A cube that was stopped has <code>&quot;solution&quot;:null,&quot;stopped&quot;:&quot;cancelled&quot;</code>, and no solution of <code>&quot;complete_length&quot;</code> moves or fewer.</p>
 <p>Search timing excludes table loading. The batch total measures completion of the whole batch; individual cube durations can overlap. See <a href="../comparisons/METHODS.html">timing definitions</a> before interpreting them as throughput.</p>
 <h2 id="quarter-turn-metric">Quarter-turn metric</h2>
 <p>By default every face turn counts as one move: the half-turn metric (HTM). With <code>--metric qtm</code>, <code>solve</code> and <code>bench</code> count quarter turns instead (QTM): a half turn such as <code>U2</code> is two moves, and the solution is optimal in that metric.</p>
@@ -149,7 +182,7 @@ target/release/solve --table tables/htm-h7-base9 --metric qtm &quot;R U R' U' F2
 target/release/gen 7 --metric qtm
 target/release/solve --metric qtm &lt; testdata/random_state.txt
 </code></pre>
-<div class="table-wrap" role="region" aria-label="Quarter-turn metric" tabindex="0"><table id="docs-table-4"><caption>Quarter-turn metric</caption>
+<div class="table-wrap" role="region" aria-label="Quarter-turn metric" tabindex="0"><table id="docs-table-5"><caption>Quarter-turn metric</caption>
 <thead>
 <tr><th>Table</th><th><code>--metric htm</code> (default)</th><th><code>--metric qtm</code></th><th><code>--metric atm</code></th><th><code>--metric stm</code></th><th><code>--metric cw</code></th></tr>
 </thead>
@@ -204,7 +237,7 @@ target/release/solve --metric cw &quot;R U R' U' F2&quot;
 target/release/solve --generators &quot;U L, F R B&quot; --metric qtm &quot;U L U L F R B&quot;
 </code></pre>
 <p><code>--metric</code> says what counts as one move:</p>
-<div class="table-wrap" role="region" aria-label="Generators of your own" tabindex="0"><table id="docs-table-5"><caption>Generators of your own</caption>
+<div class="table-wrap" role="region" aria-label="Generators of your own" tabindex="0"><table id="docs-table-6"><caption>Generators of your own</caption>
 <thead>
 <tr><th><code>--metric</code></th><th>One move is</th><th>Example with <code>U L, F R B</code></th></tr>
 </thead>
@@ -240,7 +273,7 @@ target/release/solve --generators &quot;M, U&quot; --metric qtm &quot;M' U M U2&
 <p><code>auto</code> estimates the base from the number of positions within each number of moves, and from how many of the table's entries the set can reach. A larger one takes longer to generate: each step multiplies that time by about the number of moves that can follow a move. One that is too large makes a worse table. The table is generated in memory. <code>gen check</code> works on it; <code>--parts</code>, <code>--codes</code>, derived tables, <code>gen derive</code> and <code>gen compare</code> do not, nor do shared memory segments and <code>bench</code>. The web page has no generators.</p>
 <h3 id="what-to-expect">What to expect</h3>
 <p>That depends on the set. The search knows which moves lead to the same position in another order, which moves are one move apart and what the symmetries of the set are, so sets with many of these are fast. On an 8-core Apple M2 (2026-12-31, single runs, not benchmarks):</p>
-<div class="table-wrap" role="region" aria-label="What to expect" tabindex="0"><table id="docs-table-6"><caption>What to expect</caption>
+<div class="table-wrap" role="region" aria-label="What to expect" tabindex="0"><table id="docs-table-7"><caption>What to expect</caption>
 <thead>
 <tr><th>Generators</th><th>Metric</th><th>Table</th><th>Generated in</th><th>Cubes</th><th>Solutions</th><th>Time per cube</th></tr>
 </thead>
@@ -251,7 +284,7 @@ target/release/solve --generators &quot;M, U&quot; --metric qtm &quot;M' U M U2&
 </table></div>
 <p>The usual solver took 1.1 s on average for the same six random cubes in face turns, 17 or 18 of them, with an h4 (0.45 GB).</p>
 <p><code>U L, F R B</code> has none of that. On an 8-core Ryzen 7 9700X with 16 threads (2026-12-30, single runs, not benchmarks), six random cubes took:</p>
-<div class="table-wrap" role="region" aria-label="What to expect" tabindex="0"><table id="docs-table-7"><caption>What to expect</caption>
+<div class="table-wrap" role="region" aria-label="What to expect" tabindex="0"><table id="docs-table-8"><caption>What to expect</caption>
 <thead>
 <tr><th>Metric</th><th>Table</th><th>Generated in</th><th>Solutions</th><th>Time per cube</th></tr>
 </thead>
@@ -273,7 +306,7 @@ target/release/solve --plus 1 &quot;R U R' U' F2 D L2 B&quot;
 # Every solution of at most 12 moves, for each scramble of a file:
 target/release/solve --max-length 12 &lt; scrambles.txt
 </code></pre>
-<div class="table-wrap" role="region" aria-label="All solutions" tabindex="0"><table id="docs-table-8"><caption>All solutions</caption>
+<div class="table-wrap" role="region" aria-label="All solutions" tabindex="0"><table id="docs-table-9"><caption>All solutions</caption>
 <thead>
 <tr><th>Option</th><th>Lists</th></tr>
 </thead>
@@ -317,7 +350,7 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 </code></pre>
 <h3 id="the-limit-on-the-number-of-solutions">The limit on the number of solutions</h3>
 <p>The number of solutions grows about 13 times per extra move, so a list is capped at <code>--max-solutions</code> solutions. A cube with more is never cut silently: its search stops, and the output says so.</p>
-<div class="table-wrap" role="region" aria-label="The limit on the number of solutions" tabindex="0"><table id="docs-table-9"><caption>The limit on the number of solutions</caption>
+<div class="table-wrap" role="region" aria-label="The limit on the number of solutions" tabindex="0"><table id="docs-table-10"><caption>The limit on the number of solutions</caption>
 <thead>
 <tr><th>Output</th><th>A truncated list</th></tr>
 </thead>
@@ -335,7 +368,7 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 <li>Ctrl-C (SIGINT) stops the lists being searched. The cubes of a batch that were not started are left out, the total line counts the cubes printed, and the exit status is 130. A second Ctrl-C ends the program at once. Without the list options Ctrl-C ends <code>solve</code> as before.</li>
 </ul>
 <p>A stopped list is marked like a truncated one, with the reason and the largest length up to which it is complete:</p>
-<div class="table-wrap" role="region" aria-label="Stopping a list" tabindex="0"><table id="docs-table-10"><caption>Stopping a list</caption>
+<div class="table-wrap" role="region" aria-label="Stopping a list" tabindex="0"><table id="docs-table-11"><caption>Stopping a list</caption>
 <thead>
 <tr><th>Output</th><th>A stopped list</th></tr>
 </thead>
@@ -356,7 +389,7 @@ stopped: the time limit was reached; complete up to 14 moves
 <h3 id="limits-and-cost">Limits and cost</h3>
 <p>Searches go up to 20 moves, God's number, to 26 quarter turns with <code>--metric qtm</code>, to 20 moves with <code>--metric atm</code> and <code>--metric stm</code> and to 60 clockwise turns with <code>--metric cw</code>; <code>--max-length</code> above that is refused, and <code>--plus K</code> stops there. In QTM the lengths are QTM lengths, all solutions of a cube have the same parity, and a half turn is written as one move (<code>U2</code>, never <code>U U</code>). In ATM the lengths are ATM lengths, and a loop is a run of whole axial turns that changes nothing. In STM turns of two opposite faces that are two moves (<code>U D</code>) are listed once, though <code>E' U2</code> is the same turn of both, and a loop can begin or end between the two. In CW the lengths are counts of clockwise quarter turns, a half turn is written as two (<code>U U</code>), and all solutions of a cube have the same parity, as in QTM.</p>
 <p>A list costs more than one solution, because the search cannot stop at the first solution: it must finish the optimal length, and then each further length takes about 13 times the nodes of the one before. The table shows the 25 scrambles of each optimal length from the nissy benchmark sets on h7: nodes per cube, and the solutions of all 25 cubes together.</p>
-<div class="table-wrap" role="region" aria-label="Limits and cost" tabindex="0"><table id="docs-table-11"><caption>Limits and cost</caption>
+<div class="table-wrap" role="region" aria-label="Limits and cost" tabindex="0"><table id="docs-table-12"><caption>Limits and cost</caption>
 <thead>
 <tr><th>Optimal length</th><th>One solution</th><th><code>--all-optimal</code></th><th><code>--plus 1</code></th><th><code>--plus 2</code></th></tr>
 </thead>
@@ -381,7 +414,7 @@ target/release/bench --help
 <p>The historical positional benchmark syntax remains supported. Use <code>bench --help</code> and each subcommand's help for named syntax, warm-up and measurement windows. Record the actual command with benchmark output.</p>
 <h2 id="table-files">Table files</h2>
 <p>A table has pruning data and a 4 KiB metadata trailer containing k, base, distribution and checksum (and, for a <a href="#quarter-turn-metric">QTM</a>, <a href="#axial-turn-metric">ATM</a>, <a href="#slice-turn-metric">STM</a> or <a href="#clockwise-turns-only">CW table</a>, the metric). Padding can separate data and trailer. <code>gen check TABLE</code> verifies stored integrity; a checksum alone does not prove that every bound is admissible.</p>
-<div class="table-wrap" role="region" aria-label="Table files" tabindex="0"><table id="docs-table-12"><caption>Table files</caption>
+<div class="table-wrap" role="region" aria-label="Table files" tabindex="0"><table id="docs-table-13"><caption>Table files</caption>
 <thead>
 <tr><th>Load mode</th><th>Storage used during search</th><th>Notes</th></tr>
 </thead>
@@ -466,7 +499,7 @@ bun wasm/demo.mjs --table tables/h6 --threads 8 --batch &lt; scrambles.txt
 <p>These records were measured during development on the project's Zen 5 server and were previously kept in an earlier edition of this guide (dated 2026-11-07). Each block links the record of the commit that introduced the figures. Later source changes, lane defaults and engines can give different results; they are not predictions for another machine.</p>
 <details>
 <summary>Native table sizes, generation times and solve rates (recorded 2026-11-04)</summary>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-13"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-14"><caption>Historical measurements</caption>
 <thead>
 <tr><th>RAM</th><th>table</th><th align="right">size</th><th align="right">generation</th><th align="right">cubes/s, 1 core</th><th align="right">cubes/s, 8 cores</th></tr>
 </thead>
@@ -496,7 +529,7 @@ key        shmid      owner      perms      bytes      nattch     status
 <summary>WebAssembly timings (recorded 2026-11-04 and 2026-11-05)</summary>
 <p><a id="speed"></a></p>
 <p>Time per random-state cube, one at a time, mean and median of 10 cubes (h4: 5), on Zen 5 cores (8 threads: one L3 domain), in V8 (Chrome's engine; measured in Node 26) and in Bun (JavaScriptCore, Safari's engine):</p>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-14"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-15"><caption>Historical measurements</caption>
 <thead>
 <tr><th>table</th><th align="right">size</th><th>runs in</th><th>made by</th><th>1 thread: V8</th><th>1 thread: Bun</th><th>8 threads: V8</th><th>8 threads: Bun</th></tr>
 </thead>
@@ -509,7 +542,7 @@ key        shmid      owner      perms      bytes      nattch     status
 </table></div>
 <p>Loading from a file took seconds (from a local server into headless Chromium: h6 3-13 s; <code>verify</code> adds a checksum pass).</p>
 <p>100 depth-17 cubes on h6 (14.8M nodes each), one thread, <code>solveMany</code> / <code>bench</code> batch mode, on one Zen 5 core:</p>
-<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-15"><caption>Historical measurements</caption>
+<div class="table-wrap" role="region" aria-label="Historical measurements" tabindex="0"><table id="docs-table-16"><caption>Historical measurements</caption>
 <thead>
 <tr><th>build</th><th align="right">time</th><th align="right">Mnodes/s</th></tr>
 </thead>

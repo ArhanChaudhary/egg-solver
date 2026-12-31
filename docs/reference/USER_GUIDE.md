@@ -46,7 +46,7 @@ In the names of generators `R3` is `R'`, and `Rw` is the wide move `r`, as some 
 ```sh
 # One cube, using all selected threads:
 target/release/solve "R U R' U' F2"
-# Asks for scrambles, on a terminal:
+# Interactive, on a terminal:
 target/release/solve
 # Batch: one scramble per input line:
 target/release/solve < testdata/random_state.txt
@@ -68,7 +68,7 @@ Slices and wide moves take centres along. The solution is for the cube as you ho
 
 A cube can also be given as its 54 stickers instead of a scramble, wherever a scramble is read (`solve`, `bench` scramble files, `--warmup`): faces in the order U R F D L B, each read row by row as seen from outside (U with B at the top, D with F at the top, the side faces with U at the top), in any six symbols. This is what the web page shows for a random cube. A line of 54 symbols of six kinds without move suffixes is always read as stickers, also when the symbols are the face letters; if they are not the stickers of a cube that can be solved, it is an input error and nothing is solved. So a scramble of 54 moves of all six faces with no suffix at all must have one move written with the suffix `1` (`U1` is `U`).
 
-A scramble on the command line can be one argument or several. If the first argument is no scramble, it is the table, as with `--table`: `solve tables/htm-h7-base9 "R U"`. Without a scramble, `solve` reads stdin, or asks for scrambles if that is a terminal, until Ctrl-D; Ctrl-C stops a [list](#all-solutions) there, and otherwise the program. `--fast` reads exactly one nonblank stdin line and prints the result as for a scramble on the command line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: `--warmup SCRAMBLE` adds one solve before the measured solve.
+A scramble on the command line can be one argument or several. If the first argument is no scramble, it is the table, as with `--table`: `solve tables/htm-h7-base9 "R U"`. Without a scramble, `solve` reads stdin, or is [interactive](#interactive-mode) if that is a terminal. `--fast` reads exactly one nonblank stdin line and prints the result as for a scramble on the command line. Empty input is an error, not a request for a random cube. An explicitly supplied empty scramble argument represents the solved cube. Warm-up is optional: `--warmup SCRAMBLE` adds one solve before the measured solve.
 
 | Option | Meaning |
 |---|---|
@@ -76,7 +76,8 @@ A scramble on the command line can be one argument or several. If the first argu
 | `-l N` / `--lanes N` | Interleaved contexts per worker; otherwise the table's tune record if there is one, else 24 (16 with `--metric cw`, 8 with `--generators`) |
 | `-c 0` | Allow the complete input batch in progress; the default |
 | `-c 1` | Complete one input before starting the next; workers still cooperate within a cube |
-| `-n N` | Read at most N scrambles in batch mode |
+| `-n N` | Read at most N scrambles from stdin |
+| `-i` / `--interactive` | The [interactive mode](#interactive-mode), also after a scramble, or with commands from a file or a pipe |
 | `--table FILE` or `FOLDER` | The [table](#choose-and-generate-a-table); the default is the folder `tables` |
 | `--json` | Per-cube JSON and a batch total; one JSON result for one scramble |
 | `--metric qtm` | Solve in the [quarter-turn metric](#quarter-turn-metric); the default `htm` counts every face turn as one move |
@@ -88,6 +89,45 @@ A scramble on the command line can be one argument or several. If the first argu
 | `-v` | Loading and configuration diagnostics on stderr |
 
 `EGG_SOLVER_TABLE` can supply the table, a file or a folder, and `EGG_SOLVER_THREADS` the thread count. Each `EGG_SOLVER_*` setting also accepts the matching `CUBEOPT_*` name from the project's earlier name as a fallback; an explicitly set `EGG_SOLVER_*` name takes precedence.
+
+### What the search is doing
+
+If stderr is a terminal, `solve` shows its work there: the table that is made or loaded, and while a cube is solved a line for each length that is done and two about the current one:
+
+```
+half-turn metric · table tables/htm-h4-base8 · 8 threads
+  up to 16       44.6 ms   15.4 M nodes  no solution
+  depth 17        530 ms    205 M nodes  no solution
+  depth 18  ━━━━━━──────────────────  25%  up to 6 s left
+  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
+```
+
+A search tries one length after another until there is a solution. Lengths that take under 50 ms at the start are told in one line. The time left is that for the whole current length, estimated from its nodes: their number grows by about the same factor from one length to the next, which is measured on the two lengths before (before that, the usual factor of the metric is taken). One solution is mostly found long before all of its length is searched, hence *up to*; a [list](#all-solutions) searches every length to its end. Which length has the solution is not known before: random cubes mostly need 17 or 18 moves in HTM. While a batch is solved, the line says how many of its cubes are; with `-c 1` there are also the two lines about the current cube.
+
+Ctrl-C ends the search. What is known by then is printed (for one solution, that there is none of so many moves or fewer), and the exit status is 130. Without a terminal, `-v` logs each length once it is done, and Ctrl-C ends the program at once unless solutions are listed.
+
+If stdout is a terminal, the results are laid out to be read, with colours (`NO_COLOR=1` leaves them out), and the cubes of a batch are numbered from 1. In files and pipes, and with `--json`, the output is the one that `solve --help` describes; scripts should read that.
+
+### Interactive mode
+
+`solve` without a scramble on a terminal takes scrambles and commands while it solves:
+
+| Line | What it does |
+|---|---|
+| `R U2 F'` | Solve this cube (a scramble or 54 stickers), once those before it are done |
+| `random`, `random 5` | Solve a random cube, or five: 25 random face turns, or 40 moves of the [generators](#generators-of-your-own) |
+| `stop`, Ctrl-C | End the running search, and forget the cubes that wait |
+| `skip` | End the running search, and go on with the next cube |
+| `status` | What is being done, and with which settings |
+| `metric qtm` | Go on in another metric |
+| `generators U L, F R B`, `generators off` | Go on with these generators, or with face turns |
+| `solutions one`, `optimal`, `+1` | Find one solution, all optimal ones, or all of at most so many moves more |
+| `table FILE` or `FOLDER`, `threads N` | Go on with another table, or number of threads |
+| `help`, `quit` (or Ctrl-D) | The commands; stop and leave |
+
+The options of the command line are the first settings. A change applies to the cubes typed after it, and its table is made or loaded then; one that does not work is taken back, and the cubes that wait are forgotten. A table that is being made cannot be stopped but by leaving. The arrow keys move in the line and recall earlier ones.
+
+`solve -i < commands.txt` does the same with the lines of a file, and ends once all cubes are solved; lines that start with `#` are skipped. The results are printed as for a scramble on the command line, with `--json` as one object each. A cube that was stopped has `"solution":null,"stopped":"cancelled"`, and no solution of `"complete_length"` moves or fewer.
 
 Search timing excludes table loading. The batch total measures completion of the whole batch; individual cube durations can overlap. See [timing definitions](../comparisons/METHODS.md) before interpreting them as throughput.
 

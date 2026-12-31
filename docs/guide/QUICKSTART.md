@@ -13,7 +13,9 @@ target/release/solve "R U R' U' F2"
 
 The first run makes the table that the search needs, about half a GiB, in the folder `tables`: 4 to 20 seconds on an Apple M2. Later runs find it there. A possible shortest solution is `F2 U R U' R'`; a different shortest sequence is also valid. The solver verifies the returned moves.
 
-Without a scramble, `solve` on a terminal asks for them, one after the other, until Ctrl-D.
+On a terminal, `solve` shows while it works which length it searches, how far it is and how long that takes at most. Ctrl-C ends the search.
+
+Without a scramble, `solve` on a terminal is [interactive](../reference/USER_GUIDE.md#interactive-mode): type scrambles, one after the other, or `help` for the commands. Ctrl-D or `quit` leaves.
 
 ## Arbitrary states and batches
 

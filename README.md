@@ -40,10 +40,21 @@ folder `tables`: 4 to 20 seconds on an Apple M2. Later runs find it there.
 ```sh
 # Many cubes, one scramble per line:
 target/release/solve < scrambles.txt
-# On a terminal, without a scramble: asks for them
+# Interactive: type scrambles and commands (`help` lists them) while it solves
 target/release/solve
 # A larger table, for faster solves:
 target/release/gen 7
+```
+
+On a terminal `solve` shows what it is doing: the length it searches, how far it
+is, and how long that length and the next one take at most.
+
+```
+half-turn metric · table tables/htm-h4-base8 · 8 threads
+  up to 16       44.6 ms   15.4 M nodes  no solution
+  depth 17        530 ms    205 M nodes  no solution
+  depth 18  ━━━━━━──────────────────  25%  up to 6 s left
+  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
 ```
 
 A random cube takes about a second on that laptop with the first table, and

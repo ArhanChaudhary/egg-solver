@@ -72,7 +72,8 @@ svg { max-width:100%; height:auto; }
 target/release/solve &quot;R U R' U' F2&quot;
 </code></pre>
 <p>The first run makes the table that the search needs, about half a GiB, in the folder <code>tables</code>: 4 to 20 seconds on an Apple M2. Later runs find it there. A possible shortest solution is <code>F2 U R U' R'</code>; a different shortest sequence is also valid. The solver verifies the returned moves.</p>
-<p>Without a scramble, <code>solve</code> on a terminal asks for them, one after the other, until Ctrl-D.</p>
+<p>On a terminal, <code>solve</code> shows while it works which length it searches, how far it is and how long that takes at most. Ctrl-C ends the search.</p>
+<p>Without a scramble, <code>solve</code> on a terminal is <a href="../reference/USER_GUIDE.html#interactive-mode">interactive</a>: type scrambles, one after the other, or <code>help</code> for the commands. Ctrl-D or <code>quit</code> leaves.</p>
 <h2 id="arbitrary-states-and-batches">Arbitrary states and batches</h2>
 <p>Make a <a href="OVERVIEW.html#tables-and-memory">larger table that fits in RAM</a> for many random states. It is made once, and <code>solve</code> then uses the largest one in the folder:</p>
 <pre><code class="language-sh">target/release/gen 7
