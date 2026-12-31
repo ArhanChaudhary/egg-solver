@@ -99,7 +99,7 @@ half-turn metric · table tables/htm-h4-base8 · 8 threads
   up to 16       44.6 ms   15.4 M nodes  no solution
   depth 17        530 ms    205 M nodes  no solution
   depth 18  ━━━━━━──────────────────  25%  up to 6 s left
-  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
+  2.50 s · 928 M nodes · 367 M nodes/s · next: depth 19, about 1 min 50 s
 ```
 
 A search tries one length after another until there is a solution. Lengths that take under 50 ms at the start are told in one line. The time left is that for the whole current length, estimated from its nodes: their number grows by about the same factor from one length to the next, which is measured on the two lengths before (before that, the usual factor of the metric is taken). One solution is mostly found long before all of its length is searched, hence *up to*; a [list](#all-solutions) searches every length to its end. Which length has the solution is not known before: random cubes mostly need 17 or 18 moves in HTM. While a batch is solved, the line says how many of its cubes are; with `-c 1` there are also the two lines about the current cube.
@@ -350,7 +350,7 @@ For one scramble the solutions are grouped under one line per length:
 
 ```text
 optimal  6 moves
-listed   18 solutions of at most 8 moves (verified)
+listed   18 solutions up to 8 moves (verified)
 6 moves: 6 solutions
   U2 D2 R2 L2 F2 B2
   ...
@@ -373,7 +373,7 @@ The number of solutions grows about 13 times per extra move, so a list is capped
 | Output | A truncated list |
 |---|---|
 | Batch text | A line `truncated <index> <M> <complete>` after the cube's `solutions` line |
-| Text for one scramble | A line `truncated: there are more than M (--max-solutions); complete up to L moves` |
+| Text for one scramble | A line `truncated: more than M solutions (--max-solutions); complete up to L moves` |
 | JSON | `"truncated":true` and `"complete_length":L` |
 
 A truncated list holds M solutions: all those of at most `<complete>` moves, and some of the next length. Raise `--max-solutions` or lower the length limit to get a complete list.
@@ -390,7 +390,7 @@ A stopped list is marked like a truncated one, with the reason and the largest l
 | Output | A stopped list |
 |---|---|
 | Batch text | A line `stopped <index> time <complete>` or `stopped <index> cancelled <complete>` after the cube's `solutions` line |
-| Text for one scramble | A line `stopped: the time limit was reached; complete up to L moves` or `stopped: cancelled; complete up to L moves` |
+| Text for one scramble | A line `stopped: time limit; complete up to L moves` or `stopped: cancelled; complete up to L moves` |
 | JSON | `"stopped":"time"` or `"stopped":"cancelled"` (otherwise `null`) and `"complete_length":L` |
 
 It holds every solution of at most `<complete>` moves and whatever was found of the longer ones. If no solution was found yet, the count is 0, `<optimal>` is `-` (`null` in JSON; for one scramble, `optimal  more than L moves`), and `<max>` is the limit as far as it is known. The search looks at the clock when a job of the cube ends and at the Ctrl-C flag once per round of its lanes, so it stops within milliseconds, not inside its inner loop.
@@ -398,8 +398,8 @@ It holds every solution of at most `<complete>` moves and whatever was found of 
 ```text
 $ solve --table tables/h0 -t 4 --max-length 15 --time-limit 0.3 "R U F2 D L' B"
 optimal  6 moves
-listed   7145 solutions of at most 15 moves (verified)
-stopped: the time limit was reached; complete up to 14 moves
+listed   7145 solutions up to 15 moves (verified)
+stopped: time limit; complete up to 14 moves
 6 moves: 1 solution
 ...
 ```
@@ -603,7 +603,7 @@ h7 attached in 0.00 s on 1 GiB pages, against 28 s to copy it from a ~140 MB/s d
 
 ```text
 $ solve --shm-load /mnt/huge/h7
-segment 0x636f0709 shmid 42: h7 base 9, 4.00 GiB on 1 GiB pages, made from /mnt/huge/h7 in 0.10s
+segment 0x636f0709 shmid 42: h7 base 9, 4.00 GiB on 1 GiB pages, loaded from /mnt/huge/h7 in 0.10s
 $ ipcs -m
 ------ Shared Memory Segments --------
 key        shmid      owner      perms      bytes      nattch     status

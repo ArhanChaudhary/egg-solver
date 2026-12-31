@@ -54,7 +54,7 @@ half-turn metric · table tables/htm-h4-base8 · 8 threads
   up to 16       44.6 ms   15.4 M nodes  no solution
   depth 17        530 ms    205 M nodes  no solution
   depth 18  ━━━━━━──────────────────  25%  up to 6 s left
-  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
+  2.50 s · 928 M nodes · 367 M nodes/s · next: depth 19, about 1 min 50 s
 ```
 
 A random cube takes about a second on that laptop with the first table, and

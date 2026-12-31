@@ -147,7 +147,7 @@ target/release/solve -c 1 &lt; testdata/random_state.txt
   up to 16       44.6 ms   15.4 M nodes  no solution
   depth 17        530 ms    205 M nodes  no solution
   depth 18  ━━━━━━──────────────────  25%  up to 6 s left
-  2.50 s · 928 M nodes · 367 M nodes/s · if none, then depth 19, about 1 min 50 s
+  2.50 s · 928 M nodes · 367 M nodes/s · next: depth 19, about 1 min 50 s
 </code></pre>
 <p>A search tries one length after another until there is a solution. Lengths that take under 50 ms at the start are told in one line. The time left is that for the whole current length, estimated from its nodes: their number grows by about the same factor from one length to the next, which is measured on the two lengths before (before that, the usual factor of the metric is taken). One solution is mostly found long before all of its length is searched, hence <em>up to</em>; a <a href="#all-solutions">list</a> searches every length to its end. Which length has the solution is not known before: random cubes mostly need 17 or 18 moves in HTM. While a batch is solved, the line says how many of its cubes are; with <code>-c 1</code> there are also the two lines about the current cube.</p>
 <p>Ctrl-C ends the search. What is known by then is printed (for one solution, that there is none of so many moves or fewer), and the exit status is 130. Without a terminal, <code>-v</code> logs each length once it is done, and Ctrl-C ends the program at once unless solutions are listed.</p>
@@ -336,7 +336,7 @@ total &lt;cubes&gt; cubes wall &lt;s&gt; wall/cube &lt;s&gt; nodes/cube &lt;n&gt
 <p><code>&lt;max&gt;</code> is the length limit that was searched: the optimal length plus K, or N. <code>&lt;optimal&gt;</code> is <code>-</code> when the cube has no solution of at most <code>&lt;max&gt;</code> moves, which can only happen with <code>--max-length</code>. <code>&lt;seconds&gt;</code> runs from the cube's start to the end of its search. Every listed solution is replayed; a wrong one is reported as <code>BAD &lt;index&gt;</code> and makes the exit status 1.</p>
 <p>For one scramble the solutions are grouped under one line per length:</p>
 <pre><code class="language-text">optimal  6 moves
-listed   18 solutions of at most 8 moves (verified)
+listed   18 solutions up to 8 moves (verified)
 6 moves: 6 solutions
   U2 D2 R2 L2 F2 B2
   ...
@@ -356,7 +356,7 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 </thead>
 <tbody>
 <tr><td>Batch text</td><td>A line <code>truncated &lt;index&gt; &lt;M&gt; &lt;complete&gt;</code> after the cube's <code>solutions</code> line</td></tr>
-<tr><td>Text for one scramble</td><td>A line <code>truncated: there are more than M (--max-solutions); complete up to L moves</code></td></tr>
+<tr><td>Text for one scramble</td><td>A line <code>truncated: more than M solutions (--max-solutions); complete up to L moves</code></td></tr>
 <tr><td>JSON</td><td><code>&quot;truncated&quot;:true</code> and <code>&quot;complete_length&quot;:L</code></td></tr>
 </tbody>
 </table></div>
@@ -374,15 +374,15 @@ time     1.636 ms   (0.2 M nodes, 100 M nodes/s)
 </thead>
 <tbody>
 <tr><td>Batch text</td><td>A line <code>stopped &lt;index&gt; time &lt;complete&gt;</code> or <code>stopped &lt;index&gt; cancelled &lt;complete&gt;</code> after the cube's <code>solutions</code> line</td></tr>
-<tr><td>Text for one scramble</td><td>A line <code>stopped: the time limit was reached; complete up to L moves</code> or <code>stopped: cancelled; complete up to L moves</code></td></tr>
+<tr><td>Text for one scramble</td><td>A line <code>stopped: time limit; complete up to L moves</code> or <code>stopped: cancelled; complete up to L moves</code></td></tr>
 <tr><td>JSON</td><td><code>&quot;stopped&quot;:&quot;time&quot;</code> or <code>&quot;stopped&quot;:&quot;cancelled&quot;</code> (otherwise <code>null</code>) and <code>&quot;complete_length&quot;:L</code></td></tr>
 </tbody>
 </table></div>
 <p>It holds every solution of at most <code>&lt;complete&gt;</code> moves and whatever was found of the longer ones. If no solution was found yet, the count is 0, <code>&lt;optimal&gt;</code> is <code>-</code> (<code>null</code> in JSON; for one scramble, <code>optimal  more than L moves</code>), and <code>&lt;max&gt;</code> is the limit as far as it is known. The search looks at the clock when a job of the cube ends and at the Ctrl-C flag once per round of its lanes, so it stops within milliseconds, not inside its inner loop.</p>
 <pre><code class="language-text">$ solve --table tables/h0 -t 4 --max-length 15 --time-limit 0.3 &quot;R U F2 D L' B&quot;
 optimal  6 moves
-listed   7145 solutions of at most 15 moves (verified)
-stopped: the time limit was reached; complete up to 14 moves
+listed   7145 solutions up to 15 moves (verified)
+stopped: time limit; complete up to 14 moves
 6 moves: 1 solution
 ...
 </code></pre>
@@ -518,7 +518,7 @@ bun wasm/demo.mjs --table tables/h6 --threads 8 --batch &lt; scrambles.txt
 <summary>Shared-memory attach time and page size (recorded 2026-11-05)</summary>
 <p>h7 attached in 0.00 s on 1 GiB pages, against 28 s to copy it from a ~140 MB/s disk, and solved as fast as from a hugetlbfs map of the same table. On 4 KiB pages the search was much slower (h7: 27% fewer solves/s at 1 thread, 32% at 48 threads, than on 1 GiB pages; attaching mapped 0.95 million pages in 0.6 s). The solver warns when a segment is on 4 KiB pages. Source: <a href="https://github.com/ArhanChaudhary/egg-solver/commit/6ae0bb2388e3dd928bb2ad50ffe99d0de7d727e7">6ae0bb2</a>.</p>
 <pre><code class="language-text">$ solve --shm-load /mnt/huge/h7
-segment 0x636f0709 shmid 42: h7 base 9, 4.00 GiB on 1 GiB pages, made from /mnt/huge/h7 in 0.10s
+segment 0x636f0709 shmid 42: h7 base 9, 4.00 GiB on 1 GiB pages, loaded from /mnt/huge/h7 in 0.10s
 $ ipcs -m
 ------ Shared Memory Segments --------
 key        shmid      owner      perms      bytes      nattch     status
