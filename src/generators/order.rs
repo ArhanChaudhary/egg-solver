@@ -108,15 +108,11 @@ impl Order {
     /// two moves of one generator together are a third one or nothing (HTM).
     #[must_use]
     pub(crate) fn new(moves: &Moves, generators: Option<&[usize]>) -> Order {
-        // (What is left if there are too many moves to try any two of them.)
-        let mut best = match generators {
-            Some(generators) => Order::by_generator(generators),
-            None => Order::without(moves, &HashSet::new()),
-        };
         let mut forbidden = HashSet::new();
         let start = (Cube::solved(), 0);
         let mut seen: HashSet<(CubieCube, GripIndex)> = HashSet::from([(CubieCube::SOLVED, 0)]);
         let mut paths = vec![(Vec::new(), start)];
+        let mut tried = 0;
         while !paths.is_empty() && paths.len() * moves.len <= MAX_TRIED {
             let mut longer = Vec::new();
             for (path, held) in &paths {
@@ -134,14 +130,26 @@ impl Order {
                 }
             }
             paths = longer;
-            if forbidden.is_empty() {
-                continue;
+            tried += 1;
+        }
+        // (What is left if there are too many moves to try any two of them.)
+        let mut best = match generators {
+            Some(generators) => Order::by_generator(generators),
+            None => Order::without(moves, &HashSet::new()),
+        };
+        // The rules of the longest sequences whose table is not too large.
+        let (mut fits, mut too_long) = (1, tried + 1);
+        let mut length = tried;
+        while fits < length {
+            let rules = forbidden.iter().filter(|path| path.len() <= length);
+            let order = Order::without(moves, &rules.cloned().collect());
+            if order.follow.len() <= MAX_TABLE {
+                best = order;
+                fits = length;
+            } else {
+                too_long = length;
             }
-            let order = Order::without(moves, &forbidden);
-            if order.follow.len() > MAX_TABLE {
-                break;
-            }
-            best = order;
+            length = usize::midpoint(fits, too_long);
         }
         best
     }

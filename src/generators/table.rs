@@ -39,6 +39,8 @@ const ROW_BYTES: usize = N_SLOTS / 4;
 /// See the module docs.
 pub struct Table {
     set: GeneratorSet,
+    /// The moves on both sides of a search.
+    pub(super) sides: [Side; 2],
     memory: Memory,
     k: u32,
     base: u8,
@@ -206,12 +208,11 @@ impl Table {
         // (The cubes that `n` moves solve are the inverses of what `n` moves
         // make, so products of what the moves do on the other side. Those that
         // are solved in another grip than the first look the same as these.)
-        let sides = Side::both(set);
         for depth in 0..=base + 2 {
             for half in 0..table.halves {
                 let pass = Pass {
                     words,
-                    side: &sides[1 - half],
+                    side: &table.sides[1 - half],
                     views: &table.views,
                     half,
                     k,
@@ -239,6 +240,7 @@ impl Table {
                 .flat_map(|half| corner_depths(&sides[1 - half].moved))
                 .collect(),
             set: set.clone(),
+            sides,
         }
     }
 }

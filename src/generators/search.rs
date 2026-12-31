@@ -26,7 +26,7 @@ const MAX_JOBS: usize = 300_000;
 /// What the searches with a set of generators share.
 pub struct Search<'a> {
     pub(super) table: &'a Table,
-    pub(super) sides: [Side; 2],
+    pub(super) sides: &'a [Side; 2],
     /// Of each side, the order in a search for all solutions.
     all_paths: [Order; 2],
     /// Whether every move can be undone by one move.
@@ -52,7 +52,7 @@ impl<'a> Search<'a> {
     #[must_use]
     pub fn new(table: &'a Table) -> Search<'a> {
         let set = table.set();
-        let sides = Side::both(set);
+        let sides = &table.sides;
         let any_repeat = set.metric() == Metric::Htm;
         let generators: Vec<usize> = set.moves().iter().map(|mv| mv.generator).collect();
         let ends = |of: fn(&[usize], usize) -> usize| {
