@@ -16,7 +16,8 @@
 // permutation's parity (known: R U R' U' 4q, the checkerboard 12q); an HTM
 // solve on the QTM table is refused, and the QTM table exports and loads back
 // as one. The axial-turn metric the same way, on an ATM h0: no longer than
-// HTM, and refused on an HTM table. Clockwise turns only the same way, on a
+// HTM, and refused on an HTM table. The slice-turn metric, on an STM h0: as
+// many moves as the length, no longer than HTM. Clockwise turns only the same way, on a
 // CW h0 and on other tables. And all solutions up to a length (`solveAll`): the known lists of
 // the 6-half-turn checkerboard (6 optimal solutions, 12 more of 8 moves),
 // each solution replayed, in order and once; the limits and the cap
@@ -288,6 +289,24 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
   replays('U2 D2 R2 L2', axial, { metric: 'atm' });
   if (axial.count !== 2 || axial.optimal !== 2 || axial.metric !== 'atm' || lengths(axial) !== '2 2') {
     fail(`${name}: solveAll in ATM: ${JSON.stringify(axial)}`);
+  }
+  // Slice-turn metric: `M`, `E` and `S` are moves, and the moves after them are called as the cube is held.
+  const stmTable = await solver.generateTable(0, 0, { metric: 'stm' });
+  if (stmTable.metric !== 'stm') fail(`${name}: generated a ${stmTable.metric} table`);
+  const count = (moves) => moves === '' ? 0 : moves.split(' ').length;
+  const stmMany = solver.solveMany([...scrambles, "M E'", "U M' U2 M"], { lanes: 4 });
+  [...scrambles, "M E'", "U M' U2 M"].forEach((scramble, i) => {
+    const { moves, length, metric } = solver.solve(scramble);
+    if (metric !== 'stm' || length !== count(moves)) fail(`${name}: ${scramble}: ${moves} is not ${length}s (${metric})`);
+    if (length !== stmMany[i].length) fail(`${name}: ${scramble}: ${length}s / ${stmMany[i].length}s`);
+    if (length > (single[i]?.length ?? Infinity) || length > count(scramble)) fail(`${name}: ${scramble}: ${length}s is not shortest`);
+    if (solver.solve(`${scramble} ${moves}`).length !== 0) fail(`${name}: ${moves} does not solve ${scramble}`);
+    const turned = model.applyMoves(model.SOLVED, model.parseMoves(`${scramble} ${moves}`));
+    if (!model.isSolved(turned)) fail(`${name}: model: ${moves} does not solve ${scramble}`);
+  });
+  const slices = solver.solveAll('M2 E2');
+  if (slices.count !== 2 || slices.optimal !== 2 || slices.metric !== 'stm' || lengths(slices) !== '2 2') {
+    fail(`${name}: solveAll in STM: ${JSON.stringify(slices)}`);
   }
   await solver.generateTable(0);
   let atmOnHtm = false;

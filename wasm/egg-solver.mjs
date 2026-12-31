@@ -6,6 +6,7 @@
 //   solver.solve("R U R' U' F2 D L2");             // { moves, length, nodes, ... }
 //   solver.solve("R U R' U'", { metric: 'qtm' });  // quarter-turn metric
 //   // ('atm', the axial-turn metric, on a table of generateTable(4, 0, { metric: 'atm' });
+//   // 'stm', the slice-turn metric, on a table of its own or an ATM one;
 //   // 'cw', clockwise quarter turns only, best on a table of its own as well)
 //   solver.solveAll("R U R' U' F2", { plus: 1 });  // every solution up to optimal + 1
 //   cancel(solver.cancelHandle);                   // from another thread: stop a running solveAll
@@ -39,13 +40,14 @@ const slotBase = (i) => 4 + 4 * i;
  * The module's `metric` argument for a metric option: undefined for the
  * table's metric (HTM for HTM tables), 'htm', 'qtm' (the quarter-turn
  * metric: a half turn is two moves), 'atm' (the axial-turn metric: turns of
- * two opposite faces together are one move) or 'cw' (clockwise quarter turns
+ * two opposite faces together are one move), 'stm' (the slice-turn metric:
+ * any turn of a face or slice is one move) or 'cw' (clockwise quarter turns
  * are the only moves).
  */
 function metricCode(metric) {
   if (metric === undefined) return 0;
-  const code = { htm: 1, qtm: 2, atm: 3, cw: 4 }[String(metric).toLowerCase()];
-  if (code === undefined) throw new Error(`egg-solver: unknown metric ${metric}: 'htm', 'qtm', 'atm' or 'cw'`);
+  const code = { htm: 1, qtm: 2, atm: 3, cw: 4, stm: 5 }[String(metric).toLowerCase()];
+  if (code === undefined) throw new Error(`egg-solver: unknown metric ${metric}: 'htm', 'qtm', 'atm', 'stm' or 'cw'`);
   return code;
 }
 
@@ -479,7 +481,8 @@ export class EggSolver {
    * (more threads: faster). `metric: 'qtm'` makes a quarter-turn-metric
    * table (tighter bounds for QTM solves; it cannot serve HTM solves),
    * `metric: 'atm'` an axial-turn-metric table (which ATM solves need, and
-   * which serves only them), `metric: 'cw'` one for clockwise turns only (it
+   * which serves only them and STM solves), `metric: 'stm'` a slice-turn one
+   * (which serves only STM solves), `metric: 'cw'` one for clockwise turns only (it
    * serves only CW solves).
    */
   async generateTable(k, base = 0, { metric = 'htm' } = {}) {
@@ -495,13 +498,15 @@ export class EggSolver {
    * U R F D L B, any six symbols). All lanes of all
    * threads work on it. `metric`: 'htm' (any face turn is one move), 'qtm'
    * (a half turn is two), 'atm' (turns of two opposite faces together are
-   * one) or 'cw' (clockwise quarter turns are the only moves), by default the
+   * one), 'stm' (turns of slices are moves too) or 'cw' (clockwise quarter
+   * turns are the only moves), by default the
    * table's (HTM for HTM tables). A CW solve can use an HTM, QTM or CW
-   * table, a QTM solve an HTM or QTM table, an HTM solve an HTM table, an ATM
-   * solve an ATM table. (A table file of `gen --metric atm --codes min`
-   * serves all of them.)
+   * table, a QTM solve an HTM or QTM table, an HTM solve an HTM table, an STM
+   * solve an STM or ATM table, an ATM solve an ATM table. (A table file of
+   * `gen --metric atm --codes min` serves all of them.)
    * Returns `{ moves, length, metric, nodes, lookups, seconds }` (`length`
-   * in that metric).
+   * in that metric). In STM the moves hold turns of slices (M E S), and the
+   * moves after one are called as the cube is held then.
    */
   solve(cube, { lanes = 0, metric } = {}) {
     const code = metricCode(metric);
