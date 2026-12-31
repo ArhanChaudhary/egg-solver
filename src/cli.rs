@@ -6,6 +6,7 @@
 //! binaries: `serde_json`'s `PartialEq` impls would break type inference in
 //! the library's tests.)
 
+pub mod estimate;
 pub mod make;
 pub mod preflight;
 pub mod progress;
