@@ -1,15 +1,14 @@
 // The cube in 3D, for replaying a solution on the demo page: an SVG picture
-// that can be turned around by dragging and that animates one face turn at
-// a time. Sticker order and moves: cube-model.mjs.
+// that can be turned around by dragging and that animates a move, or several
+// about one axis at a time. Sticker order and moves: cube-model.mjs.
 //
 // Drawing: every sticker is a black cell of the cube's surface with its
 // colour inset (a square with rounded corners). Only the cells that face the viewer are drawn. During a turn
-// the cube is two boxes, the turning layer and the rest, closed where they
-// were cut apart by a black square each; the box on the viewer's side of the
-// cut is drawn last. Both boxes are convex and do not reach into each other,
-// so that order is always right.
+// the cube is three boxes, the slabs across the turn's axis, closed where they
+// were cut apart by a black square each. They are convex and do not reach
+// into each other, so drawing each after those behind it is always right.
 
-import { FACES, STICKERS, add, cross, dot, scale } from './cube-model.mjs';
+import { FACES, LAYERS, STICKERS, add, cross, dot, scale } from './cube-model.mjs';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const DISTANCE = 11; // of the eye from the cube's centre, in cubie widths
@@ -23,13 +22,23 @@ export function rotate(v, axis, angle) {
 }
 
 /** The outward normal of each face: x points to R, y to U, z to F. */
-export const NORMALS = FACES.map((_, face) => STICKERS[9 * face + 4].normal);
+const NORMALS = FACES.map((_, face) => STICKERS[9 * face + 4].normal);
 
 /**
- * The angle by which a move turns its layer about its face's outward
- * normal: a clockwise quarter turn (seen from outside) is -90 degrees.
+ * What `moves`, all about one axis, do together: that axis, and the angles
+ * by which the slabs at -1, 0 and 1 along it turn about it. (Seen from
+ * outside, a clockwise quarter turn is -90 degrees about a face's normal.)
  */
-export const turnAngle = ({ turns }) => [0, -1, -2, 1][turns] * (Math.PI / 2);
+export function slabTurns(moves) {
+  const axis = NORMALS[LAYERS[moves[0].layer].face];
+  const angles = [0, 0, 0];
+  for (const { layer, turns } of moves) {
+    const { face, takes } = LAYERS[layer];
+    const side = dot(NORMALS[face], axis);
+    for (const at of takes) angles[1 + side * at] += side * [0, -1, -2, 1][turns] * (Math.PI / 2);
+  }
+  return { axis, angles };
+}
 
 /** A square in space: its centre, two half-edges and the normal it faces. */
 const square = (centre, normal, half) => {
@@ -81,7 +90,7 @@ export class Cube3D {
     this.yaw = -0.6;
     this.pitch = 0.48;
     this.stickers = null;
-    this.turning = null; // { face, angle } while a layer turns
+    this.turning = null; // { axis, angles } (as `slabTurns`) while slabs turn
     this.run = 0;
     if (!document.getElementById('c3-style')) {
       const style = document.createElement('style');
@@ -90,21 +99,22 @@ export class Cube3D {
       document.head.append(style);
     }
     this.svg = el('svg', { class: 'c3', viewBox: '-2.9 -2.9 5.8 5.8', role: 'img', 'aria-label': label });
-    this.rest = el('g');
-    this.layer = el('g');
-    this.svg.append(this.rest, this.layer);
+    // The slabs, each with its sides of the cuts towards -1 and 1 along the axis.
+    this.slabs = [-1, 0, 1].map((at) => {
+      const g = el('g');
+      const cuts = [-1, 1].filter((side) => side !== at).map((side) => ({ side, polygon: el('polygon', { class: 'c3-body' }) }));
+      g.append(...cuts.map(({ polygon }) => polygon));
+      return { at, g, cuts };
+    });
+    this.svg.append(...this.slabs.map(({ g }) => g));
     this.cells = CELLS.map(() => {
       const g = el('g');
       const body = el('polygon', { class: 'c3-body' });
       const colour = el('polygon', { class: 'c3-colour' });
       g.append(body, colour);
-      this.rest.append(g);
+      this.slabs[0].g.append(g);
       return { g, body, colour };
     });
-    // The two sides of the cut between a turning layer and the rest.
-    this.cut = [el('polygon', { class: 'c3-body' }), el('polygon', { class: 'c3-body' })];
-    this.rest.append(this.cut[0]);
-    this.layer.append(this.cut[1]);
     root.replaceChildren(this.svg);
     this.orbit();
   }
@@ -140,11 +150,7 @@ export class Cube3D {
 
   settle(stickers) {
     this.stickers = stickers;
-    if (this.turning) {
-      for (const { g } of this.cells) this.rest.append(g);
-      this.rest.append(this.cut[0]);
-      this.turning = null;
-    }
+    this.turning = null;
     this.cells.forEach(({ colour }, i) => {
       colour.setAttribute('fill', this.colours[stickers[i]] ?? 'none');
     });
@@ -152,20 +158,15 @@ export class Cube3D {
   }
 
   /**
-   * Animate `move`, of a face, from the cube `before` over `ms` milliseconds, then show
-   * `after` (the cube it makes). Resolves to true when the turn has ended, or
-   * to false if `show` or another turn replaced it.
+   * Animate `moves`, all about one axis, at the same time from the cube `before` over `ms`
+   * milliseconds, then show `after` (the cube they make). Resolves to true when the turn has
+   * ended, or to false if `show` or another turn replaced it.
    */
-  turn(before, move, after, ms) {
+  turn(before, moves, after, ms) {
     this.show(before);
     const run = this.run;
-    const axis = NORMALS[move.layer];
-    this.turning = { face: move.layer, angle: 0 };
-    CELLS.forEach(({ position }, i) => {
-      if (dot(position, axis) === 1) this.layer.append(this.cells[i].g);
-    });
-    this.layer.append(this.cut[1]);
-    const target = turnAngle(move);
+    const { axis, angles } = slabTurns(moves);
+    CELLS.forEach(({ position }, i) => this.slabs[1 + dot(position, axis)].g.append(this.cells[i].g));
     const start = performance.now();
     return new Promise((resolve) => {
       const frame = (now) => {
@@ -180,7 +181,7 @@ export class Cube3D {
           return;
         }
         // (ease in and out)
-        this.turning.angle = target * (t * t * (3 - 2 * t));
+        this.turning = { axis, angles: angles.map((angle) => angle * (t * t * (3 - 2 * t))) };
         this.draw();
         requestAnimationFrame(frame);
       };
@@ -200,13 +201,11 @@ export class Cube3D {
   }
 
   draw() {
-    const turning = this.turning;
-    const axis = turning ? NORMALS[turning.face] : null;
-    const moved = (p) => (turning ? rotate(p, axis, turning.angle) : p);
+    const { axis, angles } = this.turning ?? {};
     const eye = [0, 0, DISTANCE];
-    /** Set `polygon` to the square `sq` (of the turning layer if `inLayer`); false if it faces away. */
-    const place = (polygon, sq, inLayer) => {
-      const at = (p) => this.view(inLayer ? moved(p) : p);
+    /** Set `polygon` to the square `sq`, of the slab `slab` along the axis; false if it faces away. */
+    const place = (polygon, sq, slab) => {
+      const at = (p) => this.view(axis ? rotate(p, axis, angles[1 + slab]) : p);
       const centre = at(sq.centre);
       const normal = at(add(sq.centre, sq.normal)).map((v, i) => v - centre[i]);
       const seen = dot(normal, [eye[0] - centre[0], eye[1] - centre[1], eye[2] - centre[2]]) > 0;
@@ -223,23 +222,21 @@ export class Cube3D {
       return true;
     };
     CELLS.forEach(({ position, cell, colour }, i) => {
-      const inLayer = Boolean(turning) && dot(position, axis) === 1;
+      const slab = axis ? dot(position, axis) : 0;
       const { body, colour: paint } = this.cells[i];
-      if (place(body, cell, inLayer)) place(paint, colour, inLayer);
+      if (place(body, cell, slab)) place(paint, colour, slab);
       else paint.setAttribute('points', '');
     });
-    if (!turning) {
-      for (const polygon of this.cut) polygon.setAttribute('points', '');
-      return;
+    for (const { at, cuts } of this.slabs) {
+      for (const { side, polygon } of cuts) {
+        if (axis) place(polygon, square(scale(axis, at + side / 2), scale(axis, side), 1.5), at);
+        else polygon.setAttribute('points', '');
+      }
     }
-    // The cut: half a cubie out from the centre; the rest's side faces the
-    // layer, the layer's side faces the rest.
-    const centre = scale(axis, 0.5);
-    place(this.cut[0], square(centre, axis, 1.5), false);
-    place(this.cut[1], square(centre, scale(axis, -1), 1.5), true);
-    // The box on the eye's side of the cut is drawn last.
-    const layerNear = dot(this.view(axis), eye) > 0.5;
-    const last = layerNear ? this.layer : this.rest;
-    if (this.svg.lastElementChild !== last) this.svg.append(last);
+    if (!axis) return;
+    // The slab that is level with the eye is drawn last, and the ones furthest from it first.
+    const level = Math.max(-1, Math.min(1, dot(this.view(axis), eye)));
+    const order = [...this.slabs].sort((a, b) => Math.abs(b.at - level) - Math.abs(a.at - level)).map(({ g }) => g);
+    if (order.some((g, i) => g !== this.svg.children[i])) this.svg.append(...order);
   }
 }

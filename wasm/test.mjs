@@ -28,28 +28,30 @@
 
 import { EggSolver, cancel, progress } from './egg-solver.mjs';
 import * as model from './cube-model.mjs';
-import { NORMALS, rotate, turnAngle } from './cube-3d.mjs';
+import { rotate, slabTurns } from './cube-3d.mjs';
 
 const fail = (message) => {
   console.error(`wasm test: ${message}`);
   process.exit(1);
 };
-// The page's 3D picture against its sticker model: turning a layer's stickers by `turnAngle`
-// about the face's normal puts every sticker where the model's move puts its colour.
+// The page's 3D picture against its sticker model: turning the slabs' stickers by `slabTurns`
+// puts every sticker where the model's moves put its colour, for a turn of any layer and for
+// turns of two opposite faces at once.
 {
   const key = (p, n) => `${p.map(Math.round)}|${n.map(Math.round)}`;
   const slot = new Map(model.STICKERS.map((s, i) => [key(s.position, s.normal), i]));
   const labels = [...Array(54).keys()].map((i) => String.fromCharCode(48 + i)).join('');
-  for (let layer = 0; layer < 6; layer++) {
-    for (const turns of [1, 2, 3]) {
-      const after = model.applyMove(labels, { layer, turns });
-      const [axis, angle] = [NORMALS[layer], turnAngle({ turns })];
-      model.STICKERS.forEach((s, i) => {
-        const inLayer = s.position.reduce((sum, v, a) => sum + v * axis[a], 0) === 1;
-        const to = inLayer ? slot.get(key(rotate(s.position, axis, angle), rotate(s.normal, axis, angle))) : i;
-        if (after[to] !== labels[i]) fail(`3D picture: ${model.moveName({ layer, turns })} takes sticker ${i} to ${to}, not where the model does`);
-      });
-    }
+  const single = model.LAYERS.flatMap((_, layer) => [1, 2, 3].map((turns) => ({ layer, turns })));
+  const faces = single.filter(({ layer }) => layer < 6);
+  const pairs = faces.flatMap((a) => faces.filter((b) => b.layer === (a.layer + 3) % 6).map((b) => [a, b]));
+  for (const moves of [...single.map((move) => [move]), ...pairs]) {
+    const after = model.applyMoves(labels, moves);
+    const { axis, angles } = slabTurns(moves);
+    model.STICKERS.forEach((s, i) => {
+      const angle = angles[1 + model.dot(s.position, axis)];
+      const to = slot.get(key(rotate(s.position, axis, angle), rotate(s.normal, axis, angle)));
+      if (after[to] !== labels[i]) fail(`3D picture: ${model.formatMoves(moves)} takes sticker ${i} to ${to}, not where the model does`);
+    });
   }
 }
 const scrambles = [

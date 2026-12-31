@@ -764,7 +764,7 @@ const play = async () => {
       cube3d.show(states[i + 1]);
     } else {
       mark(i, i);
-      if (!await cube3d.turn(states[i], moves[i], states[i + 1], moves[i].turns === 2 ? 520 : 380)) break;
+      if (!await cube3d.turn(states[i], [moves[i]], states[i + 1], moves[i].turns === 2 ? 520 : 380)) break;
     }
     if (replay !== mine || !mine.playing) break;
     mark(i + 1);

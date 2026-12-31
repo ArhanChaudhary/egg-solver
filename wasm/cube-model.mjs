@@ -55,7 +55,7 @@ const turn = (axis, v) => add(scale(axis, dot(axis, v)), scale(cross(axis, v), -
 // The layers: the six faces, then those of the wide moves and the slices.
 // Each has a face that it turns with, and which cubies (by how far out they
 // are towards that face) it takes along.
-const LAYERS = [
+export const LAYERS = [
   ...FACES.map((name, face) => ({ name, face, takes: [1] })),
   ...FACES.map((name, face) => ({ name: name.toLowerCase(), face, takes: [0, 1] })),
   ...[['M', 'L'], ['E', 'D'], ['S', 'F']].map(([name, face]) => ({ name, face: FACES.indexOf(face), takes: [0] })),
