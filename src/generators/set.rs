@@ -117,8 +117,8 @@ impl GeneratorSet {
     /// * HTM: each generator repeated any number of times,
     /// * CW: each generator as it is written.
     ///
-    /// A move that does the same as an earlier one is left out, and so is
-    /// one that does nothing.
+    /// Of moves that do the same, only one is left, and none that does
+    /// nothing.
     ///
     /// # Errors
     /// If a generator cannot be read, the metric is ATM, or there are no
@@ -154,8 +154,14 @@ impl GeneratorSet {
         }
         let mut grips = vec![Grip::FIRST];
         if any_grip_is_the_first(&moves) {
+            // (Rather a move that does not turn the whole cube.)
+            let still = moves.iter().filter(|mv| mv.effect.grip == Grip::FIRST);
+            let still: HashSet<CubieCube> = still.map(|mv| mv.effect.cube).collect();
             let mut seen = HashSet::from([CubieCube::SOLVED]);
-            moves.retain(|mv| seen.insert(mv.effect.cube));
+            moves.retain(|mv| {
+                let is_best = mv.effect.grip == Grip::FIRST || !still.contains(&mv.effect.cube);
+                is_best && seen.insert(mv.effect.cube)
+            });
         } else {
             grips = all_grips(&moves);
         }
@@ -249,6 +255,12 @@ impl GeneratorSet {
         self.effects() == other.effects()
     }
 
+    /// Whether some move turns the whole cube.
+    #[must_use]
+    pub fn turns_the_cube(&self) -> bool {
+        self.moves.iter().any(|mv| mv.effect.grip != Grip::FIRST)
+    }
+
     /// The generators as text, which `parse` reads.
     #[must_use]
     pub fn text(&self) -> String {
@@ -337,7 +349,7 @@ impl GeneratorSet {
             } else {
                 " and a turn of the whole cube"
             };
-            format!("({turns}){turned} of order {}", generator.order)
+            format!("({turns}{turned}) of order {}", generator.order)
         });
         let parts: Vec<String> = parts.collect();
         let grips = match self.grips.len() {
@@ -489,5 +501,50 @@ mod tests {
         assert!(!six.same_moves(&set("U, D, R, L, F", Metric::Qtm)));
         assert!(six.has_parity());
         assert!(!set("U L, F", Metric::Qtm).has_parity());
+        assert!(six.same_moves(&set("u, d, r, l, f, b", Metric::Qtm)));
+        assert!(!six.same_moves(&set("U, D, R, L, F, B, M", Metric::Qtm)));
+        assert!(!set("R, U, M", Metric::Qtm).same_moves(&set("R, U, r", Metric::Qtm)));
+    }
+
+    /// Sets whose moves turn the whole cube: the grips that matter, and
+    /// solutions as the cube is held when each move is made.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn moves_that_turn_the_cube() {
+        for (text, metric, n_moves, n_grips) in [
+            ("U, D, R, L, F, B, M, E, S", Metric::Htm, 27, 1),
+            ("U, D, R, L, F, B, M, E, S", Metric::Qtm, 18, 1),
+            ("M, E, S", Metric::Qtm, 6, 1),
+            ("r, l, u, d, f, b", Metric::Qtm, 12, 1),
+            // (`l` does the same as `R`.)
+            ("r, l, R, L, u, d, f, b", Metric::Htm, 18, 1),
+            // (But not for an `S` after it.)
+            ("l, R, S", Metric::Qtm, 6, 24),
+            ("M, U", Metric::Qtm, 4, 4),
+            ("M2, U", Metric::Qtm, 3, 2),
+            ("R, U, M", Metric::Qtm, 6, 4),
+            ("r, u", Metric::Cw, 2, 24),
+        ] {
+            let set = set(text, metric);
+            assert_eq!(set.moves().len(), n_moves, "{text}");
+            assert_eq!(set.grips().len(), n_grips, "{text}");
+        }
+        assert!(set("l, r, u, d, f, b", Metric::Qtm).turns_the_cube());
+        assert!(!set("l, r, U, D, R, L, F, B", Metric::Qtm).turns_the_cube());
+        let slices = set("U, F, D, B, L, R, M, E, S", Metric::Qtm);
+        let numbered = |text: &str| {
+            let all = moves(&slices);
+            let at = |name: &str| all.iter().position(|mv| mv == name).unwrap();
+            let numbers = text
+                .split(' ')
+                .map(|name| MoveIndex::try_from(at(name)).unwrap());
+            numbers.collect::<Vec<_>>()
+        };
+        // (`M` brings U to F and F to D.)
+        assert_eq!(slices.write(&numbered("M U F M E")), "M F D M E'");
+        assert_eq!(
+            format_moves(&slices.face_turns(&numbered("M U F M E"))),
+            "R L' U F R L' D' U"
+        );
     }
 }

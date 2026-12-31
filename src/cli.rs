@@ -128,7 +128,7 @@ pub fn generators(text: &str, metric: Metric) -> anyhow::Result<Option<Generator
     };
     let (asked, faces) = (set(text)?, set("U, D, R, L, F, B")?);
     log::info!("generators: {}", asked.describe());
-    if asked.same_moves(&faces) {
+    if asked.same_moves(&faces) && !asked.turns_the_cube() {
         log::info!("generators: these are the turns of the six faces");
         return Ok(None);
     }
