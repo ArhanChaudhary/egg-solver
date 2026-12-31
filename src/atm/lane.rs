@@ -424,7 +424,7 @@ impl pool::Lane for Lane {
     }
 
     fn moves_after(_: &Solver, job: &[u8], once: bool, with: impl FnMut(u8)) {
-        let after = |state, &mv: &u8| order::after(state, mv, once);
+        let after = |state, &mv: &u8| order::after::<false>(state, mv, once);
         bits(order::allowed(job.iter().fold(NO_AXIS, after))).for_each(with);
     }
 
@@ -631,7 +631,7 @@ impl Lane {
 
     /// The state after the job's moves.
     fn state(&self) -> State {
-        let after = |state, &mv: &u8| order::after(state, mv, self.outcome.once);
+        let after = |state, &mv: &u8| order::after::<false>(state, mv, self.outcome.once);
         self.prefix.moves().iter().fold(NO_AXIS, after)
     }
 
@@ -773,7 +773,7 @@ impl Lane {
                 }
                 continue;
             }
-            let state = order::after(node.state, mv, self.outcome.once);
+            let state = order::after::<false>(node.state, mv, self.outcome.once);
             child.enter(state, other_bound, node.remaining - 1, mv);
             self.depth = depth + 1;
             return Ok(child.todo);

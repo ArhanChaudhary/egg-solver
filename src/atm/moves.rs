@@ -6,6 +6,9 @@
 //! the two turns makes no difference, so there is nothing to put in
 //! canonical order: consecutive moves turn different axes.
 //!
+//! STM has the same moves, but 6 of each axis cost two there (`slice_cost`),
+//! as a half turn does in QTM.
+//!
 //! Sets of moves are `u64` masks. The moves of an axis fall into four
 //! classes by the parities of `a` and `b` (`a % 2 + 2 * (b % 2)`): class 0
 //! holds the 3 without a quarter turn, the others 4 each.
@@ -47,6 +50,45 @@ pub const CLASS_MOVES: [u64; CLASSES] = {
 /// The moves without a quarter turn, of every axis.
 pub const HALF_TURNS: u64 =
     CLASS_MOVES[0] | CLASS_MOVES[0] << PER_AXIS | CLASS_MOVES[0] << (2 * PER_AXIS);
+
+/// What move `mv` costs in STM: 1 for a turn of a face or of a slice (which
+/// turns the faces next to it, as seen from its pieces, by opposite amounts:
+/// `U D'`), and 2 for the others, which are two of these.
+#[inline(always)]
+#[must_use]
+pub const fn slice_cost(mv: usize) -> u8 {
+    let turn = mv % PER_AXIS + 1;
+    let (a, b) = (turn % 4, turn / 4);
+    1 + (a > 0 && b > 0 && a + b != 4) as u8
+}
+
+/// The moves that cost 2 in STM, of every axis.
+pub const DOUBLES: u64 = {
+    let mut doubles = 0;
+    let mut mv = 0;
+    while mv < N_MOVES {
+        doubles |= ((slice_cost(mv) - 1) as u64) << mv;
+        mv += 1;
+    }
+    doubles
+};
+
+/// By the number of a turn within its axis: the turns there that are one STM
+/// move away from it.
+pub const NEAR: [u64; PER_AXIS] = {
+    let mut near = [0; PER_AXIS];
+    let mut pair = 0;
+    while pair < PER_AXIS * PER_AXIS {
+        let (from, to) = (pair / PER_AXIS, pair % PER_AXIS);
+        let a = ((to + 1) % 4 + 4 - (from + 1) % 4) % 4;
+        let b = ((to + 1) / 4 + 4 - (from + 1) / 4) % 4;
+        if from != to && slice_cost(a + 4 * b - 1) == 1 {
+            near[from] |= 1 << to;
+        }
+        pair += 1;
+    }
+    near
+};
 
 /// The parity class of the move numbered `turn` within its axis.
 #[inline(always)]
@@ -178,6 +220,35 @@ mod tests {
         }
         assert_eq!(CLASS_MOVES.map(u64::count_ones), [3, 4, 4, 4]);
         assert_eq!(CLASS_MOVES.iter().sum::<u64>(), AXIS_MOVES);
+    }
+
+    /// The costs of STM are the distances within an axis by turns of a face
+    /// or of a slice.
+    #[test]
+    fn slice_costs_are_distances() {
+        let unit: Vec<Cube> = ["U", "D", "U D'"]
+            .into_iter()
+            .flat_map(|text| {
+                let turn = crate::cubie::parse_moves(text).unwrap();
+                (1..4).map(move |n| CubieCube::SOLVED.apply_moves(&turn.repeat(n)).unwrap())
+            })
+            .map(|cube| Cube::from_cubie(&cube))
+            .collect();
+        let is_unit = |cube: Cube| unit.iter().any(|turn| turn.equals(cube));
+        assert_eq!(DOUBLES.count_ones(), 18);
+        for (from, near) in NEAR.into_iter().enumerate() {
+            let cube = cube_of(from);
+            assert_eq!(slice_cost(from) == 1, is_unit(cube), "{from}");
+            assert!(is_unit(cube) || unit.iter().any(|&turn| is_unit(cube.compose(turn))));
+            for axis in 0..AXES {
+                let double = DOUBLES >> (PER_AXIS * axis + from) & 1 == 1;
+                assert_eq!(double, slice_cost(from) == 2, "{from}");
+            }
+            for to in 0..PER_AXIS {
+                let apart = cube.inverse().compose(cube_of(to));
+                assert_eq!(near >> to & 1 == 1, is_unit(apart), "{from} {to}");
+            }
+        }
     }
 
     #[test]
