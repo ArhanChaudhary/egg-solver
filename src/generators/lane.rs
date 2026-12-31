@@ -181,8 +181,8 @@ enum Stage {
 }
 
 /// See the module docs. `TURNS`: whether the moves turn the whole cube, that
-/// is, there are several grips.
-pub(super) struct Lane<const TURNS: bool> {
+/// is, there are several grips. `PLAIN`: `Table::is_plain`, without those.
+pub(super) struct Lane<const TURNS: bool, const PLAIN: bool> {
     stage: Stage,
     /// The current node.
     depth: usize,
@@ -193,9 +193,10 @@ pub(super) struct Lane<const TURNS: bool> {
     /// those to look them up in after it, a bit each.
     grip: GripIndex,
     grips_left: u32,
-    /// The entries on the other side that are looked up now, by their numbers.
-    from: usize,
-    to: usize,
+    /// The entries on the other side that are looked up now, a bit each, and
+    /// those whose turn is later.
+    asked: u32,
+    later: u32,
     prefix: Prefix<Job>,
     outcome: Outcome<MoveIndex>,
     /// (One more than the longest path.)
@@ -206,7 +207,7 @@ pub(super) struct Lane<const TURNS: bool> {
     ends: Box<[[u32; CHUNK]]>,
 }
 
-impl<const TURNS: bool> pool::Lane for Lane<TURNS> {
+impl<const TURNS: bool, const PLAIN: bool> pool::Lane for Lane<TURNS, PLAIN> {
     type Rules<'a> = Search<'a>;
     type Notation = Sequences;
     type Move = MoveIndex;
@@ -223,8 +224,8 @@ impl<const TURNS: bool> pool::Lane for Lane<TURNS> {
             lookups: [(0, 0); LOOKUPS],
             grip: 0,
             grips_left: 0,
-            from: 0,
-            to: 0,
+            asked: 0,
+            later: 0,
             prefix: Prefix::default(),
             outcome: Outcome::default(),
             nodes: vec![node; usize::from(MAX_LENGTH) + 2].into(),
@@ -373,7 +374,7 @@ impl<const TURNS: bool> pool::Lane for Lane<TURNS> {
 /// The fewest moves left at a node that is split for another lane.
 const MIN_SPLIT: u8 = 4;
 
-impl<const TURNS: bool> Lane<TURNS> {
+impl<const TURNS: bool, const PLAIN: bool> Lane<TURNS, PLAIN> {
     /// A visit to the job's root: how it ends, or `None` if the search of its
     /// children begins.
     #[cold]
@@ -393,18 +394,20 @@ impl<const TURNS: bool> Lane<TURNS> {
                 let first = [(0, root.grips[0])].into_iter();
                 let sides = first.chain((0..search.n_grips).map(|grip| (1, grip)));
                 for (lookup, (side, grip)) in self.lookups.iter_mut().zip(sides) {
-                    *lookup = search.table.index(root.cubes[side], side, grip);
-                    search.table.prefetch(lookup.0);
+                    *lookup = search.table.index::<PLAIN>(root.cubes[side], side, grip);
+                    search.table.prefetch::<PLAIN>(lookup.0);
                 }
                 self.outcome.stats.lookups += 1 + u64::from(search.n_grips);
                 return Some(Visit::Pending);
             }
         }
         let bounds = if self.stage == Stage::Root {
-            let mut bounds = [search.table.value(self.lookups[0]), u8::MAX];
+            let mut bounds = [search.table.value::<PLAIN>(self.lookups[0]), u8::MAX];
             let mut ends = 0;
             for grip in 0..search.n_grips {
-                let bound = search.table.value(self.lookups[1 + usize::from(grip)]);
+                let bound = search
+                    .table
+                    .value::<PLAIN>(self.lookups[1 + usize::from(grip)]);
                 ends |= u32::from(bound <= root.remaining) << grip;
                 bounds[1] = bounds[1].min(bound);
             }
@@ -439,8 +442,9 @@ impl<const TURNS: bool> Lane<TURNS> {
             if node.bounds[1 - side] >= node.remaining {
                 node.open &= !chunk.own;
             }
-            (self.from, self.to) = (0, chunk.first_of_groups.into());
-            self.ask_other(search);
+            let [first, then] = chunk.rounds;
+            self.later = then;
+            self.ask_other(search, first);
         } else {
             self.ask_moved(search);
         }
@@ -465,8 +469,8 @@ impl<const TURNS: bool> Lane<TURNS> {
         for child in bits(node.open) {
             let (mv, _) = chunk.child(order, node.states[side], child);
             let (cube, grip) = search.sides[side].moved.turn(held, mv);
-            self.lookups[child] = search.table.index(cube, side, grip);
-            search.table.prefetch(self.lookups[child].0);
+            self.lookups[child] = search.table.index::<PLAIN>(cube, side, grip);
+            search.table.prefetch::<PLAIN>(self.lookups[child].0);
         }
         self.outcome.stats.lookups += u64::from(node.open.count_ones());
         self.stage = Stage::Moved;
@@ -480,16 +484,18 @@ impl<const TURNS: bool> Lane<TURNS> {
         let node = &mut self.nodes[self.depth];
         let chunks = search.chunks(usize::from(node.side), self.outcome.once);
         let chunk = chunks.chunk(node.chunk);
-        let mut largest = 0;
+        let (mut near, mut far, mut largest) = (0, 0, 0);
         for child in bits(node.open) {
-            let bound = search.table.value(self.lookups[child]);
+            let bound = search.table.value::<PLAIN>(self.lookups[child]);
             node.moved_bounds[child] = bound;
+            near |= u32::from(bound < node.remaining) << child;
+            far |= u32::from(bound > node.remaining) << child;
             largest = largest.max(bound);
-            if bound >= node.remaining {
-                node.open &= !(1 << child);
-                if bound > node.remaining {
-                    node.rule_out(chunks, chunks.group_of(chunk, child));
-                }
+        }
+        node.open = near;
+        if search.has_groups {
+            for child in bits(far) {
+                node.rule_out(chunks, chunks.group_of(chunk, child));
             }
         }
         self.rule_path_out(search, largest);
@@ -507,15 +513,17 @@ impl<const TURNS: bool> Lane<TURNS> {
             node.other_bounds = [u8::MAX; CHUNK];
             self.ends[self.depth] = [0; CHUNK];
         }
-        (self.from, self.to) = (0, CHUNK);
-        self.ask_other(search);
+        self.later = 0;
+        // (The children's entries have their numbers.)
+        let open = self.nodes[self.depth].open;
+        self.ask_other(search, open);
         true
     }
 
-    /// Look the entries of the open children up on the other side, in the next
-    /// of `grips_left`.
+    /// Look entries up on the other side, a bit each, in the next of
+    /// `grips_left`.
     #[inline(always)]
-    fn ask_other(&mut self, search: &Search) {
+    fn ask_other(&mut self, search: &Search, asked: u32) {
         #[expect(clippy::cast_possible_truncation, reason = "at most 32")]
         if TURNS {
             self.grip = self.grips_left.trailing_zeros() as GripIndex;
@@ -526,17 +534,14 @@ impl<const TURNS: bool> Lane<TURNS> {
         let chunks = search.chunks(side, self.outcome.once);
         let Side { moved, other, .. } = &search.sides[side];
         let entries = chunks.lookups(chunks.chunk(node.chunk));
-        let entries = entries.iter().zip(&mut self.lookups);
-        for (entry, lookup) in entries.take(self.to).skip(self.from) {
-            if entry.children & node.open == 0 {
-                continue;
-            }
-            let at = moved.at(node.grip::<TURNS>(side), entry.mv);
+        for i in bits(asked) {
+            let at = moved.at(node.grip::<TURNS>(side), entries[i].mv);
             let cube = other[at].compose(node.cubes[1 - side]);
-            *lookup = search.table.index(cube, 1 - side, self.grip);
-            search.table.prefetch(lookup.0);
-            self.outcome.stats.lookups += 1;
+            self.lookups[i] = search.table.index::<PLAIN>(cube, 1 - side, self.grip);
+            search.table.prefetch::<PLAIN>(self.lookups[i].0);
         }
+        self.outcome.stats.lookups += u64::from(asked.count_ones());
+        self.asked = asked;
         self.stage = Stage::Other;
     }
 
@@ -548,36 +553,34 @@ impl<const TURNS: bool> Lane<TURNS> {
         let node = &mut self.nodes[self.depth];
         let chunks = search.chunks(usize::from(node.side), self.outcome.once);
         let entries = chunks.lookups(chunks.chunk(node.chunk));
-        let asked = node.open;
         if TURNS {
             let ends = &mut self.ends[self.depth];
-            for child in bits(asked) {
-                let bound = search.table.value(self.lookups[child]);
+            for child in bits(self.asked) {
+                let bound = search.table.value::<PLAIN>(self.lookups[child]);
                 ends[child] |= u32::from(bound < node.remaining) << self.grip;
                 node.other_bounds[child] = node.other_bounds[child].min(bound);
             }
             if self.grips_left != 0 {
-                self.ask_other(search);
+                self.ask_other(search, self.asked);
                 return true;
             }
         }
-        let mut largest = 0;
-        for (i, entry) in entries.iter().enumerate().take(self.to).skip(self.from) {
-            if entry.children & asked == 0 {
-                continue;
+        let (mut near, mut far, mut largest) = (0, 0, 0);
+        for i in bits(self.asked) {
+            if !TURNS {
+                node.other_bounds[i] = search.table.value::<PLAIN>(self.lookups[i]);
             }
-            let bound = if TURNS {
-                node.other_bounds[i % CHUNK]
-            } else {
-                search.table.value(self.lookups[i % CHUNK])
-            };
-            node.other_bounds[i % CHUNK] = bound;
+            let bound = node.other_bounds[i];
+            near |= u32::from(bound < node.remaining) << i;
+            far |= u32::from(bound > node.remaining) << i;
             largest = largest.max(bound);
-            if bound >= node.remaining {
-                node.open &= !entry.children;
-                if bound > node.remaining {
-                    node.rule_out(chunks, entry.groups);
-                }
+        }
+        for i in bits(self.asked & !near) {
+            node.open &= !entries[i].children;
+        }
+        if search.has_groups {
+            for i in bits(far) {
+                node.rule_out(chunks, entries[i].groups);
             }
         }
         self.rule_path_out(search, largest);
@@ -585,9 +588,12 @@ impl<const TURNS: bool> Lane<TURNS> {
             self.stage = Stage::Open;
             return false;
         }
-        if self.to < entries.len() {
-            (self.from, self.to) = (self.to, CHUNK);
-            self.ask_other(search);
+        let open = self.nodes[self.depth].open;
+        let is_open = |i: usize| u32::from(entries[i].children & open != 0);
+        let later = bits(self.later).fold(0, |set, i| set | is_open(i) << i);
+        self.later = 0;
+        if later != 0 {
+            self.ask_other(search, later);
         } else {
             self.ask_moved(search);
         }

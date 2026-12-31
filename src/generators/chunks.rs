@@ -17,9 +17,10 @@ pub(super) struct Chunk {
     pub(super) len: u8,
     /// The number of its entries to look up.
     lookups: u8,
-    /// How many of these, the first ones, have one of each group. (All, if no
-    /// moves have entries in common: then a child's entry has its number.)
-    pub(super) first_of_groups: u8,
+    /// Those to look up first, which have one of each group, and those to look
+    /// up then, a bit each. (If no moves have entries in common, a child's entry
+    /// has its number, and the second ones are none.)
+    pub(super) rounds: [u32; 2],
     /// The children that have the node's own entry on the other side.
     pub(super) own: u32,
     /// Where its entries and the groups of its children begin.
@@ -150,16 +151,11 @@ impl Chunks {
             entries[i].1.children |= 1 << child;
             entries[i].1.groups |= group_of(child);
         }
-        let mut n_first = entries.len();
-        if side.has_common_entries() {
-            let mut covered = 0;
-            let (first, others): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, entry)| {
-                let is_new = entry.groups & !covered != 0;
-                covered |= entry.groups;
-                is_new
-            });
-            n_first = first.len();
-            entries = [first, others].concat();
+        let (mut rounds, mut covered) = ([0, 0], 0);
+        for (i, (_, entry)) in entries.iter().enumerate() {
+            let is_first = !side.has_common_entries() || entry.groups & !covered != 0;
+            covered |= entry.groups;
+            rounds[usize::from(!is_first)] |= 1 << i;
         }
         let mut numbers = [0; CHUNK];
         for (child, to) in numbers.iter_mut().enumerate().take(moves.len()) {
@@ -172,7 +168,7 @@ impl Chunks {
             first: MoveIndex::try_from(first).unwrap_or(0),
             len: u8::try_from(moves.len()).unwrap_or(0),
             lookups: u8::try_from(entries.len()).unwrap_or(0),
-            first_of_groups: u8::try_from(n_first).unwrap_or(0),
+            rounds,
             own,
             entries: u32::try_from(self.entries.len()).unwrap_or(0),
             groups: u32::try_from(self.groups.len()).unwrap_or(0),
@@ -289,11 +285,14 @@ mod tests {
                             assert_eq!(entry.groups, groups.fold(0, |set, group| set | group));
                             assert!(side.has_common_entries() || entry.children == 1 << i);
                         }
-                        let groups = |entries: &[Entry]| {
-                            entries.iter().fold(0, |set, entry| set | entry.groups)
+                        let groups = |among: u32| {
+                            let some = (0..entries.len()).filter(|i| among >> i & 1 == 1);
+                            some.fold(0, |set, i| set | entries[i].groups)
                         };
-                        let first = usize::from(chunk.first_of_groups);
-                        assert_eq!(groups(&entries[..first]), groups(entries));
+                        let [first, then] = chunk.rounds;
+                        assert_eq!(groups(first), groups(first | then));
+                        let all = (0..entries.len()).fold(0, |set, i| set | 1 << i);
+                        assert!(first | then == all && first & then == 0);
                         listed.extend(moves);
                     }
                     assert_eq!(listed, order.after(state));

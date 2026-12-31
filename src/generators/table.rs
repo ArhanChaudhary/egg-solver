@@ -29,7 +29,7 @@
 use super::corners::{count_classes, Corners};
 use super::order::{GripIndex, Side, State, START};
 use super::set::GeneratorSet;
-use crate::coord::{edge_key_sym, edge_parts_sym, N_MSPLIT, N_SLOTS};
+use crate::coord::{edge_key_sym, edge_masks, edge_parts_sym, ESLOT, N_MSPLIT, N_SLOTS};
 use crate::dense;
 use crate::gen::progress;
 use crate::parallel::{on_threads, WorkerPanicked};
@@ -89,8 +89,8 @@ impl Shape {
 
     /// The `u64` word of a table that has entry `index`.
     #[inline(always)]
-    fn word_of(&self, index: u64) -> usize {
-        if self.dense.is_some() {
+    fn word_of<const PLAIN: bool>(&self, index: u64) -> usize {
+        if !PLAIN && self.dense.is_some() {
             dense::word_of(index)
         } else {
             (index / 32) as usize
@@ -103,8 +103,14 @@ impl Shape {
     }
 
     /// The entry of a cube with corners of class `class`, seen through `sym`.
+    /// `PLAIN`: see `Table::is_plain`.
     #[inline(always)]
-    fn index(&self, cube: Cube, class: u64, sym: usize) -> u64 {
+    fn index<const PLAIN: bool>(&self, cube: Cube, class: u64, sym: usize) -> u64 {
+        if PLAIN {
+            let (e_slice, _, flips) = edge_masks(cube);
+            let row = class << self.flips | u64::from(flips >> (12 - self.flips));
+            return row << 9 | u64::from(ESLOT[(e_slice & 0xFFF) as usize]);
+        }
         if let Some(dense) = &self.dense {
             #[expect(clippy::cast_possible_truncation, reason = "below 2^19")]
             return dense.index(cube, sym, class as usize);
@@ -200,10 +206,21 @@ impl Table {
         self.coordinates.corners.max_depth().max(self.base + 3)
     }
 
+    /// Whether cubes are looked up as they are, by their corners and flips.
+    pub(crate) fn is_plain(&self) -> bool {
+        let Shape { splits, dense, .. } = &self.coordinates.shape;
+        *splits == 1 && dense.is_none() && self.coordinates.corners.are_as_they_are()
+    }
+
     /// The entry of the cube of side `side` of a search, held in `grip`, and
-    /// its bound by the corners alone.
+    /// its bound by the corners alone. `PLAIN`: `is_plain`, or false.
     #[inline(always)]
-    pub(crate) fn index(&self, cube: Cube, side: usize, grip: GripIndex) -> (u64, u8) {
+    pub(crate) fn index<const PLAIN: bool>(
+        &self,
+        cube: Cube,
+        side: usize,
+        grip: GripIndex,
+    ) -> (u64, u8) {
         let Coordinates {
             shape,
             corners,
@@ -212,16 +229,19 @@ impl Table {
         } = &self.coordinates;
         let corners = corners.entry(cube, side, grip);
         let class = u64::from(corners.class()) + side as u64 * second_half;
-        (shape.index(cube, class, corners.sym()), corners.depth())
+        (
+            shape.index::<PLAIN>(cube, class, corners.sym()),
+            corners.depth(),
+        )
     }
 
     #[inline(always)]
-    pub(crate) fn prefetch(&self, index: u64) {
+    pub(crate) fn prefetch<const PLAIN: bool>(&self, index: u64) {
         let byte = self
             .memory
             .ptr()
             .cast_const()
-            .wrapping_add(8 * self.coordinates.shape.word_of(index));
+            .wrapping_add(8 * self.coordinates.shape.word_of::<PLAIN>(index));
         // SAFETY: an entry of the table.
         unsafe { crate::prefetch::read_once(byte) };
     }
@@ -229,8 +249,8 @@ impl Table {
     /// The bound of an entry (`index`).
     #[inline(always)]
     #[expect(clippy::cast_ptr_alignment, reason = "tables are page aligned")]
-    pub(crate) fn value(&self, (index, corners): (u64, u8)) -> u8 {
-        if self.coordinates.shape.dense.is_some() {
+    pub(crate) fn value<const PLAIN: bool>(&self, (index, corners): (u64, u8)) -> u8 {
+        if !PLAIN && self.coordinates.shape.dense.is_some() {
             // SAFETY: an entry of the table, whose memory is only read once it
             // is made.
             let (code, minimum) = unsafe { dense::code(self.memory.ptr().cast_const(), index) };
@@ -259,7 +279,7 @@ impl Table {
 
     /// The bound of the cube of side `side`, held in `grip`.
     pub(crate) fn bound(&self, cube: Cube, side: usize, grip: GripIndex) -> u8 {
-        self.value(self.index(cube, side, grip))
+        self.value::<false>(self.index::<false>(cube, side, grip))
     }
 
     /// Make the table of `set` with `k` and `base` on `threads` threads.
@@ -474,16 +494,19 @@ impl Pass<'_> {
         let half = self.walk.half;
         let entry = corners.entry(cube, half, grip);
         let class = u64::from(entry.class()) + half as u64 * second_half;
-        self.prefetch(shape.index(cube, class, entry.sym()), marks);
+        self.prefetch(shape.index::<false>(cube, class, entry.sym()), marks);
         for sym in corners.others(entry) {
-            self.prefetch(shape.index(cube, class, sym.into()), marks);
+            self.prefetch(shape.index::<false>(cube, class, sym.into()), marks);
         }
     }
 
     /// Prefetch an entry, and mark one prefetched before.
     #[inline(always)]
     fn prefetch(&self, index: u64, marks: &mut Marks) {
-        if let Some(word) = self.words.get(self.walk.coordinates.shape.word_of(index)) {
+        if let Some(word) = self
+            .words
+            .get(self.walk.coordinates.shape.word_of::<false>(index))
+        {
             // SAFETY: a word of the table.
             unsafe { crate::prefetch::read_once(std::ptr::from_ref(word).cast::<u8>()) };
         }
@@ -616,7 +639,9 @@ mod tests {
                     }
                     for cube in &reached {
                         let cube = Cube::from_cubie(cube);
-                        least.entry(table.index(cube, half, 0).0).or_insert(depth);
+                        least
+                            .entry(table.index::<false>(cube, half, 0).0)
+                            .or_insert(depth);
                         assert!(table.bound(cube, half, 0) <= depth);
                     }
                 }
@@ -647,7 +672,7 @@ mod tests {
                             continue;
                         };
                         assert_eq!(code, u64::from(depth.saturating_sub(base)));
-                        let value = table.value((index, 0));
+                        let value = table.value::<false>((index, 0));
                         if code > 0 {
                             assert_eq!(value, depth);
                         } else {
@@ -689,12 +714,12 @@ mod tests {
                     reached = next.filter(|cube| known.insert(*cube)).collect();
                 }
                 for cube in &reached {
-                    let (index, _) = table.index(Cube::from_cubie(cube), 0, 0);
+                    let (index, _) = table.index::<false>(Cube::from_cubie(cube), 0, 0);
                     least.entry(index).or_insert(depth);
                 }
             }
             for (&index, &depth) in &least {
-                let bound = table.value((index, 0));
+                let bound = table.value::<false>((index, 0));
                 let is_right = if depth == base + 2 {
                     bound == depth
                 } else {
@@ -735,7 +760,7 @@ mod tests {
                 assert_eq!((n_own, numbers.len() - has_own), (own, others), "{text}");
                 for _ in 0..50 {
                     let cube = Cube::from_cubie(&CubieCube::random(&mut rng));
-                    let entry = |cube| table.index(cube, 1 - side, 0);
+                    let entry = |cube| table.index::<false>(cube, 1 - side, 0);
                     let mut known = HashMap::from([(Side::OWN, entry(cube))]);
                     for (number, other) in moves.entries.iter().zip(&moves.other) {
                         let entry = entry(other.compose(cube));
@@ -763,7 +788,7 @@ mod tests {
                     let without_split = (class as u64) << 20 | key & 0xF_FFFF;
                     reduce_key(without_split, shape.flips)
                 };
-                assert_eq!(shape.index(cube, class as u64, sym), expected);
+                assert_eq!(shape.index::<false>(cube, class as u64, sym), expected);
             }
         }
     }

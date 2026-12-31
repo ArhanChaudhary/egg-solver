@@ -184,6 +184,11 @@ impl Corners {
         self.entries[map * N_COCSEP + cocsep(cube)]
     }
 
+    /// Whether every cube is seen as it is.
+    pub(super) fn are_as_they_are(&self) -> bool {
+        self.entries.iter().all(|entry| entry.sym() == 0)
+    }
+
     /// The largest of the least numbers of moves.
     pub(super) fn max_depth(&self) -> u8 {
         let depths = self.entries.iter().map(|entry| entry.depth());

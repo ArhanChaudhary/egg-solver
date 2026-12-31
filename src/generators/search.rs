@@ -35,6 +35,8 @@ pub struct Search<'a> {
     /// Of `order`, for each side.
     chunks: [Chunks; 2],
     chunks_of_all_paths: [Chunks; 2],
+    /// Whether some moves are one move apart (`set::Move::group`).
+    pub(super) has_groups: bool,
     /// Of each side, whether some of its moves lead to an entry in common on
     /// the other one (`Side::entries`).
     pub(super) has_common_entries: [bool; 2],
@@ -72,6 +74,7 @@ impl<'a> Search<'a> {
             has_inverses: set.has_inverses(),
             chunks: chunks([&sides[0].order, &sides[1].order]),
             chunks_of_all_paths: chunks([&all_paths[0], &all_paths[1]]),
+            has_groups: largest.unwrap_or(0) > 1,
             has_common_entries: [0, 1].map(|side| sides[side].has_common_entries()),
             max_job_lens: [&sides[0].order, &all_paths[0]].map(max_job_len),
             all_paths,
@@ -186,10 +189,31 @@ impl<'a> Search<'a> {
         stop: &AtomicBool,
         with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
     ) -> Result<(), WorkerPanicked> {
-        if self.n_grips > 1 {
-            self.run_on::<Lane<true>>(cubes, threads, lanes, max_active, stop, with_output)
-        } else {
-            self.run_on::<Lane<false>>(cubes, threads, lanes, max_active, stop, with_output)
+        match (self.n_grips > 1, self.table.is_plain()) {
+            (true, _) => self.run_on::<Lane<true, false>>(
+                cubes,
+                threads,
+                lanes,
+                max_active,
+                stop,
+                with_output,
+            ),
+            (false, false) => self.run_on::<Lane<false, false>>(
+                cubes,
+                threads,
+                lanes,
+                max_active,
+                stop,
+                with_output,
+            ),
+            (false, true) => self.run_on::<Lane<false, true>>(
+                cubes,
+                threads,
+                lanes,
+                max_active,
+                stop,
+                with_output,
+            ),
         }
     }
 
