@@ -317,8 +317,8 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         let lookups = self.counts[C_ROUNDS] - sl.start_round;
         sl.lane.stats.lookups += lookups;
         loc.lookups += lookups;
-        loc.iteration_nodes += sl.lane.stats.nodes - sl.nodes_at_start;
-        loc.iteration_jobs += 1;
+        loc.untold_nodes += sl.lane.stats.nodes - sl.nodes_at_start;
+        loc.untold_jobs += 1;
         let inner = loc.ctx.inner();
         let phases = inner.phases;
         if stat && inner.record_leads && sl.lead_children != 0 && sl.lane.stack[0].normal {
@@ -592,9 +592,18 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
         unsafe { std::hint::assert_unchecked(divisor != 0) };
         // (Chunks shrink as the iteration runs out.)
         let chunk = (loc.ctx.unclaimed() / divisor).clamp(1, CHUNK_MAX);
-        let Some((first, count)) = loc.ctx.claim(chunk) else {
+        let claimed = loc.ctx.claim(chunk);
+        if let Some(progress) = self.pool.progress {
+            self.tell_work(slot);
+            if let Some((first, count)) = claimed {
+                progress.taken((first + count) as usize);
+            }
+        }
+        let Some((first, count)) = claimed else {
             return false;
         };
+        // SAFETY: as above.
+        let loc = unsafe { joined(&mut self.locals, slot) };
         loc.next = first;
         loc.end = first + count;
         loc.pending += count;
@@ -685,16 +694,11 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
                 );
             }
         }
-        if self.pool.trace_bits & TRACE_COUNTERS != 0 {
-            loc.ctx
-                .rarely_written
-                .iteration_nodes
-                .fetch_add(std::mem::take(&mut loc.iteration_nodes), Relaxed);
-            loc.ctx
-                .rarely_written
-                .iteration_jobs
-                .fetch_add(std::mem::take(&mut loc.iteration_jobs), Relaxed);
+        if self.pool.trace_bits & TRACE_COUNTERS != 0 || self.pool.progress.is_some() {
+            self.tell_work(slot);
         }
+        // SAFETY: as above.
+        let loc = unsafe { joined(&mut self.locals, slot) };
         // (Release: the statistics of the jobs; Acquire: everybody else's.)
         if loc.ctx.outstanding.fetch_sub(claimed, AcqRel) == claimed && !loc.ctx.done.load(Acquire)
         {
@@ -714,6 +718,26 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             }
             self.counts[C_BUILDS] += 1;
             self.build(&ctx, false);
+        }
+    }
+
+    /// Tell the trace and `Pool::progress` of the jobs of the cube in `slot`
+    /// that ended here since the last time.
+    #[cold]
+    #[inline(never)]
+    fn tell_work(&mut self, slot: usize) {
+        let Some(Some(loc)) = self.locals.get_mut(slot) else {
+            return;
+        };
+        let nodes = std::mem::take(&mut loc.untold_nodes);
+        let jobs = std::mem::take(&mut loc.untold_jobs);
+        if self.pool.trace_bits & TRACE_COUNTERS != 0 {
+            let counters = &loc.ctx.rarely_written;
+            counters.iteration_nodes.fetch_add(nodes, Relaxed);
+            counters.iteration_jobs.fetch_add(jobs, Relaxed);
+        }
+        if let Some(progress) = self.pool.progress {
+            progress.work(jobs, nodes);
         }
     }
 
@@ -802,8 +826,8 @@ impl<'w, 'a, const QTM: bool, const ALL: bool> Worker<'w, 'a, QTM, ALL> {
             phase_claimed: [0; MAX_PHASES],
             nodes: 0,
             lookups: 0,
-            iteration_nodes: 0,
-            iteration_jobs: 0,
+            untold_nodes: 0,
+            untold_jobs: 0,
         };
         let free = self
             .locals

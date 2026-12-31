@@ -82,8 +82,6 @@ mod found;
 mod leads;
 mod pieces;
 mod pinned;
-#[cfg(target_family = "wasm")]
-mod progress;
 mod sort;
 mod sync;
 mod trace;
@@ -93,16 +91,13 @@ use super::jobs::Job;
 use super::{Lane, Node, MAXD};
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
+use crate::progress::Progress;
 use crate::simd::Cube;
 use crate::solutions::{Collector, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats};
 use crate::symstart::SymFilter;
 use crossbeam_utils::CachePadded;
 use first_pass::{PassState, FIRST_PASS_SPAN, MAX_PHASES};
-#[cfg(target_family = "wasm")]
-pub use progress::SEARCH_PROGRESS;
-#[cfg(target_family = "wasm")]
-pub(crate) use progress::{search_claimed, search_published};
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -479,8 +474,6 @@ impl CubeCtx {
             return None;
         }
         let (count, next) = claim_fields(self.claim.fetch_add(u64::from(chunk), AcqRel));
-        #[cfg(target_family = "wasm")]
-        search_claimed(next.saturating_add(chunk).min(count), count);
         (next < count).then(|| (next, chunk.min(count - next)))
     }
 }
@@ -582,6 +575,8 @@ pub struct Pool<'a> {
     /// (trace) ns spent in `idle_wait`, summed over threads.
     idle_ns: AtomicU64,
     started: Instant,
+    /// Who is told how the search goes.
+    progress: Option<&'a Progress>,
     /// Iterations a cube's first pass stands for, at most (`build`).
     first_pass_span: u8,
     /// (Tests) Pause after publishing a fresh cube, so that other threads
@@ -684,6 +679,7 @@ impl<'a> Pool<'a> {
                 .unwrap_or(0),
             idle_ns: AtomicU64::new(0),
             started: Instant::now(),
+            progress: None,
             first_pass_span: FIRST_PASS_SPAN,
             #[cfg(test)]
             pause_after_publish: false,
@@ -691,6 +687,13 @@ impl<'a> Pool<'a> {
             stm: Box::new(crate::pool::Shared::new(max_active, nthreads)),
             cw: Box::new(crate::pool::Shared::new(max_active, nthreads)),
         }
+    }
+
+    /// The same pool, which tells `progress` how its search goes.
+    #[must_use]
+    pub fn with_progress(mut self, progress: Option<&'a Progress>) -> Pool<'a> {
+        self.progress = progress;
+        self
     }
 
     /// `run` in ATM, STM or CW, whose state is `shared`, for one solution or for
@@ -706,6 +709,7 @@ impl<'a> Pool<'a> {
         let source = crate::pool::Source {
             cubes: self.cubes,
             next: &self.next,
+            progress: self.progress,
         };
         let (work, counts) = shared.run(solver, source, nlanes, stop, output);
         let mut counters = self.counters.lock();
@@ -1028,7 +1032,7 @@ pub fn all_solutions(
         done,
         lists: Mutex::new(BTreeMap::new()),
     };
-    let pool = Pool::new(cubes, max_active, threads);
+    let pool = Pool::new(cubes, max_active, threads).with_progress(options.progress);
     // (The pool's `stop` is the cancel flag: the round loop reads it once
     // per round, as in a search for one solution.)
     let never = AtomicBool::new(false);
@@ -1063,9 +1067,9 @@ struct Local {
     phase_claimed: [u64; MAX_PHASES],
     nodes: u64,
     lookups: u64,
-    /// (trace) Of the current iteration.
-    iteration_nodes: u64,
-    iteration_jobs: u64,
+    /// Not told yet (`Worker::tell_work`).
+    untold_nodes: u64,
+    untold_jobs: u64,
 }
 
 /// A lane of a worker, and the job it runs.
@@ -1468,6 +1472,37 @@ mod tests {
         if !cfg!(miri) {
             assert!(counts[C_BUILDS] > 0 && counts[C_JOBS] > 0, "{counts:?}");
             assert!(counts[C_SPLITS] > 0 && counts[C_PIECES] > 0, "{counts:?}");
+        }
+    }
+
+    /// `Progress` follows a list: every length up to the limit is told with
+    /// all of its jobs, and the nodes and solutions add up.
+    #[test]
+    fn progress_follows_a_list() {
+        let solver = tiny_solver();
+        let limit = if cfg!(miri) { 3 } else { 6 };
+        for cube in scrambles(80, 3, |i| i + 1) {
+            let progress = Progress::new();
+            let options = Options {
+                progress: Some(&progress),
+                ..Options::max_length(limit)
+            };
+            let result = Mutex::new(None);
+            let done = |_: usize, list: Solutions, stats: Stats, _: f64| {
+                *result.lock() = Some((list, stats));
+            };
+            let get = |i: usize| (i == 0).then_some(cube);
+            all_solutions(&solver, &get, 3, 2, 1, &options, &done).unwrap();
+            let (list, stats) = result.into_inner().unwrap();
+            let view = progress.read();
+            let targets: Vec<u8> = view.depths.iter().map(|depth| depth.target).collect();
+            assert!(
+                targets.iter().copied().eq(targets[0]..=limit),
+                "{targets:?}"
+            );
+            assert_eq!(view.nodes, stats.nodes);
+            assert_eq!(view.listed, list.solutions.len() as u64);
+            assert!((view.share - 1.0).abs() < 1e-9, "{}", view.share);
         }
     }
 

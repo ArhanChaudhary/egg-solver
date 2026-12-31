@@ -3,8 +3,6 @@
 
 use super::first_pass::{plan_first_pass, PassState};
 use super::leads::plan_leads;
-#[cfg(target_family = "wasm")]
-use super::search_published;
 use super::sort::{sort_serial, sort_setup, sort_stage_done, sort_task};
 use super::trace::{trace_build, trace_iteration};
 use super::{task_fields, Bufs, CubeCtx, Inner, Pool, SortBy, TaskPtr, TRACE_TASKS};
@@ -410,12 +408,10 @@ fn finish_build(pool: &Pool, ctx: &Arc<CubeCtx>) {
     if pool.trace {
         trace_build(pool, ctx, inner, sorted);
     }
-    #[cfg(target_family = "wasm")]
-    search_published(
-        inner.target.into(),
-        inner.phases,
-        usize::try_from(claimed).unwrap_or(usize::MAX),
-    );
+    if let Some(progress) = pool.progress {
+        let jobs = usize::try_from(claimed).unwrap_or(usize::MAX);
+        progress.depth(ctx.index, inner.target, inner.phases, jobs);
+    }
     ctx.claim.store(claimed << 32, Release);
     pool.publish(ctx);
     #[cfg(test)]

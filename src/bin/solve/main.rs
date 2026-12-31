@@ -445,6 +445,7 @@ impl Args {
             time_limit: self.time_limit,
             // (Ctrl-C: `catch_interrupt`.)
             cancel: Some(&INTERRUPTED),
+            progress: None,
         })
     }
 }

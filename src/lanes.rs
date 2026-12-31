@@ -1795,7 +1795,11 @@ fn run_pool<L: for<'a> crate::pool::Lane<Rules<'a> = Solver<'a>, Move = u8>>(
     n_lanes: usize,
     mut done: impl FnMut(usize, Option<Vec<u8>>, Stats, f64),
 ) {
-    let source = crate::pool::Source { cubes, next };
+    let source = crate::pool::Source {
+        cubes,
+        next,
+        progress: None,
+    };
     let output = crate::pool::Output::One(&mut done);
     crate::pool::Shared::<L>::new(n_lanes, 1).run(solver, source, n_lanes, stop, output);
 }

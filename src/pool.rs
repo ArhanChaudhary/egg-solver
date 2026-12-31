@@ -22,6 +22,7 @@
 
 use crate::cubie::CubieCube;
 use crate::metric::Metric;
+use crate::progress::Progress;
 use crate::simd::Cube;
 use crate::solutions::{Collector, Notation, Options, Solutions, Stopped};
 use crate::solver::{Solver, Stats};
@@ -328,7 +329,6 @@ impl<L: Lane> Iteration<L> {
         }
         let chunk = (unclaimed / (4 * threads.max(1))).clamp(1, MAX_CHUNK);
         let first = self.next.fetch_add(chunk, Relaxed);
-        progress::claimed(first + chunk, self.feasible);
         first.min(self.feasible)..(first + chunk).min(self.feasible)
     }
 
@@ -392,11 +392,13 @@ struct Task<L: Lane> {
 }
 
 /// Where a pool's cubes come from: `cubes(i)` for each `i` that `next`
-/// counts up to, until it returns None.
+/// counts up to, until it returns None. `progress` is told how the search
+/// goes.
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'s> {
     pub(crate) cubes: &'s (dyn Fn(usize) -> Option<CubieCube> + Sync),
     pub(crate) next: &'s AtomicUsize,
+    pub(crate) progress: Option<&'s Progress>,
 }
 
 /// What a pool searches for, and who is told of each cube: its index, what
@@ -490,7 +492,6 @@ impl<L: Lane> Shared<L> {
 
     /// Replace `old`'s iteration by the next one of its cube.
     fn publish(&self, old: Option<&Arc<Iteration<L>>>, new: &Arc<Iteration<L>>) {
-        progress::published(new.target, new.feasible);
         let mut open = lock(&self.open);
         match open
             .iter_mut()
@@ -681,6 +682,9 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         loop {
             if let Some(current) = &self.current {
                 self.claimed = current.claim(self.shared.threads);
+                if let Some(progress) = self.source.progress {
+                    progress.taken(self.claimed.end);
+                }
                 if let Some(job) = self.claimed.next() {
                     return Some(job);
                 }
@@ -742,10 +746,18 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
                 continue;
             };
             let iteration = Arc::new(iteration);
-            shared.publish(None, &iteration);
+            self.publish(None, &iteration);
             self.current = Some(iteration);
             return true;
         }
+    }
+
+    /// `Shared::publish`, told to `Source::progress`.
+    fn publish(&self, old: Option<&Arc<Iteration<L>>>, new: &Arc<Iteration<L>>) {
+        if let Some(progress) = self.source.progress {
+            progress.depth(new.cube.index, new.target, 1, new.feasible);
+        }
+        self.shared.publish(old, new);
     }
 
     /// The first iteration of a new cube; `None` if its list is empty, as its
@@ -801,7 +813,12 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         let cube = &iteration.cube;
         let moves = std::mem::take(&mut slot.lane.outcome().solution);
         let ends = if let Some(collector) = &cube.collector {
-            !lock(collector).offer(&moves)
+            let mut collector = lock(collector);
+            let ends = !collector.offer(&moves);
+            if let Some(progress) = self.source.progress {
+                progress.listed(collector.count());
+            }
+            ends
         } else {
             let seconds = cube.started.elapsed().as_secs_f64();
             lock(&cube.solution).get_or_insert((moves, seconds));
@@ -859,6 +876,9 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         cube.lookups.fetch_add(stats.lookups, Relaxed);
         self.work.nodes += stats.nodes;
         self.work.lookups += stats.lookups;
+        if let Some(progress) = self.source.progress {
+            progress.work(1, stats.nodes);
+        }
         if let (Output::All(options, _), Some(collector)) = (&self.output, &cube.collector) {
             let is_over = |limit| cube.started.elapsed() >= limit;
             if options.time_limit.is_some_and(is_over)
@@ -887,7 +907,7 @@ impl<L: Lane> Worker<'_, '_, '_, L> {
         if goes_on {
             self.counts.builds += 1;
             let next = Arc::new(next_iteration(self.rules, iteration));
-            self.shared.publish(Some(iteration), &next);
+            self.publish(Some(iteration), &next);
             if next.feasible == 0 {
                 // (No job of this length: an empty iteration ends at once.)
                 next.left.store(1, Relaxed);
@@ -1139,25 +1159,4 @@ fn extend<L: Lane>(
         |job| L::turn_other(rules, cube.cubes[1], &job.moves.as_ref()[..=len]),
     );
     longer
-}
-
-/// (WebAssembly) The search's progress, for a page's progress bar
-/// (`lanes::share::SEARCH_PROGRESS`).
-mod progress {
-    #[cfg(target_family = "wasm")]
-    pub(super) fn published(target: u8, jobs: usize) {
-        crate::lanes::share::search_published(target.into(), 1, jobs);
-    }
-
-    #[cfg(target_family = "wasm")]
-    pub(super) fn claimed(claimed: usize, jobs: usize) {
-        let count = |n| u32::try_from(n).unwrap_or(u32::MAX);
-        crate::lanes::share::search_claimed(count(claimed.min(jobs)), count(jobs));
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) fn published(_: u8, _: usize) {}
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) fn claimed(_: usize, _: usize) {}
 }

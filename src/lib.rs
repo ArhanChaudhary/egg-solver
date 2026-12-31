@@ -67,6 +67,7 @@ pub mod metric;
 pub mod parallel;
 mod pool;
 pub mod prefetch;
+pub mod progress;
 mod reference;
 /// The cube type and the hot path's small tables: AVX2 on x86 (`simd.rs`),
 /// else the portable backend (NEON on aarch64, scalar elsewhere).

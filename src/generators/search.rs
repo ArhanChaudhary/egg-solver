@@ -11,6 +11,7 @@ use crate::cubie::CubieCube;
 use crate::metric::Metric;
 use crate::parallel::{on_threads, WorkerPanicked};
 use crate::pool::{self, Output, Rules, Shared, Source};
+use crate::progress::Watch;
 use crate::simd::Cube;
 use crate::solutions::{Notation, Options, Solutions};
 use crate::solver::Stats;
@@ -46,6 +47,7 @@ pub struct Search<'a> {
     /// The number of `GeneratorSet::grips`.
     pub(super) n_grips: GripIndex,
     notation: Sequences,
+    watch: Option<Watch<'a>>,
 }
 
 impl<'a> Search<'a> {
@@ -83,7 +85,16 @@ impl<'a> Search<'a> {
             notation: Sequences::new(set),
             table,
             sides,
+            watch: None,
         }
+    }
+
+    /// The same search with `watch` on `solve`, which does not report the cubes
+    /// in progress if it is stopped. (`solve_all` has its options for this.)
+    #[must_use]
+    pub fn watched(mut self, watch: Watch<'a>) -> Search<'a> {
+        self.watch = Some(watch);
+        self
     }
 
     /// Which moves may follow on `side`, if one path to each position will do
@@ -150,7 +161,11 @@ impl<'a> Search<'a> {
         done: &(dyn Fn(usize, Option<Vec<MoveIndex>>, Stats, f64) + Sync),
     ) -> Result<(), WorkerPanicked> {
         let never = AtomicBool::new(false);
-        self.run(cubes, threads, lanes, max_active, &never, |run| {
+        let watch = self.watch.unwrap_or(Watch {
+            stop: &never,
+            progress: None,
+        });
+        self.run(cubes, threads, lanes, max_active, watch, |run| {
             run(Output::One(&mut |i, solution, stats, seconds| {
                 done(i, solution, stats, seconds);
             }));
@@ -174,8 +189,11 @@ impl<'a> Search<'a> {
         done: &(dyn Fn(usize, Solutions<MoveIndex>, Stats, f64) + Sync),
     ) -> Result<(), WorkerPanicked> {
         let never = AtomicBool::new(false);
-        let stop = options.cancel.unwrap_or(&never);
-        self.run(cubes, threads, lanes, max_active, stop, |run| {
+        let watch = Watch {
+            stop: options.cancel.unwrap_or(&never),
+            progress: options.progress,
+        };
+        self.run(cubes, threads, lanes, max_active, watch, |run| {
             run(Output::All(options, done));
         })
     }
@@ -186,7 +204,7 @@ impl<'a> Search<'a> {
         threads: usize,
         lanes: usize,
         max_active: usize,
-        stop: &AtomicBool,
+        watch: Watch<'_>,
         with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
     ) -> Result<(), WorkerPanicked> {
         match (self.n_grips > 1, self.table.is_plain()) {
@@ -195,7 +213,7 @@ impl<'a> Search<'a> {
                 threads,
                 lanes,
                 max_active,
-                stop,
+                watch,
                 with_output,
             ),
             (false, false) => self.run_on::<Lane<false, false>>(
@@ -203,7 +221,7 @@ impl<'a> Search<'a> {
                 threads,
                 lanes,
                 max_active,
-                stop,
+                watch,
                 with_output,
             ),
             (false, true) => self.run_on::<Lane<false, true>>(
@@ -211,7 +229,7 @@ impl<'a> Search<'a> {
                 threads,
                 lanes,
                 max_active,
-                stop,
+                watch,
                 with_output,
             ),
         }
@@ -223,7 +241,7 @@ impl<'a> Search<'a> {
         threads: usize,
         lanes: usize,
         max_active: usize,
-        stop: &AtomicBool,
+        watch: Watch<'_>,
         with_output: impl Fn(&dyn Fn(Output<MoveIndex>)) + Sync,
     ) -> Result<(), WorkerPanicked>
     where
@@ -231,10 +249,14 @@ impl<'a> Search<'a> {
     {
         let shared = Shared::<L>::new(max_active, threads);
         let next = AtomicUsize::new(0);
-        let source = Source { cubes, next: &next };
+        let source = Source {
+            cubes,
+            next: &next,
+            progress: watch.progress,
+        };
         on_threads(threads, |_| {
             with_output(&|output| {
-                shared.run(self, source, lanes, stop, output);
+                shared.run(self, source, lanes, watch.stop, output);
             });
         })?;
         Ok(())
@@ -357,6 +379,7 @@ mod tests {
     use super::*;
     use crate::cubie::Rng;
     use crate::generators::word::Word;
+    use crate::progress::Progress;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
@@ -554,6 +577,36 @@ mod tests {
             let stopped = list(far, &options).stopped;
             assert_eq!(stopped, Some(crate::solutions::Stopped::Cancelled));
         });
+    }
+
+    /// A search is followed from another thread, and stopped without a report.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn a_watched_search_is_stopped() {
+        let set = GeneratorSet::parse("U L, F R B", Metric::Qtm).unwrap();
+        let table = Table::generate(&set, 0, 4, 4, |_| {}).unwrap();
+        let (stop, progress) = (AtomicBool::new(false), Progress::new());
+        let search = Search::new(&table).watched(Watch {
+            stop: &stop,
+            progress: Some(&progress),
+        });
+        let get = |i: usize| (i == 0).then(|| CubieCube::random(&mut Rng(1)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while progress.read().depths.len() < 3 {
+                    std::thread::yield_now();
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let done = |_, _, _: Stats, _| panic!("reported");
+            search.solve(&get, 4, 8, 1, &done).unwrap();
+        });
+        let view = progress.read();
+        let steps = view.depths.windows(2);
+        assert!(steps
+            .map(|two| two[1].target - two[0].target)
+            .all(|n| n == 1));
+        assert!(view.nodes > 0 && view.share <= 1.0);
     }
 
     /// The jobs of an iteration stay within the limit, also of lists.

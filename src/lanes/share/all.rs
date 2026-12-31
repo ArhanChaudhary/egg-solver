@@ -53,7 +53,13 @@ impl<'w, const QTM: bool, const ALL: bool> Worker<'w, '_, QTM, ALL> {
             // keeps and the list has from that length's iteration.)
             let solution = crate::solutions::canonical(metric, &sl.lane.reconstruct());
             let go_on = match mode.lists.lock().get_mut(&ctx.index) {
-                Some(list) => list.add(solution),
+                Some(list) => {
+                    let go_on = list.add(solution);
+                    if let Some(progress) = self.pool.progress {
+                        progress.listed(list.count());
+                    }
+                    go_on
+                }
                 None => false,
             };
             if !go_on {

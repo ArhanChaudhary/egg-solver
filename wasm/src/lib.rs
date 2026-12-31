@@ -36,9 +36,10 @@
 
 use egg_solver::cubie::{CubeInputError, CubieCube, Rng};
 use egg_solver::gen::progress::{Overall, Shares};
-use egg_solver::lanes::share::{all_solutions, Pool, SEARCH_PROGRESS};
+use egg_solver::lanes::share::{all_solutions, Pool};
 use egg_solver::metric::Metric;
 use egg_solver::parallel::on_threads;
+use egg_solver::progress::Progress;
 use egg_solver::solutions::{Options, Solutions, DEFAULT_MAX_SOLUTIONS};
 use egg_solver::solver::{Solver, Stats};
 use egg_solver::tables::{default_base_metric, h48_bytes, Cocsep, H48Table, Memory};
@@ -442,7 +443,7 @@ pub unsafe extern "C" fn egg_solver_solve(
         };
         // (`share::solve_all`, on `on_threads`: the pool's threads in the
         // threads build, this thread alone in the other.)
-        let pool = Pool::new(&get, 1, threads);
+        let pool = Pool::new(&get, 1, threads).with_progress(Some(&SEARCHED));
         let stop = AtomicBool::new(false);
         on_threads(threads, |_| {
             pool.run(&solver, lanes, &stop, done);
@@ -470,6 +471,9 @@ pub extern "C" fn egg_solver_cancel_address() -> *const u8 {
     CANCEL.as_ptr().cast_const().cast::<u8>()
 }
 
+/// How far the running search of one cube is.
+static SEARCHED: Progress = Progress::new();
+
 /// How far the running `egg_solver_generate` is.
 static GENERATED: Overall = Overall::new();
 
@@ -491,7 +495,7 @@ pub extern "C" fn egg_solver_generate_progress_address() -> *const u32 {
 /// words when they start.
 #[unsafe(no_mangle)]
 pub extern "C" fn egg_solver_search_progress_address() -> *const u32 {
-    SEARCH_PROGRESS.as_ptr().cast::<u32>()
+    (&raw const SEARCHED).cast()
 }
 
 /// How the time to generate a table of `base` divides
@@ -539,9 +543,7 @@ fn watch_progress() {
 
 /// A search starts: nothing known yet.
 fn clear_search_progress() {
-    for word in &SEARCH_PROGRESS {
-        word.store(0, Ordering::Relaxed);
-    }
+    SEARCHED.clear();
     watch_progress();
 }
 
@@ -612,6 +614,7 @@ pub unsafe extern "C" fn egg_solver_solve_all(
             },
             time_limit,
             cancel: Some(&CANCEL),
+            progress: Some(&SEARCHED),
         };
         let solver = solver_of(state, metric)?;
         let get = |i: usize| (i == 0).then_some(cube);

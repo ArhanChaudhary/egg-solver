@@ -99,6 +99,7 @@
 use crate::atm::moves as axis;
 use crate::cubie::{CubieCube, Move};
 use crate::metric::{simplify, Metric};
+use crate::progress::Progress;
 use crate::symstart::SymFilter;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -133,6 +134,8 @@ pub struct Options<'a> {
     /// thread or a signal handler): the lists are what was found
     /// (`Stopped::Cancelled`), and cubes not started are not listed.
     pub cancel: Option<&'a AtomicBool>,
+    /// Told how the search goes. (For one cube at a time.)
+    pub progress: Option<&'a Progress>,
 }
 
 impl<'a> Options<'a> {
@@ -151,6 +154,7 @@ impl<'a> Options<'a> {
             max_solutions: DEFAULT_MAX_SOLUTIONS,
             time_limit: None,
             cancel: None,
+            progress: None,
         }
     }
 
@@ -470,6 +474,11 @@ impl<N: Notation> Collector<N> {
     /// plus `Options::plus` once a solution is found).
     pub(crate) fn limit(&self) -> u8 {
         self.limit
+    }
+
+    /// The number of solutions found so far.
+    pub(crate) fn count(&self) -> usize {
+        self.found.len()
     }
 
     /// A sequence that a search found (it solves the cube). Returns false
