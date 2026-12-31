@@ -196,6 +196,58 @@ pub fn held_after(turns: &[Turn]) -> Vec<u8> {
         .collect()
 }
 
+/// The turn of a slice that turns of two faces are together (with one of the
+/// whole cube), if they are one, and the face that the slice turns with.
+fn slice_turn(first: u8, second: u8) -> Option<(Turn, u8)> {
+    if first / 3 != (second / 3) ^ 1 || first % 3 + second % 3 != 2 {
+        return None;
+    }
+    SLICES.iter().zip(SLICE..).find_map(|(&(_, face), slice)| {
+        let mut turns = [first, second].into_iter();
+        let other = turns.find(|turn| turn / 3 == face ^ 1)?;
+        Some((3 * slice + other % 3, face))
+    })
+}
+
+/// The turns of faces `faces`, but turns of a slice where two in a row are one,
+/// as they are called with the cube held as it is then: `face_turns` makes
+/// `faces` of them.
+#[must_use]
+pub fn with_slices(mut faces: &[u8]) -> Vec<Turn> {
+    let mut grip = Grip::FIRST;
+    let mut turns = Vec::with_capacity(faces.len());
+    while let Some((&first, rest)) = faces.split_first() {
+        let back = grip.inverse();
+        let turn = back.first_name(first);
+        let next = rest.split_first();
+        let slice = next.and_then(|(&next, rest)| {
+            let (slice, face) = slice_turn(turn, back.first_name(next))?;
+            Some((slice, grip.turned(face, usize::from(slice % 3) + 1), rest))
+        });
+        let (turn, next_grip, rest) = slice.unwrap_or((turn, grip, rest));
+        turns.push(turn);
+        (grip, faces) = (next_grip, rest);
+    }
+    turns
+}
+
+/// `turns` as text that `parse_turns` reads: "R U2 M' r".
+#[must_use]
+pub fn format_turns(turns: &[Turn]) -> String {
+    let name = |&turn: &Turn| {
+        let (layer, suffix) = (turn / 3, ["", "2", "'"][usize::from(turn % 3)]);
+        let face = FACE_NAMES.get(usize::from(layer % WIDE));
+        let slice = SLICES.get(usize::from(layer.saturating_sub(SLICE)));
+        let name = match layer {
+            ..WIDE => face.copied(),
+            WIDE..SLICE => face.map(char::to_ascii_lowercase),
+            SLICE.. => slice.map(|(name, _)| *name),
+        };
+        format!("{}{suffix}", name.unwrap_or('?'))
+    };
+    turns.iter().map(name).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,9 +395,47 @@ mod tests {
         assert_eq!(held("E R"), "U D' R");
     }
 
+    /// Face turns are written with slices, and read as the same face turns.
+    #[test]
+    fn slices_are_found() {
+        let written = |text| format_turns(&with_slices(&parse_moves(text).unwrap()));
+        for (faces, slices) in [
+            ("", ""),
+            ("R", "R"),
+            ("R L'", "M"),
+            ("L' R", "M"),
+            ("L R'", "M'"),
+            ("R L", "R L"),
+            ("R2 L2 U", "M2 D"),
+            ("U D' R", "E B"),
+            ("F' B U", "S R"),
+            ("R L' U D' F B'", "M S' M"),
+            ("R2 L U", "R2 L U"),
+            ("R U' D L F2", "R E' B L2"),
+        ] {
+            assert_eq!(written(faces), slices, "{faces}");
+        }
+        let mut rng = crate::cubie::Rng(9);
+        for _ in 0..500 {
+            let faces: Vec<u8> = (0..12).map(|_| rng.below_u8(18)).collect();
+            let faces = crate::metric::simplify(&faces);
+            let turns = with_slices(&faces);
+            assert_eq!(parse_turns(&format_turns(&turns)).unwrap(), turns);
+            assert_eq!(turns.len(), crate::Metric::Stm.length(&faces));
+            let mut grip = Grip::FIRST;
+            let read = crate::metric::simplify(&face_turns(&turns, &mut grip));
+            assert_eq!(read, faces);
+            assert_eq!(
+                turns.iter().any(|&turn| turn >= 3 * SLICE),
+                turns.len() < faces.len()
+            );
+        }
+    }
+
     #[test]
     fn names_of_turns() {
         let turns = |text| parse_turns(text).unwrap();
+        assert_eq!(format_turns(&turns("r Rw2 M' U E2 S")), "r r2 M' U E2 S");
         assert_eq!(turns("rRwUw2 M3E1 S'"), [24, 24, 19, 38, 39, 44]);
         assert_eq!(turns("urflbd"), turns("Uw Rw Fw Lw Bw Dw"));
         for text in ["m", "R w", "rw", "Mw", "x", "R 2", "r2'", "2R"] {

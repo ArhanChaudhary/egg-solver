@@ -42,6 +42,9 @@
 //! turn). So the tables of a metric can bound a search in it and in those
 //! after it: ATM, STM, HTM, QTM, CW.
 
+use crate::cubie::format_moves;
+use crate::layers;
+
 /// A move metric (see the module docs). (In JSON: `"htm"`, `"qtm"`,
 /// `"atm"`, `"cw"` or `"stm"`.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -181,6 +184,18 @@ impl Metric {
                 .flat_map(|&mv| std::iter::repeat_n(mv - mv % 3, usize::from(mv % 3 + 1)))
                 .collect(),
             _ => canonical,
+        }
+    }
+
+    /// `moves`, written as solutions are (`write`), as text: a name for each
+    /// move of this metric but ATM (which has none for turns of two faces). So
+    /// in STM turns of slices are `M`, `E` and `S`, and the turns after them are
+    /// called as the cube is held then (`layers`).
+    #[must_use]
+    pub fn text(self, moves: &[u8]) -> String {
+        match self {
+            Metric::Stm => layers::format_turns(&layers::with_slices(moves)),
+            _ => format_moves(moves),
         }
     }
 
