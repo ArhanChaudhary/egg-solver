@@ -53,7 +53,7 @@ impl<'a> Search<'a> {
     #[must_use]
     pub fn new(table: &'a Table) -> Search<'a> {
         let set = table.set();
-        let sides = &table.sides;
+        let sides = table.sides();
         let any_repeat = set.metric() == Metric::Htm;
         let generators: Vec<usize> = set.moves().iter().map(|mv| mv.generator).collect();
         let groups: Vec<MoveIndex> = set.moves().iter().map(|mv| mv.group).collect();

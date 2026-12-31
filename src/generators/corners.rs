@@ -143,8 +143,6 @@ pub(super) struct Corners {
     n_grips: usize,
     /// 2 if the second side of a search has a half of the table for itself.
     pub(super) halves: usize,
-    /// `Symmetries::same`.
-    pub(super) same: Vec<u8>,
     pub(super) classes: Classes,
 }
 
@@ -175,7 +173,6 @@ impl Corners {
             entries,
             n_grips: set.grips().len(),
             halves: if undoing.is_some() { 1 } else { 2 },
-            same,
             classes,
         }
     }
@@ -281,8 +278,9 @@ mod tests {
             let set = GeneratorSet::parse(text, metric).unwrap();
             let [first, second] = super::super::order::Side::both(&set);
             let corners = Corners::new(&set, [&first.moved, &second.moved]);
+            let same = set.symmetries().same;
             let n = corners.classes.count();
-            assert_eq!(n, count_classes(&corners.same), "{text}");
+            assert_eq!(n, count_classes(&same), "{text}");
             assert_eq!(count.unwrap_or(n), n, "{text}");
             for _ in 0..200 {
                 let cube = Cube::from_cubie(&crate::cubie::CubieCube::random(&mut rng));
@@ -294,7 +292,7 @@ mod tests {
                     for other in corners.others(entry) {
                         assert_eq!(cocsep(cube.transform(other.into())), seen);
                     }
-                    for &sym in &corners.same {
+                    for &sym in &same {
                         let image = corners.entry(cube.transform(sym.into()), side, 0);
                         assert_eq!(
                             (image.class(), image.depth()),
