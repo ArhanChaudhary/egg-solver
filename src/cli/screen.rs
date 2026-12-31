@@ -12,16 +12,23 @@ struct Screen {
     live: Vec<String>,
     /// The line being typed, and the column of its cursor.
     input: Option<(String, usize)>,
-    /// How many rows the cursor is below the first one drawn.
-    below: usize,
-    drawn: bool,
+    drawn: Frame,
+}
+
+/// Rows of the terminal, with the cursor in the last one.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Frame {
+    rows: Vec<String>,
+    column: usize,
 }
 
 static SCREEN: Mutex<Screen> = Mutex::new(Screen {
     live: Vec::new(),
     input: None,
-    below: 0,
-    drawn: false,
+    drawn: Frame {
+        rows: Vec::new(),
+        column: 0,
+    },
 });
 
 /// Whether live lines are shown: stderr is a terminal.
@@ -29,6 +36,25 @@ static LIVE: LazyLock<bool> =
     LazyLock::new(|| std::io::stderr().is_terminal() && !is_dumb_terminal());
 
 static PRETTY: LazyLock<bool> = LazyLock::new(|| std::io::stdout().is_terminal());
+
+/// Whether stdout and stderr are the same terminal.
+static IS_ONE: LazyLock<bool> = LazyLock::new(|| {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, BorrowedFd};
+        use std::os::unix::fs::MetadataExt as _;
+        let device = |stream: BorrowedFd<'_>| {
+            let file = std::fs::File::from(stream.try_clone_to_owned().ok()?);
+            Some(file.metadata().ok()?.rdev())
+        };
+        let (out, err) = (std::io::stdout(), std::io::stderr());
+        *LIVE && *PRETTY && device(out.as_fd()) == device(err.as_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        *LIVE && *PRETTY
+    }
+});
 
 static COLOURS: LazyLock<bool> = LazyLock::new(|| {
     let forbidden = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
@@ -88,59 +114,83 @@ fn write_err(text: &str) {
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
-impl Screen {
-    /// What takes the live lines and the typed line away.
-    fn erased(&mut self) -> String {
-        if !std::mem::take(&mut self.drawn) {
-            return String::new();
+impl Frame {
+    /// What draws `next` in place of this one, below the lines of `printed`.
+    ///
+    /// Rows are written over, and those that stay the same left alone: text
+    /// that is erased first and then drawn again flickers.
+    fn replaced(&self, printed: Option<&str>, next: &Frame, columns: usize) -> String {
+        const ERASE_REST_OF_ROW: &str = "\x1b[K";
+        const ERASE_ALL_BELOW: &str = "\x1b[J";
+        let mut text = match self.rows.len() {
+            0 | 1 => "\r".to_string(),
+            rows => format!("\r\x1b[{}A", rows - 1),
+        };
+        for line in printed.into_iter().flat_map(|printed| printed.split('\n')) {
+            text.push_str(line);
+            // (After a full row, the cursor is still in it.)
+            let width = width(line);
+            if width == 0 || !width.is_multiple_of(columns) {
+                text.push_str(ERASE_REST_OF_ROW);
+            }
+            text.push_str("\r\n");
         }
-        match std::mem::take(&mut self.below) {
-            0 => "\r\x1b[J".to_string(),
-            rows => format!("\r\x1b[{rows}A\x1b[J"),
-        }
-    }
-
-    /// What draws them, on an empty row.
-    fn drawing(&mut self) -> String {
-        let columns = columns();
-        let mut rows: Vec<String> = self.live.iter().map(|line| fit(line, columns)).collect();
-        let mut cursor = None;
-        if let Some((line, column)) = &self.input {
-            let (line, column) = scrolled(line, *column, columns);
-            rows.push(line);
-            cursor = Some(column);
-        }
-        self.below = rows.len().saturating_sub(1);
-        self.drawn = !rows.is_empty();
-        let mut text = rows.join("\r\n");
-        if let Some(column) = cursor {
-            text.push('\r');
-            if column > 0 {
-                let _ = write!(text, "\x1b[{column}C");
+        for (i, row) in next.rows.iter().enumerate() {
+            if i > 0 {
+                text.push_str("\r\n");
+            }
+            let is_same = printed.is_none() && self.rows.get(i) == Some(row);
+            if !is_same || i + 1 == next.rows.len() {
+                text.push_str(row);
+                text.push_str(ERASE_REST_OF_ROW);
             }
         }
+        if printed.is_some() || next.rows.len() < self.rows.len() {
+            text.push_str(ERASE_ALL_BELOW);
+        }
+        text.push('\r');
+        if next.column > 0 {
+            let _ = write!(text, "\x1b[{}C", next.column);
+        }
         text
+    }
+}
+
+impl Screen {
+    /// The live lines and the typed line, as they are to be drawn.
+    fn frame(&self, columns: usize) -> Frame {
+        let mut rows: Vec<String> = self.live.iter().map(|line| fit(line, columns)).collect();
+        let mut column = rows.last().map_or(0, |row| width(row));
+        if let Some((line, at)) = &self.input {
+            let (line, at) = scrolled(line, *at, columns);
+            rows.push(line);
+            column = at;
+        }
+        Frame { rows, column }
+    }
+
+    /// Draw `next`, below the lines of `printed`.
+    fn draw(&mut self, printed: Option<&str>, next: Frame, columns: usize) {
+        if printed.is_some() || self.drawn != next {
+            // (In one write, without the cursor, and between two marks: a
+            // terminal that knows them shows nothing half drawn.)
+            let text = self.drawn.replaced(printed, &next, columns);
+            write_err(&format!("\x1b[?2026h\x1b[?25l{text}\x1b[?25h\x1b[?2026l"));
+            self.drawn = next;
+        }
     }
 
     fn redraw(&mut self) {
         if *LIVE {
-            // (Between the two marks a terminal shows nothing half drawn.)
-            let text = [&self.erased(), &self.drawing()]
-                .map(String::as_str)
-                .concat();
-            write_err(&format!("\x1b[?2026h{text}\x1b[?2026l"));
+            let columns = columns();
+            self.draw(None, self.frame(columns), columns);
         }
     }
 
-    /// Run `print`, which writes whole lines, above the live lines.
-    fn above(&mut self, print: impl FnOnce()) {
-        if !self.drawn {
-            print();
-            return;
-        }
-        write_err(&self.erased());
-        print();
-        self.redraw();
+    /// Print the lines of `text` above the live lines, on the terminal.
+    fn print_above(&mut self, text: &str) {
+        let columns = columns();
+        self.draw(Some(text), self.frame(columns), columns);
     }
 }
 
@@ -158,20 +208,41 @@ fn plain(text: &str) -> String {
     plain
 }
 
+/// How many columns `line` takes.
+fn width(line: &str) -> usize {
+    plain(line).chars().count()
+}
+
 /// Print `text`, one or more lines, on stdout.
 pub fn print(text: &str) {
+    let mut screen = screen();
+    let has_live_lines = !screen.drawn.rows.is_empty();
+    if has_live_lines && *IS_ONE {
+        screen.print_above(text);
+        return;
+    }
+    if has_live_lines {
+        screen.draw(None, Frame::default(), columns());
+    }
     let text = if *PRETTY { text } else { &plain(text) };
-    screen().above(|| {
-        // (As `println!`, without its panic if stdout is closed.)
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{text}").and_then(|()| out.flush());
-    });
+    // (As `println!`, without its panic if stdout is closed.)
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+    if has_live_lines {
+        screen.redraw();
+    }
 }
 
 /// Print `text`, one or more lines, on stderr.
 pub fn note(text: &str) {
-    let text = if *LIVE { text } else { &plain(text) };
-    screen().above(|| write_err(&format!("{text}\n")));
+    let mut screen = screen();
+    if !screen.drawn.rows.is_empty() {
+        screen.print_above(text);
+    } else if *LIVE {
+        write_err(&format!("{text}\n"));
+    } else {
+        write_err(&format!("{}\n", plain(text)));
+    }
 }
 
 /// Show `lines` as the live lines (none: nothing any more).
@@ -181,12 +252,6 @@ pub fn set_live(lines: Vec<String>) {
         screen.live = lines;
         screen.redraw();
     }
-}
-
-/// The live lines.
-#[must_use]
-pub fn live() -> Vec<String> {
-    screen().live.clone()
 }
 
 /// Show `line` as the line being typed, with the cursor before the character at
@@ -413,9 +478,107 @@ mod tests {
     }
 
     #[test]
-    fn looks_are_left_out() {
+    fn looks_take_no_room() {
+        assert_eq!(width("\x1b[1;31mno\x1b[0m table"), 8);
         assert_eq!(plain("\x1b[1;31mno\x1b[0m table"), "no table");
         assert_eq!(plain("R U2 F'"), "R U2 F'");
+    }
+
+    /// A terminal of 12 rows and 8 columns, and its cursor.
+    struct Terminal {
+        cells: [[char; 8]; 12],
+        row: usize,
+        column: usize,
+    }
+
+    impl Terminal {
+        /// Show `text`; returns the cells after each step.
+        fn show(&mut self, text: &str) -> Vec<[[char; 8]; 12]> {
+            let mut steps = Vec::new();
+            let mut chars = text.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => self.column = 0,
+                    '\n' => self.row += 1,
+                    '\x1b' => {
+                        assert_eq!(chars.next(), Some('['));
+                        let mut number = String::new();
+                        let letter = chars.by_ref().find(|c| {
+                            number.extend(c.to_digit(10).and(Some(*c)));
+                            c.is_ascii_alphabetic()
+                        });
+                        self.obey(letter.unwrap(), number.parse().unwrap_or(0));
+                    }
+                    c => {
+                        if self.column == 8 {
+                            (self.row, self.column) = (self.row + 1, 0);
+                        }
+                        self.cells[self.row][self.column] = c;
+                        self.column += 1;
+                    }
+                }
+                steps.push(self.cells);
+            }
+            steps
+        }
+
+        /// Do what the escape code of `letter` with `number` asks for.
+        fn obey(&mut self, letter: char, number: usize) {
+            let column = self.column.min(7);
+            match letter {
+                'A' => self.row -= number,
+                'C' => self.column += number,
+                'K' => self.cells[self.row][column..].fill(' '),
+                'J' => {
+                    self.cells[self.row][column..].fill(' ');
+                    self.cells[self.row + 1..].fill([' '; 8]);
+                }
+                _ => panic!("{letter}"),
+            }
+        }
+    }
+
+    /// Each frame is drawn right, and no text that stays is blank in between.
+    #[test]
+    fn frames_replace_each_other() {
+        let mut terminal = Terminal {
+            cells: [[' '; 8]; 12],
+            row: 0,
+            column: 0,
+        };
+        let mut drawn = Frame::default();
+        let mut above: Vec<&str> = Vec::new();
+        for (printed, rows, column) in [
+            (None, &["one", "two", "> R"][..], 3),
+            (None, &["one", "2", "> R U"], 5),
+            (Some("done"), &["one", "2", "> R U"], 2),
+            (Some("12345678\n\nabc"), &["three", "> "], 2),
+            (None, &["> "], 2),
+            (None, &["one", "two", "3", "> "], 2),
+            (Some("end"), &[], 0),
+        ] {
+            let next = Frame {
+                rows: rows.iter().map(ToString::to_string).collect(),
+                column,
+            };
+            let text = drawn.replaced(printed, &next, 8);
+            let before = terminal.cells;
+            let steps = terminal.show(&text);
+            above.extend(printed.into_iter().flat_map(|text| text.split('\n')));
+            let shown = terminal.cells.map(|row| row.iter().collect::<String>());
+            let shown: Vec<&str> = shown.iter().map(|row| row.trim_end()).collect();
+            let wanted = above.iter().chain(rows).map(|row| row.trim_end());
+            let wanted: Vec<&str> = wanted.chain(std::iter::repeat("")).take(12).collect();
+            assert_eq!(shown, wanted);
+            let last = above.len() + rows.len().saturating_sub(1);
+            assert_eq!((terminal.row, terminal.column), (last, column));
+            for (row, column) in (0..12).flat_map(|row| (0..8).map(move |column| (row, column))) {
+                let is_text = |cells: &[[char; 8]; 12]| cells[row][column] != ' ';
+                let stays = is_text(&before) && is_text(&terminal.cells);
+                assert!(!stays || steps.iter().all(is_text), "{row} {column}");
+            }
+            drawn = next;
+        }
     }
 
     #[test]
