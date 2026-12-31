@@ -43,6 +43,7 @@
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
+use egg_solver::cli::tables::{self, Moves};
 use egg_solver::cli::{self, BadInput, Common, LoadArgs, MetricArgs};
 use egg_solver::cubie::{CubieCube, Rng};
 use egg_solver::lanes::share::Pool;
@@ -363,9 +364,10 @@ enum Command {
 /// The table and how to load it.
 #[derive(Args, Debug)]
 struct TableArgs {
-    /// The table file (made by `gen`).
+    /// The table: a file made by `gen`, or a folder to look for one in, or
+    /// make one, as `solve --table` does [default: the folder tables].
     #[arg(env = egg_solver::env::name("EGG_SOLVER_TABLE"))]
-    table: String,
+    table: Option<String>,
     #[command(flatten)]
     load: LoadArgs,
     #[command(flatten)]
@@ -421,6 +423,7 @@ struct StreamArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(allow_missing_positional = true)]
 struct BatchArgs {
     #[command(flatten)]
     table: TableArgs,
@@ -841,8 +844,15 @@ fn run_command(command: &Command, json: bool) -> anyhow::Result<()> {
         }
         _ => Vec::new(),
     };
-    let path = &table_args.table;
     let metric = table_args.metric.metric;
+    let threads = match command {
+        Command::Stream(args) => args.run.threads,
+        Command::Batch(args) => args.run.threads,
+        Command::Tune(_) => egg_solver::thread_count(),
+    };
+    let (given, faces) = (table_args.table.as_deref(), Moves::Faces(metric));
+    // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
+    let path = &unsafe { tables::table(given, faces, table_args.load, threads) }?;
     let corners = Cocsep::generate_metric(metric)?;
     let load_start = Instant::now();
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).

@@ -1698,6 +1698,21 @@ fn gen_commands_with_threads_set() {
     );
 }
 
+/// `bench` finds tables as `solve` does.
+#[test]
+fn bench_table_in_a_folder() {
+    let folder = scratch_file("bench-tables");
+    ok(&run(GEN, &["0", "6", &format!("{folder}/")], ""));
+    let env = [("EGG_SOLVER_PREFLIGHT_LIMIT", "340000000")];
+    let args = ["batch", &folder, scrambles_file(), "-t", "2", "-l", "4"];
+    let out = run_env(BENCH, &args, "", &env);
+    assert!(ok(&out).starts_with("cubes 4 threads 2 lanes 4 "));
+    assert!(text(&out.stderr).contains("table h0 base 6 loaded in "));
+    let env = [("EGG_SOLVER_TABLE", h0())];
+    let args = ["batch", scrambles_file(), "-t", "2", "-l", "4"];
+    ok(&run_env(BENCH, &args, "", &env));
+}
+
 /// A cube's list in `solve`'s text output with `--all-optimal`, `--plus` or
 /// `--max-length`.
 #[derive(Clone, Default)]

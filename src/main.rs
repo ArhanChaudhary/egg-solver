@@ -2,7 +2,7 @@
 //! (`solver::Solver`), and print each solution, its length, time and nodes.
 //! For speed use `solve` (the `lanes` search) instead.
 //!
-//! Usage: egg-solver <table path>
+//! Usage: egg-solver [table file or folder]
 
 // No intentional panics in shipped code (user request; asserts, which no
 // lint covers, are checked by tests/no_runtime_panics.rs).
@@ -20,8 +20,10 @@
 
 use anyhow::Context as _;
 use clap::Parser;
+use egg_solver::cli::tables::{self, Moves};
 use egg_solver::cli::{self, Common, LoadArgs};
 use egg_solver::cubie::{format_moves, parse_moves, CubieCube};
+use egg_solver::metric::Metric;
 use egg_solver::solver::Solver;
 use egg_solver::tables::Cocsep;
 use std::io::BufRead;
@@ -32,8 +34,9 @@ use std::process::ExitCode;
 #[derive(Parser, Debug)]
 #[command(name = "egg-solver", version)]
 struct Args {
-    /// The table file (made by `gen`).
-    #[arg(env = egg_solver::env::name("EGG_SOLVER_TABLE"), required_unless_present = "completions")]
+    /// The table: a file made by `gen`, or a folder to look for one in, or
+    /// make one, as `solve --table` does [default: the folder tables].
+    #[arg(env = egg_solver::env::name("EGG_SOLVER_TABLE"))]
     table: Option<String>,
     #[command(flatten)]
     load: LoadArgs,
@@ -51,7 +54,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> anyhow::Result<ExitCode> {
-    let path = args.table.as_deref().context("no table")?;
+    let (given, faces) = (args.table.as_deref(), Moves::Faces(Metric::Htm));
+    // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
+    let path = &unsafe { tables::table(given, faces, args.load, egg_solver::thread_count()) }?;
     let corners = Cocsep::generate()?;
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let table = unsafe { args.load.open(path) }?;
