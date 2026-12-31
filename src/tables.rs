@@ -203,8 +203,9 @@ impl Cocsep {
     /// every metric) with the depths of a BFS over the metric's own moves,
     /// the 12 quarter turns in QTM, the 45 turns of an axis in ATM and the 27
     /// turns of a face or slice in STM (up to 10 in QTM and 9 in HTM, ATM and
-    /// STM; the packed entries hold up to 15). In CW, where the coordinates of a class are not equally far from solved,
-    /// of a BFS over the coordinates (`clockwise_depths`).
+    /// STM; the packed entries hold up to 15). In CW, where the coordinates of
+    /// a class are not equally far from solved, of a BFS over the coordinates
+    /// (`clockwise_depths`).
     ///
     /// # Errors
     /// As `generate`, or if a depth is above 15 or some coordinate is not
@@ -903,7 +904,9 @@ pub fn default_base(k: u32) -> u8 {
 /// * ATM: distances are shorter and closer together. The fastest to search
 ///   for h5..h7; below, base 7 saves little and takes 15 to 30 times as long
 ///   to generate. From h8 on extrapolated.
-/// * STM: distances are between those of ATM and HTM. Not tuned yet.
+/// * STM: distances are between those of ATM and HTM. The fastest to search
+///   for h1..h5 (h5 with base 9 takes three times as long as with 8), from h6
+///   on extrapolated.
 /// * CW: distances are the longest. The fastest to search for h0..h7, from h8
 ///   on extrapolated.
 #[must_use]
@@ -912,7 +915,7 @@ pub fn default_base_metric(k: u32, metric: Metric) -> u8 {
         Metric::Htm => default_base(k),
         Metric::Qtm => [9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12][k as usize],
         Metric::Atm => [6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8][k as usize],
-        Metric::Stm => [6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9][k as usize],
+        Metric::Stm => [7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 9][k as usize],
         Metric::Cw => [11, 12, 12, 13, 13, 14, 14, 14, 15, 15, 15, 16][k as usize],
     }
 }

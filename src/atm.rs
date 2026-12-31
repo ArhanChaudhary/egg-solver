@@ -23,13 +23,14 @@
 //! class but the first has two of either cost.
 //!
 //! Tables must hold ATM distances, or in STM those or its own
-//! (`Metric::admits`): those of the other metrics are longer. They have a layout of their own (`dense`), which tells
-//! the few depths apart that count here; that of the other metrics will do.
+//! (`Metric::admits`): those of the other metrics are longer. They have a
+//! layout of their own (`dense`), which tells the few depths apart that count
+//! here; that of the other metrics will do.
 //!
 //! `reference` is the plain recursive search, `lane` the interleaved one,
 //! whose threads are those of `pool`: `lanes::run_lanes`, `lanes::share` and
-//! `Solver::solve` lead here for a solver of ATM or STM. Solutions are face turns,
-//! in canonical order (`metric::simplify`).
+//! `Solver::solve` lead here for a solver of ATM or STM. Solutions are face
+//! turns, in canonical order (`metric::simplify`).
 
 pub(crate) mod lane;
 pub mod moves;
