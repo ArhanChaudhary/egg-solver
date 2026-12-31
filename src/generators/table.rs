@@ -26,10 +26,11 @@
 //! on have the layout of the ATM tables (`dense`): the cubes that share an
 //! entry are such moves apart, so that it says more of each.
 
-use super::corners::{count_classes, Corners};
+use super::corners::{count_classes, Corners, Entry};
 use super::order::{GripIndex, Side, State, START};
 use super::set::GeneratorSet;
 use crate::coord::{edge_key_sym, edge_masks, edge_parts_sym, ESLOT, N_MSPLIT, N_SLOTS};
+use crate::cubie::Rng;
 use crate::dense;
 use crate::gen::progress;
 use crate::parallel::{on_threads, WorkerPanicked};
@@ -542,10 +543,53 @@ impl Pass<'_> {
     }
 }
 
-/// The base for a table of `set` with `k`: the largest one that generation
-/// reaches with no more than `MOST_PER_ENTRY` products per entry in its last
-/// pass, or the first one with which it reaches more products than there are
-/// entries.
+/// Which share of the entries of a half of the table have cubes that the moves
+/// solve: by how many of some random ones have the same.
+#[expect(clippy::cast_precision_loss, reason = "an estimate")]
+fn share_reached(set: &GeneratorSet, coordinates: &Coordinates) -> f64 {
+    const SAMPLE: usize = 1 << 18;
+    /// Fewer pairs with the same entry say too little.
+    const LEAST_PAIRS: u64 = 50;
+    let solvable = set.solvable();
+    if solvable.is_whole() {
+        return 1.0;
+    }
+    let corners = &coordinates.corners;
+    let mut rng = Rng(1);
+    let mut cubes = Vec::with_capacity(SAMPLE);
+    for _ in 0..SAMPLE {
+        let cube = Cube::from_cubie(&solvable.random(&mut rng));
+        cubes.push((cube, corners.entry(cube, 0, 0)));
+    }
+    let (mut share, mut change) = (1.0, 1.0);
+    for flips in 0..=coordinates.shape.flips {
+        let edges = Shape::new(flips, false);
+        let entry = |&(cube, corners): &(Cube, Entry)| {
+            edges.index::<false>(cube, corners.class().into(), corners.sym())
+        };
+        let mut entries: Vec<u64> = cubes.iter().map(entry).collect();
+        entries.sort_unstable();
+        let same = entries
+            .chunk_by(|a, b| a == b)
+            .map(|same| same.len() as u64);
+        let pairs: u64 = same.map(|n| n * (n - 1) / 2).sum();
+        if pairs < LEAST_PAIRS {
+            share *= change;
+            continue;
+        }
+        let all = (corners.classes.count() as u64 * edges.rows() * 495) as f64;
+        let last = share;
+        share = (SAMPLE as f64).powi(2) / 2.0 / pairs as f64 / all;
+        // (A flip follows from what is known already, or it does not.)
+        change = if share < 0.75 * last { 0.5 } else { 1.0 };
+    }
+    share.min(1.0)
+}
+
+/// The base for a table of `set` with `k`: the largest one so that its number
+/// of moves leads to no more than half of the entries, whose distances are then
+/// known by the minima alone, and that generation reaches with no more than
+/// `MOST_PER_ENTRY` products per entry in its last pass.
 #[must_use]
 #[expect(clippy::cast_precision_loss, reason = "an estimate")]
 pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
@@ -553,11 +597,13 @@ pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
     let coordinates = Coordinates::new(set, k);
     // (The first two slots of each 64 have no coordinate.)
     let entries = (rows(set, k) / coordinates.corners.halves as u64 * 495) as f64;
+    let entries = entries * share_reached(set, &coordinates);
     let mut walk = Walk::new(&coordinates, 0);
     let order = &walk.side().order;
     // Of the products of the last length, those in each state.
     let mut states = Vec::new();
-    let mut reached = 0.0;
+    // The products of up to the last length, that before it and so on.
+    let mut reached = [0.0; 3];
     for length in 1..=MAX_BASE + 2 {
         walk.extend(length);
         if walk.length == length {
@@ -575,12 +621,9 @@ pub fn best_base(set: &GeneratorSet, k: u32) -> u8 {
             states = next;
         }
         let last: f64 = states.iter().sum();
-        reached += last;
-        if last > MOST_PER_ENTRY * entries {
+        reached = [reached[0] + last, reached[0], reached[1]];
+        if last > MOST_PER_ENTRY * entries || reached[2] > 0.5 * entries || last == 0.0 {
             return (length - 1).saturating_sub(2);
-        }
-        if reached > 1.2 * entries || last == 0.0 {
-            return length.saturating_sub(2);
         }
     }
     MAX_BASE
@@ -796,10 +839,53 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn bases_fit_the_size() {
-        let base = |text, metric, k| best_base(&GeneratorSet::parse(text, metric).unwrap(), k);
-        assert_eq!(base("U L, F R B", Metric::Qtm, 0), 15);
-        assert_eq!(base("U L, F R B", Metric::Qtm, 6), 18);
-        assert_eq!(base("U L, F R B", Metric::Cw, 0), 24);
-        assert_eq!(base("U L, F R B", Metric::Htm, 0), 2);
+        for (text, metric, k, base) in [
+            ("U L, F R B", Metric::Qtm, 0, 15),
+            ("U L, F R B", Metric::Qtm, 2, 16),
+            ("U L, F R B", Metric::Cw, 0, 24),
+            ("U L, F R B", Metric::Htm, 0, 2),
+            // (These reach a part of the entries.)
+            ("R, U, M", Metric::Qtm, 4, 11),
+            ("R, U M, F", Metric::Cw, 2, 14),
+        ] {
+            let set = GeneratorSet::parse(text, metric).unwrap();
+            assert_eq!(best_base(&set, k), base, "{text} {metric:?}");
+        }
+    }
+
+    /// The estimate, against the entries of all cubes of a set.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    #[expect(clippy::cast_precision_loss, reason = "a share")]
+    fn shares_that_are_reached() {
+        for text in ["U2, D2, R2, L2, F2, B2", "R U R' U', F2", "U, R2"] {
+            let set = GeneratorSet::parse(text, Metric::Qtm).unwrap();
+            let mut seen = HashSet::from([CubieCube::SOLVED]);
+            let mut cubes = vec![CubieCube::SOLVED];
+            let mut next = 0;
+            while let Some(&cube) = cubes.get(next) {
+                next += 1;
+                let moved = set.moves().iter().map(|mv| set.effect(mv).on(&cube));
+                cubes.extend(moved.filter(|cube| seen.insert(*cube)));
+            }
+            assert_eq!(cubes.len() as u128, set.solvable().count(), "{text}");
+            for k in [0, 3, 8] {
+                let coordinates = Coordinates::new(&set, k);
+                let Coordinates { shape, corners, .. } = &coordinates;
+                let entries = cubes.iter().map(|cube| {
+                    let cube = Cube::from_cubie(cube);
+                    let entry = corners.entry(cube, 0, 0);
+                    shape.index::<false>(cube, entry.class().into(), entry.sym())
+                });
+                let entries: HashSet<u64> = entries.collect();
+                let all = corners.classes.count() as u64 * shape.rows() * 495;
+                let share = entries.len() as f64 / all as f64;
+                let estimate = share_reached(&set, &coordinates);
+                assert!(
+                    (0.5..1.5).contains(&(estimate / share)),
+                    "{text} {k}: {estimate} {share}"
+                );
+            }
+        }
     }
 }
