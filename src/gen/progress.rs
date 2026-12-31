@@ -39,7 +39,7 @@ pub fn installed() -> bool {
 static HOOK: OnceLock<fn()> = OnceLock::new();
 
 /// (WebAssembly) Call `hook` from now on whenever a progress number grows:
-/// `Overall`'s, or the search's (`lanes::share::SEARCH_PROGRESS`). Returns
+/// `Overall`'s, or the search's (`crate::progress::Progress`). Returns
 /// false if one is set already.
 #[cfg(target_family = "wasm")]
 pub fn set_hook(hook: fn()) -> bool {

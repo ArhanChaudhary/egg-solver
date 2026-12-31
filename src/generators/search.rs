@@ -606,7 +606,7 @@ mod tests {
         assert!(steps
             .map(|two| two[1].target - two[0].target)
             .all(|n| n == 1));
-        assert!(view.nodes > 0 && view.share <= 1.0);
+        assert!(view.nodes > 0 && view.done <= 1.0);
     }
 
     /// The jobs of an iteration stay within the limit, also of lists.

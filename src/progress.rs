@@ -60,17 +60,22 @@ pub struct Depth {
     /// How many lengths are tried at once, up to `target`.
     pub lengths: u32,
     pub began: Instant,
-    /// The nodes of the lengths before.
+    /// The nodes of the lengths before, and the solutions listed by then.
     pub nodes_before: u64,
+    pub listed_before: u64,
 }
 
 /// What `Progress::read` returns.
 #[derive(Clone, Debug, Default)]
 pub struct View {
+    /// The index of the cube.
+    pub cube: usize,
     /// The lengths tried so far, the current one last.
     pub depths: Vec<Depth>,
-    /// The share of the jobs of the current length that are done, 0 to 1.
-    pub share: f64,
+    /// The share of the jobs of the current length that the threads have taken,
+    /// and the share that is done, 0 to 1.
+    pub taken: f64,
+    pub done: f64,
     /// Nodes so far, of all lengths.
     pub nodes: u64,
     /// Solutions found so far, in a search for all of them.
@@ -104,6 +109,7 @@ impl Progress {
     /// Forget the search before, when nothing searches.
     pub fn clear(&self) {
         let mut depths = self.depths();
+        depths.cube = 0;
         depths.depths.clear();
         self.start(0, 0, 0);
         self.nodes.store(0, Relaxed);
@@ -115,10 +121,13 @@ impl Progress {
     pub fn read(&self) -> View {
         let depths = self.depths();
         let jobs = self.jobs.load(Relaxed);
-        let done = self.done.load(Relaxed).min(jobs);
+        let share =
+            |part: &AtomicU32| f64::from(part.load(Relaxed).min(jobs)) / f64::from(jobs.max(1));
         View {
+            cube: depths.cube,
             depths: depths.depths.clone(),
-            share: f64::from(done) / f64::from(jobs.max(1)),
+            taken: share(&self.taken),
+            done: share(&self.done),
             nodes: self.nodes.load(Relaxed),
             listed: self.listed.load(Relaxed),
         }
@@ -150,6 +159,7 @@ impl Progress {
             lengths,
             began: Instant::now(),
             nodes_before: self.nodes.load(Relaxed),
+            listed_before: self.listed.load(Relaxed),
         });
         #[cfg(target_family = "wasm")]
         crate::gen::progress::notify();
@@ -192,7 +202,7 @@ mod tests {
         assert_eq!(progress.read().depths, []);
         progress.depth(0, 7, 3, 4);
         progress.work(5, 100);
-        assert_eq!(progress.read().share, 1.0);
+        assert_eq!(progress.read().done, 1.0);
         progress.depth(0, 8, 1, 8);
         progress.taken(4);
         progress.work(2, 50);
@@ -203,11 +213,11 @@ mod tests {
             .map(|depth| (depth.target, depth.lengths, depth.nodes_before))
             .collect();
         assert_eq!(targets, [(7, 3, 0), (8, 1, 100)]);
-        assert_eq!((view.share, view.nodes), (0.25, 150));
+        assert_eq!((view.taken, view.done, view.nodes), (0.5, 0.25, 150));
         // (Another cube.)
         progress.depth(1, 5, 1, 2);
         let view = progress.read();
-        assert_eq!((view.depths.len(), view.share, view.nodes), (1, 0.0, 0));
+        assert_eq!((view.depths.len(), view.done, view.nodes), (1, 0.0, 0));
         progress.clear();
         assert_eq!(progress.read().depths, []);
     }

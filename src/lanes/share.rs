@@ -1502,7 +1502,7 @@ mod tests {
             );
             assert_eq!(view.nodes, stats.nodes);
             assert_eq!(view.listed, list.solutions.len() as u64);
-            assert!((view.share - 1.0).abs() < 1e-9, "{}", view.share);
+            assert!((view.done - 1.0).abs() < 1e-9, "{}", view.done);
         }
     }
 
