@@ -1293,6 +1293,77 @@ fn generators_of_a_small_group() {
     assert!(output.starts_with("solutions 0 0 - 250 "), "{output}");
 }
 
+/// Slices and wide moves in scrambles: the cube is solved as it is held after
+/// them.
+#[test]
+fn slices_and_wide_moves() {
+    let args = [h0(), "-t", "2", "-c", "1"];
+    let turned = ok(&run(SOLVE, &args, "r U Rw'\nM' U M\nM2 E2 S2\nM D2\n"));
+    let faces = "L F L'\nR' L F R L'\nR2 L2 U2 D2 F2 B2\nR L' D2\n";
+    let faces = ok(&run(SOLVE, &args, faces));
+    assert_eq!(lengths_of(&turned), [3, 5, 6, 3]);
+    let solutions = |output: &str| {
+        let mut rows: Vec<&str> = output.lines().collect();
+        rows.pop();
+        rows.sort_unstable();
+        let words = rows.iter().map(|row| row.split(' ').skip(5));
+        words
+            .map(|words| words.collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let (turned, faces) = (solutions(&turned), solutions(&faces));
+    assert_eq!(turned[..2], ["L F' L'", "R' L F' R L'"]);
+    assert_eq!(turned, faces);
+}
+
+/// Slices and wide moves as generators, which solve the cube as it is held
+/// when each is made.
+#[test]
+fn slices_and_wide_generators() {
+    let solve = |generators: &str, metric: &str, scramble: &str| {
+        let set = ["--fast", "--json", "--generators", generators];
+        json(&run(
+            SOLVE,
+            &[&set[..], &["--metric", metric, scramble]].concat(),
+            "",
+        ))
+    };
+    for (generators, metric, scramble, solution, turns) in [
+        ("M, U", "qtm", "M' U M", "M' U' M", "R' L F' R L'"),
+        ("M, U", "ctm", "M' U M'", "M U3 M", "R L' B' R L'"),
+        ("M, E, S", "htm", "M2 E2", "E2 M2", "U2 D2 L2 R2"),
+        ("M2, U2", "htm", "R2 L2 U2", "U2 M2", "U2 R2 L2"),
+    ] {
+        let found = solve(generators, metric, scramble);
+        assert_eq!(found["solution"], solution, "{generators} {scramble}");
+        assert_eq!(found["turns"], turns, "{generators} {scramble}");
+    }
+    let table = scratch_file("slice-turns");
+    let slices = ["--generators", "U, D, R, L, F, B, M, E, S"];
+    ok(&run(
+        GEN,
+        &[&["0", "4", &table, "-t", "4"], &slices[..]].concat(),
+        "",
+    ));
+    let on_table = [&["--table", &table, "-t", "2"], &slices[..]].concat();
+    let output = ok(&run(SOLVE, &on_table, "M2 E2 S2\nR M' U2 E\nL2 R2 F\nl\n"));
+    assert_eq!(lengths_of(&output), [3, 3, 2, 1]);
+    // (Wide moves do what face turns do, but are written as they were given.)
+    let wide = ["--generators", "l, r, u, d, f, b"];
+    let table = scratch_file("wide-turns");
+    ok(&run(
+        GEN,
+        &[&["0", "4", &table, "-t", "4"], &wide[..]].concat(),
+        "",
+    ));
+    let on_table = [&["--table", &table, "-t", "2"], &wide[..]].concat();
+    let output = ok(&run(SOLVE, &on_table, "R U\n"));
+    assert!(
+        matches(output.lines().next().unwrap(), "solved 0 2 # # d' b'"),
+        "{output}"
+    );
+}
+
 /// The turns of the six faces as generators are solved as without
 /// `--generators`, on the same tables, and `gen` makes those.
 #[test]
@@ -1325,8 +1396,8 @@ fn generators_refused() {
     let atm = ["--metric", "atm"];
     check_refused(&make(&[&TWO, &atm[..]].concat()), "no axial-turn metric");
     check_refused(
-        &make(&["--generators", "U L, M2"]),
-        "`M` (character 1) is not a move",
+        &make(&["--generators", "U L, x2"]),
+        "`x` (character 1) is not a move",
     );
     check_refused(
         &make(&["--generators", "U2, R2"]),

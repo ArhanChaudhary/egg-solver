@@ -416,7 +416,9 @@ struct Args {
     #[arg(long, requires = "engine", conflicts_with_all = ["concurrency", "count"])]
     fast: bool,
     /// With --fast: the scramble (moves as arguments, or one quoted
-    /// string). If omitted, read exactly one nonblank line from stdin.
+    /// string). If omitted, read exactly one nonblank line from stdin. Moves
+    /// are those of faces (`R`), wide moves (`r` or `Rw`) and slices (`M`,
+    /// `E`, `S`), each alone or with `2` or `'`.
     #[arg(value_name = "SCRAMBLE", requires = "fast")]
     scramble: Vec<String>,
     /// With --fast: the cube solved first, to warm up threads, caches and
@@ -461,11 +463,12 @@ struct Args {
     #[command(flatten)]
     metric: MetricArgs,
     /// Solve with generators of your own instead of the face turns: move
-    /// sequences separated by commas, such as "U L, F R B". With `--metric
-    /// qtm` a move is a generator or its inverse, with `htm` a generator
-    /// repeated any number of times, in either direction, and with `ctm` (or
-    /// `cw`) a generator as it is written. TABLE is one of `gen --generators`
-    /// with the same moves; generators of at most 2 million positions need none.
+    /// sequences separated by commas, such as "U L, F R B" or "r, U, M"
+    /// (moves as in a scramble). With `--metric qtm` a move is a generator or
+    /// its inverse, with `htm` a generator repeated any number of times, in
+    /// either direction, and with `ctm` (or `cw`) a generator as it is
+    /// written. TABLE is one of `gen --generators` with the same moves;
+    /// generators of at most 2 million positions need none.
     #[arg(long, value_name = "LIST", display_order = 81)]
     generators: Option<String>,
     #[command(flatten)]
@@ -546,7 +549,8 @@ With --generators, solutions are written in the generators, a count and a
 prime meaning repeats and the inverse: (U L)2' (F R B). JSON also has their
 face turns (\"turns\", after \"moves\" or \"solution\") and, in the total or
 the object of --fast, \"generators\". --fast also prints both, and table none
-(null in JSON) if the generators need none.";
+(null in JSON) if the generators need none. Face turns are written as if the
+centres never moved: M as R L', whichever way the cube is held then.";
 
 /// A line of `--json` output.
 #[derive(serde::Serialize)]

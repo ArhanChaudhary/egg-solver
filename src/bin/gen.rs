@@ -149,7 +149,7 @@ struct GenerateArgs {
     metric: Metric,
     /// Make a table for `solve --generators`, of the number of moves with
     /// generators of your own: move sequences separated by commas, such as
-    /// "U L, F R B". The moves are, with `--metric qtm`, each generator and its
+    /// "U L, F R B" or "r, U, M". The moves are, with `--metric qtm`, each generator and its
     /// inverse, with `htm`, each generator repeated any number of times, and
     /// with `ctm` (or `cw`), each generator as it is written. Of the options
     /// below only `--threads` and `--force` go with it. The table has 19 MiB x
