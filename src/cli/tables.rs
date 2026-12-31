@@ -213,7 +213,7 @@ pub fn face_table_name(meta: H48Meta) -> String {
 
 /// The name of the file of a table of generators, such as `cw-UL_FRB-k4-base26`:
 /// a wide move is `Rw` (`r` and `R` can be the same name to a file system), an
-/// anticlockwise turn `R3`.
+/// anticlockwise turn `R3`. (No other move is called `X`, `Y` or `Z`.)
 #[must_use]
 pub fn generator_table_name(table: &GeneratorTable<'_>) -> String {
     /// Longer lists are cut, and marked with a checksum.
@@ -223,7 +223,7 @@ pub fn generator_table_name(table: &GeneratorTable<'_>) -> String {
         let turns = crate::layers::format_turns(&generator.word.turns);
         let turns = turns.replace(' ', "").replace('\'', "3");
         let letter = |c: char| match c {
-            'a'..='z' => format!("{}w", c.to_ascii_uppercase()),
+            'a'..'x' => format!("{}w", c.to_ascii_uppercase()),
             _ => c.to_string(),
         };
         turns.chars().map(letter).collect::<String>()
@@ -338,6 +338,7 @@ mod tests {
             ("U L, F R B", "UL_FRB"),
             ("(U L)2' , r2", "L3U3L3U3_Rw2"),
             ("R, Rw, M', E2", "R_Rw_M3_E2"),
+            ("U, x, r y2 z'", "U_x_Rwy2z3"),
         ] {
             assert_eq!(
                 generators_name(text, Metric::Cw),
@@ -353,7 +354,12 @@ mod tests {
     /// A name is read back as the same generators.
     #[test]
     fn names_are_generators() {
-        for text in ["U L, F R B", "r' u2 M, E' S2 b, D", "U2, (R f)3'"] {
+        for text in [
+            "U L, F R B",
+            "r' u2 M, E' S2 b, D",
+            "U2, (R f)3'",
+            "R z, x', b y2",
+        ] {
             let name = generators_name(text, Metric::Qtm);
             let list = name.split('-').nth(1).unwrap().replace('_', ", ");
             let set = |text: &str| GeneratorSet::parse(text, Metric::Qtm).unwrap();
