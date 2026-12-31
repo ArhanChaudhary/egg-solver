@@ -7,9 +7,12 @@
 //! each point that they move its own base point to. An element of the group
 //! is a product of one of each level.
 
-use crate::cubie::CubieCube;
+use crate::cubie::{CubieCube, Rng};
 
 const POINTS: usize = 48;
+
+/// The number of cubes that can be solved with face turns.
+const ALL: u128 = 43_252_003_274_489_856_000;
 
 /// Where each point goes.
 type Permutation = [u8; POINTS];
@@ -59,6 +62,19 @@ fn stickers(cube: &CubieCube) -> Permutation {
     points
 }
 
+/// The cube with these `stickers`.
+fn cube(points: &Permutation) -> CubieCube {
+    let mut cube = CubieCube::SOLVED;
+    let (corners, edges) = points.split_at(24);
+    for (i, to) in corners.iter().step_by(3).enumerate() {
+        (cube.corner_perm[i], cube.corner_orient[i]) = (to / 3, to % 3);
+    }
+    for (i, to) in edges.iter().step_by(2).enumerate() {
+        (cube.edge_perm[i], cube.edge_orient[i]) = ((to - 24) / 2, to % 2);
+    }
+    cube
+}
+
 /// A level of the chain.
 #[derive(Clone, Debug)]
 struct Level {
@@ -98,6 +114,19 @@ impl Group {
     #[must_use]
     pub fn contains(&self, state: &CubieCube) -> bool {
         self.remainder(0, stickers(state)) == IDENTITY
+    }
+
+    /// One of the elements, each as likely as the others.
+    #[must_use]
+    pub fn random(&self, rng: &mut Rng) -> CubieCube {
+        let mut element = IDENTITY;
+        for level in self.levels.iter().rev() {
+            let point = level.orbit[rng.below_usize(level.orbit.len())];
+            if let Some(to_point) = &level.to_point[usize::from(point)] {
+                element = product(&element, to_point);
+            }
+        }
+        cube(&element)
     }
 
     /// What is left of `element` after division by one element of each level
@@ -220,6 +249,19 @@ impl Solvable {
         self.group.order() * self.to_grip.len() as u128 / solved.count() as u128
     }
 
+    /// Whether these are all cubes.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.group.order() == ALL
+    }
+
+    /// One of the cubes, each as likely as the others.
+    #[must_use]
+    pub fn random(&self, rng: &mut Rng) -> CubieCube {
+        let to_grip = &self.to_grip[rng.below_usize(self.to_grip.len())];
+        to_grip.inverse().compose(&self.group.random(rng))
+    }
+
     #[must_use]
     pub fn contains(&self, cube: &CubieCube) -> bool {
         let mut ends = self.to_grip.iter().map(|to_grip| to_grip.compose(cube));
@@ -232,7 +274,7 @@ mod tests {
     use super::*;
     use crate::cubie::Rng;
     use crate::generators::word::Word;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     fn states(set: &[&str]) -> Vec<CubieCube> {
         set.iter()
@@ -244,7 +286,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn orders() {
-        const ALL: u128 = 43_252_003_274_489_856_000;
         for (set, order) in [
             (&[][..], 1),
             (&["U U'"], 1),
@@ -293,6 +334,15 @@ mod tests {
             assert_eq!(group.order(), list.len() as u128, "{set:?}");
             assert!(list.iter().all(|state| group.contains(state)));
             let mut rng = Rng(3);
+            // (Each is as likely as the others: 50 times, within 7 deviations.)
+            let mut counts: HashMap<CubieCube, usize> = HashMap::new();
+            for _ in 0..50 * list.len() {
+                *counts.entry(group.random(&mut rng)).or_default() += 1;
+            }
+            assert_eq!(counts.len(), list.len());
+            assert!(counts
+                .iter()
+                .all(|(state, n)| seen.contains(state) && (1..100).contains(n)));
             for _ in 0..200 {
                 let state = CubieCube::random(&mut rng);
                 assert_eq!(group.contains(&state), seen.contains(&state));
