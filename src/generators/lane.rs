@@ -11,7 +11,8 @@
 //! What a bound says of a child, it says of its neighbours too, less one for
 //! each move between them. So one child far from solved rules out all by moves
 //! of the same group (`set::Move::group`), and where moves can be undone by a
-//! move, one a little further its node.
+//! move, one a little further its node, then the group of the node's own move,
+//! and so on up the path.
 //!
 //! If the moves turn the whole cube, both sides are kept as seen from the
 //! first grip, with the grips that they are held in: that before the moves
@@ -52,6 +53,8 @@ struct Node {
     /// The move that led here, and its side.
     mv: MoveIndex,
     mv_side: u8,
+    /// Its number in the chunk of the node above.
+    child: u8,
     /// The grips of the sides: of the second one only if `ends` is one.
     grips: [GripIndex; 2],
     /// The grips in which the solution can end, a bit each.
@@ -78,6 +81,7 @@ impl Node {
             side: 0,
             mv: 0,
             mv_side: 0,
+            child: 0,
             grips: [0; 2],
             ends: 1,
             chunk: 0,
@@ -488,9 +492,7 @@ impl<const TURNS: bool> Lane<TURNS> {
                 }
             }
         }
-        if search.has_inverses && largest > node.remaining + 1 {
-            node.rule_all_out();
-        }
+        self.rule_path_out(search, largest);
         if self.nodes[self.depth].open == 0 || is_last {
             self.stage = Stage::Open;
             return false;
@@ -578,9 +580,7 @@ impl<const TURNS: bool> Lane<TURNS> {
                 }
             }
         }
-        if search.has_inverses && largest > node.remaining + 1 {
-            node.rule_all_out();
-        }
+        self.rule_path_out(search, largest);
         if self.nodes[self.depth].open == 0 || is_last {
             self.stage = Stage::Open;
             return false;
@@ -592,6 +592,43 @@ impl<const TURNS: bool> Lane<TURNS> {
             self.ask_moved(search);
         }
         true
+    }
+
+    /// Rule out what the largest bound of the current node's children says of
+    /// the node and of the path above it (the module docs).
+    #[inline(always)]
+    fn rule_path_out(&mut self, search: &Search, largest: u8) {
+        let node = &mut self.nodes[self.depth];
+        if search.has_inverses && largest > node.remaining + 1 {
+            node.rule_all_out();
+            if largest > node.remaining + 2 {
+                self.rule_above_out(search, largest - 1);
+            }
+        }
+    }
+
+    /// `rule_path_out` above the current node, which is at least `bound` moves
+    /// from solved in any of its `ends`: so only as far as these are the same.
+    #[cold]
+    fn rule_above_out(&mut self, search: &Search, mut bound: u8) {
+        let ends = self.nodes[self.depth].ends;
+        for depth in (0..self.depth).rev() {
+            let node = &mut self.nodes[depth];
+            if TURNS && node.ends != ends {
+                break;
+            }
+            if bound > node.remaining + 1 {
+                node.rule_all_out();
+            } else if bound > node.remaining {
+                let chunks = search.chunks(usize::from(node.side), self.outcome.once);
+                let child = usize::from(self.nodes[depth + 1].child);
+                let node = &mut self.nodes[depth];
+                node.rule_out(chunks, chunks.group_of(chunks.chunk(node.chunk), child));
+            } else {
+                break;
+            }
+            bound -= 1;
+        }
     }
 
     /// Go into the next open child of the path and look its first chunk up,
@@ -638,6 +675,10 @@ impl<const TURNS: bool> Lane<TURNS> {
             child.bounds[1 - side] = node.other_bound(chunk, i);
             child.remaining = node.remaining - 1;
             (child.mv_side, child.mv) = (node.side, mv);
+            #[expect(clippy::cast_possible_truncation, reason = "below `CHUNK`")]
+            {
+                child.child = i as u8;
+            }
             if child.is_solved::<TURNS>() {
                 if child.remaining > 0 {
                     continue;
