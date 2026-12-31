@@ -22,7 +22,6 @@ use crate::solver::Solver;
 use crate::tables::file::{LoadMode, LoadOptions, ShmPages, TuneMode};
 use crate::tables::shm::{self, Segment};
 use crate::tables::{h48_bytes, Cocsep, H48Table, LoadReport, TableError};
-use anyhow::Context as _;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -119,7 +118,7 @@ pub fn solver<'a>(
 ) -> anyhow::Result<Solver<'a>> {
     Solver::with_metric(corners, table, metric).map_err(|error| {
         BadInput(format!(
-            "{path}: {error}; use --metric {}",
+            "wrong table: {path}: {error}; use --metric {}",
             table.meta().metric
         ))
         .into()
@@ -352,14 +351,9 @@ impl LoadArgs {
         unsafe { self.open_logged(path) }.map_err(|error| {
             if let Ok(Some(header)) = Header::read(path) {
                 let options = generator_options(&header.set);
-                return BadInput(format!("{path} is a table of generators: use {options}")).into();
+                return BadInput(format!("wrong table: {path} is for {options}")).into();
             }
-            // (Most messages name the file already.)
-            let what = if error.to_string().contains(path) {
-                "cannot open table".to_string()
-            } else {
-                format!("cannot open table {path}")
-            };
+            let what = cannot_open(path, &error);
             anyhow::Error::new(error).context(BadInput(what))
         })
     }
@@ -374,17 +368,20 @@ impl LoadArgs {
     pub unsafe fn open_generators(self, path: &str, set: &GeneratorSet) -> anyhow::Result<Table> {
         self.check_generators()?;
         let options = self.options();
-        let cannot_open = || BadInput(format!("cannot open table {path}"));
-        let header = Header::read(path).with_context(cannot_open)?;
+        let refused = |error: TableError| {
+            let what = cannot_open(path, &error);
+            anyhow::Error::new(error).context(BadInput(what))
+        };
+        let header = Header::read(path).map_err(refused)?;
         let header = header.ok_or_else(|| {
             BadInput(format!(
-                "{path} is no table of generators (`gen {}` makes one)",
+                "wrong table: {path} is not for {}",
                 generator_options(set)
             ))
         })?;
         if !header.set.same_moves(set) {
             return Err(BadInput(format!(
-                "{path} is a table of other moves, for {}",
+                "wrong table: {path} is for {}",
                 generator_options(&header.set)
             ))
             .into());
@@ -392,9 +389,9 @@ impl LoadArgs {
         self.preflight_generators(path, &header)?;
         let mode = options.mode_for(path);
         let start = Instant::now();
-        let _shown = progress::step(format!("loading the table {path}"));
+        let _shown = progress::step(format!("loading table {path}"));
         // SAFETY: the caller's contract.
-        let table = unsafe { Table::open(path, set, &options) }.with_context(cannot_open)?;
+        let table = unsafe { Table::open(path, set, &options) }.map_err(refused)?;
         log::info!(
             "table {path}: k {} base {}, {:.2} GiB, {mode:?}, loaded in {:.2}s",
             table.k(),
@@ -423,7 +420,7 @@ impl LoadArgs {
     /// Whether a table of generators can be loaded this way.
     fn check_generators(self) -> anyhow::Result<()> {
         if self.options().mode == LoadMode::Shm {
-            let message = "tables of generators have no shared memory segments: use --load map";
+            let message = "--load shm does not support --generators (use --load map)";
             return Err(BadInput(message.into()).into());
         }
         Ok(())
@@ -435,9 +432,9 @@ impl LoadArgs {
             return Ok(());
         }
         preflight::memory(
-            &format!("copying table {path} into memory"),
+            &format!("copying table {path}"),
             header.data_bytes(),
-            "map it (--load map) or use a smaller table",
+            "--load map, a smaller table",
         )
     }
 
@@ -465,19 +462,16 @@ impl LoadArgs {
         }
         if mode == LoadMode::Copy {
             return preflight::memory(
-                &format!("copying table {path} (h{}) into memory", meta.k),
+                &format!("copying table {path}"),
                 h48_bytes(meta.k),
-                "use a copy on hugetlbfs (mapped, not copied: --load map) or a smaller table",
+                "--load map, a table on hugetlbfs, a smaller table",
             );
         }
         if shm::new_segment_page(path, &options) == Some(shm::NORMAL_PAGE) {
             preflight::memory(
-                &format!(
-                    "a shared memory segment of table {path} (h{}) on 4 KiB pages",
-                    meta.k
-                ),
+                &format!("shared memory segment of table {path} on 4 KiB pages"),
                 shm::segment_bytes(h48_bytes(meta.k), shm::NORMAL_PAGE),
-                "allow huge pages (README.md \"Shared memory\") or use a smaller table",
+                "huge pages, a smaller table",
             )?;
         }
         Ok(())
@@ -490,18 +484,18 @@ impl LoadArgs {
         log::info!(
             "table {path}: {mode:?}{}{}",
             if options.mode == LoadMode::Auto && cfg!(target_os = "linux") {
-                " (or the table's shared memory segment, if there)"
+                " (or shared memory, if loaded)"
             } else {
                 ""
             },
             if matches!(mode, LoadMode::Map | LoadMode::Shm) && !options.prefault {
-                ", pages read on first use"
+                ", no prefault"
             } else {
                 ""
             }
         );
         let start = Instant::now();
-        let _shown = progress::step(format!("loading the table {path}"));
+        let _shown = progress::step(format!("loading table {path}"));
         let mut waiting = false;
         let (table, report) = loop {
             // SAFETY: inherited from this method's shared-storage contract.
@@ -510,8 +504,8 @@ impl LoadArgs {
                 Err(TableError::ShmLoading { key, pid }) => {
                     if !waiting {
                         log::warn!(
-                            "table {path}: shared memory segment {key:#010x} is being loaded by \
-                             process {pid}: waiting for it"
+                            "table {path}: waiting for process {pid} to load shared memory \
+                             segment {key:#010x}"
                         );
                         waiting = true;
                     }
@@ -564,7 +558,7 @@ impl LoadArgs {
             .segment
             .ok_or_else(|| anyhow::anyhow!("no segment"))?;
         let how = if segment.created {
-            format!("made from {path} in {seconds:.2}s")
+            format!("loaded from {path} in {seconds:.2}s")
         } else {
             format!(
                 "already loaded (from {} by process {})",
@@ -606,7 +600,7 @@ impl LoadArgs {
             Some(removed) => {
                 let still = match removed.attached {
                     0 => String::new(),
-                    n => format!(" (attached by {n} processes: freed when they detach)"),
+                    n => format!(" (still attached by {n} processes)"),
                 };
                 println!(
                     "removed segment {key:#010x} shmid {}: {}, {:.2} GiB{still}",
@@ -627,10 +621,10 @@ impl LoadArgs {
 fn log_segment(path: &str, segment: &Segment, notes: &[String], allowed: ShmPages) {
     let key = segment.key;
     let how = if segment.created {
-        "made from the file".to_string()
+        "created".to_string()
     } else {
         format!(
-            "attached (made by process {} from {})",
+            "attached (created by process {} from {})",
             segment.creator, segment.source
         )
     };
@@ -645,15 +639,11 @@ fn log_segment(path: &str, segment: &Segment, notes: &[String], allowed: ShmPage
         let fix = if segment.created {
             notes.join("; ")
         } else {
-            format!(
-                "to move it to huge pages, remove it (`solve --shm-remove {path}`) and load it \
-                 again once they can be had"
-            )
+            format!("to use huge pages, remove it (`solve --shm-remove {path}`) and load again")
         };
         log::warn!(
-            "table {path}: shared memory segment {key:#010x} is on 4 KiB pages, much slower \
-             than huge pages (h7: 27% fewer solves/s at 1 thread, 32% at 48, than on 1 GiB \
-             pages; README.md \"Shared memory\"); {fix}"
+            "table {path}: shared memory segment {key:#010x} is on 4 KiB pages (about 30% \
+             slower than huge pages); {fix}"
         );
     }
 }
@@ -737,13 +727,13 @@ pub fn lanes(
     let default = crate::tables::file::default_lanes(path, metric);
     let lanes = asked.unwrap_or_else(|| default(threads, mode));
     let source = if asked.is_some() {
-        "as asked"
+        "--lanes"
     } else if crate::tables::file::is_tuned(path) {
-        "from the table's .tune file"
+        "from .tune file"
     } else if std::path::Path::new(&crate::tables::file::tune_path(path)).exists() {
-        "untuned default: the table's .tune file is of an earlier `bench tune`, run it again"
+        "default; .tune file outdated, run `bench tune`"
     } else {
-        "untuned default"
+        "default"
     };
     log::info!("{threads} threads, {lanes} lanes per thread ({source})");
     lanes

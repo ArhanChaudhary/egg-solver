@@ -77,7 +77,7 @@ pub unsafe fn table(
         Some(Found { path, rank }) if rank.0 >= first_bytes(moves) => path,
         found => match (make_first(folder, &Recipe::first(moves), threads), found) {
             (Err(error), Some(found)) if error.is::<BadInput>() => {
-                note(&format!("{} is used, a small table: {error:#}", found.path));
+                note(&format!("using smaller table {}: {error:#}", found.path));
                 found.path
             }
             (made, _) => made?,
@@ -130,7 +130,7 @@ unsafe fn find(folder: &str, moves: Moves<'_>, load: LoadArgs) -> Option<Found> 
         // SAFETY: the caller's contract.
         let there = unsafe { load.has_memory(&table.path, moves) };
         if let Err(error) = &there {
-            note(&format!("{} is not used: {error:#}", table.path));
+            note(&format!("skipping table {}: {error:#}", table.path));
         }
         there.is_ok()
     };
@@ -164,7 +164,7 @@ fn rank(path: &str, moves: Moves<'_>) -> Option<Rank> {
 /// # Errors
 /// If the folder cannot be made.
 pub fn new_file(folder: &str, recipe: &Recipe<'_>) -> anyhow::Result<String> {
-    std::fs::create_dir_all(folder).with_context(|| format!("cannot make the folder {folder}"))?;
+    std::fs::create_dir_all(folder).with_context(|| format!("cannot create folder {folder}"))?;
     Ok(in_folder(folder, &recipe.name()))
 }
 
@@ -172,23 +172,21 @@ pub fn new_file(folder: &str, recipe: &Recipe<'_>) -> anyhow::Result<String> {
 fn make_first(folder: &str, recipe: &Recipe<'_>, threads: usize) -> anyhow::Result<String> {
     let path = new_file(folder, recipe)?;
     let bytes = recipe.bytes();
-    let smaller =
-        "make a smaller table first, e.g. `gen 2` with the same --metric and --generators";
-    let hint = format!("free space, use another folder (--table FOLDER) or {smaller}");
-    preflight::files(&[("the table", &path, bytes)], &hint)?;
-    let hint = format!("free memory or {smaller}");
+    let smaller = "a smaller table (`gen 2`)";
+    let hint = format!("another folder (--table FOLDER), {smaller}");
+    preflight::files(&[("table", &path, bytes)], &hint)?;
     let needed = bytes + preflight::GENERATOR_OVERHEAD;
-    preflight::memory("making and using the table", needed, &hint)?;
+    preflight::memory("generating table", needed, smaller)?;
     once(&path, recipe, |partial| {
-        note(&format!(
-            "making the table {path} ({:.2} GiB), for later runs too",
-            gib(bytes)
-        ));
+        note(&format!("generating table {path} ({:.2} GiB)", gib(bytes)));
         let start = Instant::now();
         let shown = generation("table".to_string(), Lines::Logged);
         recipe.make(partial, threads)?;
         drop(shown);
-        note(&format!("made in {:.1}s", start.elapsed().as_secs_f64()));
+        note(&format!(
+            "generated in {:.1}s",
+            start.elapsed().as_secs_f64()
+        ));
         Ok(())
     })?;
     Ok(path)

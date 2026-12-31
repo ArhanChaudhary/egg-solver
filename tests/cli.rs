@@ -346,7 +346,7 @@ fn bench_tune_and_its_record() {
         let out = run(SOLVE, &args, SCRAMBLES);
         check_solve_output(&ok(&out), 4, "1", &lanes_of(mode), concurrency);
         let log = text(&out.stderr);
-        assert!(log.contains("from the table's .tune file"), "{log}");
+        assert!(log.contains("from .tune file"), "{log}");
     }
     // A record of the earlier tune command (`threads lanes` lines) is not
     // used, and the log says so.
@@ -354,7 +354,7 @@ fn bench_tune_and_its_record() {
     let out = run(SOLVE, &["-v", "--table", &table, "-t", "1"], SCRAMBLES);
     check_solve_output(&ok(&out), 4, "1", "24", "0");
     let log = text(&out.stderr);
-    assert!(log.contains("of an earlier `bench tune`"), "{log}");
+    assert!(log.contains(".tune file outdated"), "{log}");
     // The text output, in the legacy form.
     let out = ok(&run(BENCH, &[&table, "tune", "0.05"], ""));
     assert!(out.contains("batch threads 1 lanes 8: "), "{out}");
@@ -547,7 +547,7 @@ fn solve_shared_memory() {
     assert!(
         stdout.starts_with(&format!("segment {key} shmid "))
             && stdout.contains(": h0 base 8, 0.03 GiB on ")
-            && stdout.contains(&format!(" pages, made from {table} in ")),
+            && stdout.contains(&format!(" pages, loaded from {table} in ")),
         "{stdout}"
     );
     if stdout.contains("on 4 KiB pages") {
@@ -570,7 +570,7 @@ fn solve_shared_memory() {
         let log = text(&out.stderr);
         assert!(
             log.contains(&format!("shared memory segment {key} (shmid "))
-                && log.contains("attached (made by process "),
+                && log.contains("attached (created by process "),
             "{log}"
         );
     }
@@ -618,7 +618,8 @@ fn solve_shared_memory_fallbacks() {
     let log = text(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{log}");
     assert!(
-        log.contains("a shared memory segment of table") && log.contains("on 4 KiB pages"),
+        log.contains("not enough memory for shared memory segment of table")
+            && log.contains("on 4 KiB pages"),
         "{log}"
     );
     let none = ok(&run_env(SOLVE, &["--shm-remove", table], "", &env));
@@ -632,7 +633,7 @@ fn solve_shared_memory_fallbacks() {
         ("EGG_SOLVER_SHM_PAGES", "1g,2m,4k"),
     ];
     let made = run_env(SOLVE, &["--shm-load", table], "", &denied);
-    assert!(ok(&made).contains(" 0.03 GiB on 4 KiB pages, made from "));
+    assert!(ok(&made).contains(" 0.03 GiB on 4 KiB pages, loaded from "));
     let log = text(&made.stderr);
     let gib =
         log.find("1 GiB pages: no permission: huge pages require the group vm.hugetlb_shm_group");
@@ -831,7 +832,7 @@ fn preflight_failures() {
     let message = text(&failed.stderr);
     assert!(message.starts_with("gen: "), "{message}");
     assert!(
-        message.contains(" GiB free, h0 needs 0.0 GiB (+ 0.1 GiB margin)"),
+        message.contains(" for h0: 0.0 GiB needed (+ 0.1 GiB margin), "),
         "{message}"
     );
     assert!(message.contains("--force"), "{message}");
@@ -845,7 +846,7 @@ fn preflight_failures() {
     let failed = run(GEN, &["0", "8", &nowhere], "");
     assert_eq!(failed.status.code(), Some(2));
     assert!(
-        text(&failed.stderr).contains("its folder"),
+        text(&failed.stderr).contains(": folder "),
         "{}",
         text(&failed.stderr)
     );
@@ -855,7 +856,7 @@ fn preflight_failures() {
     assert_eq!(failed.status.code(), Some(2));
     let message = text(&failed.stderr);
     assert!(
-        message.contains("of memory available (MemAvailable"),
+        message.contains("not enough memory for copying table "),
         "{message}"
     );
     assert!(message.contains("hugetlbfs"), "{message}");
@@ -1249,12 +1250,12 @@ fn generators() {
     let log = text(&stamp.stderr);
     assert_eq!(stamp.status.code(), Some(1), "{log}");
     assert!(
-        log.contains("a table of the generators U L, F R B"),
+        log.contains("already has a trailer: generators U L, F R B"),
         "{log}"
     );
     let checked = ok(&run(GEN, &["check", &table], ""));
     assert!(
-        checked.ends_with("for the generators U L, F R B (qtm)\nok\n"),
+        checked.ends_with(" generators U L, F R B (qtm)\nok\n"),
         "{checked}"
     );
     let on_table = ["--table", &table, "--metric", "qtm", "-t", "2"];
@@ -1470,7 +1471,7 @@ fn generators_refused() {
     );
     check_refused(
         &make(&[&TWO, &["--parts", "2"][..]].concat()),
-        "goes with none of --parts",
+        "--generators cannot be used with --parts",
     );
     // (Larger tables than those for face turns.)
     let sizes = [("12", "reach only 12 positions"), ("18", "18 is not in")];
@@ -1485,7 +1486,7 @@ fn generators_refused() {
     for args in faces {
         check_refused(
             &run(GEN, args, ""),
-            "K = 12: at most 11 without --generators",
+            "K 12: maximum is 11 without --generators",
         );
     }
     let solve = |more: &[&str], stdin: &str| run(SOLVE, &[more, &TWO, &qtm].concat(), stdin);
@@ -1494,19 +1495,25 @@ fn generators_refused() {
         &make(&["--generators", &long]),
         "generators too long (maximum: ",
     );
-    check_refused(&solve(&[h0()], "U\n"), "is no table of generators");
+    check_refused(&solve(&[h0()], "U\n"), "is not for --generators");
     check_refused(
         &solve(&[h0(), "--shm"], "U\n"),
-        "have no shared memory segments",
+        "--load shm does not support --generators",
     );
-    check_refused(&solve(&[h0(), "--max-length", "251"], "U\n"), "at most 250");
+    check_refused(
+        &solve(&[h0(), "--max-length", "251"], "U\n"),
+        "maximum is 250",
+    );
     let two = two_generators_table("ctm");
     check_refused(
         &solve(&[&two], "U\n"),
         "for --generators \"U L, F R B\" --metric cw",
     );
     let face_turns = run(SOLVE, &[&two], "U\n");
-    check_refused(&face_turns, "use --generators \"U L, F R B\" --metric cw");
+    check_refused(
+        &face_turns,
+        "is for --generators \"U L, F R B\" --metric cw",
+    );
     let small = ["--generators", "U L", "--metric", "htm"];
     let unsolvable = run(SOLVE, &small, "U L\nR\n");
     check_refused(
@@ -1545,7 +1552,7 @@ fn a_missing_table_is_made() {
         let out = child.wait_with_output().unwrap();
         assert_eq!(lengths_of(&ok(&out)), [2, 3, 1, 1]);
         text(&out.stderr)
-            .matches("making the table tables/cw-R_U-k2-base17 (0.04 GiB)")
+            .matches("generating table tables/cw-R_U-k2-base17 (0.04 GiB)")
             .count()
     });
     assert_eq!(made.sum::<usize>(), 1);
@@ -1573,7 +1580,7 @@ fn tables_are_found_in_a_folder() {
     assert_eq!(ok(&gen(&["0", "auto", &slash])), format!("{h0}\n"));
     let again = gen(&["0", "auto", &folder]);
     assert_eq!(ok(&again), format!("{h0}\n"));
-    assert_eq!(text(&again.stderr), format!("{h0} is there already\n"));
+    assert_eq!(text(&again.stderr), format!("{h0} already exists\n"));
     ok(&gen(&["0", "4", &folder, "--metric", "atm"]));
     ok(&gen(&["1", "6", &format!("{folder}/of any name")]));
     std::fs::copy(&h0, format!("{folder}/htm-h9-base9.partial")).unwrap();
@@ -1587,7 +1594,7 @@ fn tables_are_found_in_a_folder() {
             &env,
         );
         let log = text(&out.stderr);
-        assert!(log.contains("is used, a small table: "), "{log}");
+        assert!(log.contains("using smaller table "), "{log}");
         let output = ok(&out);
         let table = output
             .lines()
@@ -1606,7 +1613,7 @@ fn tables_are_found_in_a_folder() {
     let args = ["--table", &folder, "--metric", "qtm", "R U"];
     check_refused(
         &run_env(SOLVE, &args, "", &low),
-        "make a smaller table first",
+        "a smaller table (`gen 2`)",
     );
     let args = ["--metric", "qtm", "--shm-load", &folder];
     check_refused(&run(SOLVE, &args, ""), "no table for --metric qtm in ");
@@ -2020,10 +2027,10 @@ fn solve_max_length() {
     // Refused: a length that no search reaches, a cap without a list, no
     // room for any solution.
     for (args, message) in [
-        (&["--max-length", "21"][..], "--max-length is at most 20"),
+        (&["--max-length", "21"][..], "--max-length: maximum is 20"),
         (
             &["--metric", "qtm", "--max-length", "27"][..],
-            "--max-length is at most 26",
+            "--max-length: maximum is 26",
         ),
         (&["--max-solutions", "5"][..], "--max-solutions"),
         (

@@ -114,7 +114,7 @@ fn locked(partial: &str, path: &str) -> anyhow::Result<File> {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                screen::note(&format!("waiting for another run, which makes {path}"));
+                screen::note(&format!("waiting for another process to generate {path}"));
                 file.lock()
                     .with_context(|| format!("cannot lock {partial}"))?;
             }
@@ -298,7 +298,7 @@ impl FaceTable<'_> {
         let outputs: Vec<(&str, &str, u64)> = std::iter::zip(&names, &files)
             .map(|(name, (k, path))| (name.as_str(), *path, h48_bytes(*k)))
             .collect();
-        let hint = "free space, or choose another OUT or a smaller k (--force skips this check)";
+        let hint = "another OUT, a smaller K, --force to skip this check";
         let on_hugetlbfs = preflight::files(&outputs, hint)?;
         let in_memory: u64 = if self.bfs {
             std::iter::zip(&outputs, on_hugetlbfs)
@@ -309,13 +309,12 @@ impl FaceTable<'_> {
             rows_per_part(self.meta.k, self.parts) * ROW_BYTES
         };
         let hint = if self.bfs {
-            "free memory, generate on hugetlbfs, or use a smaller k (--force skips this check)"
+            "OUT on hugetlbfs, a smaller K, --force to skip this check"
         } else {
-            "use --parts N (1/N of the memory), free memory or use a smaller k (--force skips \
-         this check)"
+            "--parts N (1/N of the memory), a smaller K, --force to skip this check"
         };
         preflight::memory(
-            &format!("generating {}", names.join(" and ")),
+            &format!("generating {}", names.join(", ")),
             in_memory + preflight::GENERATOR_OVERHEAD,
             hint,
         )
@@ -335,10 +334,14 @@ impl GeneratorTable<'_> {
     /// A `BadInput` with the numbers if there is not enough.
     pub fn preflight(&self, out: &str) -> anyhow::Result<()> {
         let bytes = self.bytes();
-        let hint = "free space, or choose another OUT or a smaller K (--force skips this check)";
-        preflight::files(&[("the table", out, bytes)], hint)?;
-        let hint = "free memory or use a smaller K (--force skips this check)";
-        preflight::memory("the table", bytes + preflight::GENERATOR_OVERHEAD, hint)
+        let hint = "another OUT, a smaller K, --force to skip this check";
+        preflight::files(&[("table", out, bytes)], hint)?;
+        let hint = "a smaller K, --force to skip this check";
+        preflight::memory(
+            "generating table",
+            bytes + preflight::GENERATOR_OVERHEAD,
+            hint,
+        )
     }
 
     /// Make it in the file `out`. `done` is told the depth of each pass that
@@ -372,7 +375,7 @@ fn create_table_file(path: &str, data_bytes: u64) -> anyhow::Result<std::fs::Fil
     let f = std::fs::File::create(path).with_context(|| format!("cannot create {path}"))?;
     // (hugetlbfs files are whole huge pages: the size is rounded up.)
     f.set_len(file::file_bytes(data_bytes, file::is_hugetlbfs(path)))
-        .with_context(|| format!("cannot size {path}"))?;
+        .with_context(|| format!("cannot resize {path}"))?;
     Ok(f)
 }
 
@@ -468,7 +471,7 @@ fn write_at(f: &std::fs::File, path: &str, data: &[u8], offset: u64) -> anyhow::
 pub fn write_table(path: &str, data: &[u8], trailer: &Trailer) -> anyhow::Result<()> {
     let data = data
         .get(..usize::try_from(trailer.data_bytes)?)
-        .context("less data than the trailer says")?;
+        .context("less data than in the trailer")?;
     let f = create_table_file(path, trailer.data_bytes)?;
     write_at(&f, path, data, 0)?;
     drop(f);

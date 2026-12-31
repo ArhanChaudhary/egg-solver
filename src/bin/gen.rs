@@ -279,7 +279,10 @@ fn open_source(path: &str) -> anyhow::Result<H48Table> {
     };
     log::info!("{path}: mapped (prefault: {})", options.prefault);
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
-    unsafe { H48Table::open_with(path, &options) }.with_context(|| format!("cannot open {path}"))
+    unsafe { H48Table::open_with(path, &options) }.map_err(|error| {
+        let what = cli::cannot_open(path, &error);
+        anyhow::Error::new(error).context(what)
+    })
 }
 
 /// Peak resident memory of this process, in GiB (`None` where unknown).
@@ -347,7 +350,10 @@ fn main() -> ExitCode {
 fn check_base(base: u8, metric: Metric) -> anyhow::Result<()> {
     let max = metric.max_base();
     if base > max {
-        return Err(BadInput(format!("base {base}: at most {max} with --metric {metric}")).into());
+        return Err(BadInput(format!(
+            "base {base}: maximum is {max} with --metric {metric}"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -362,20 +368,17 @@ fn layout_and_generator(args: &GenerateArgs, k: u32) -> anyhow::Result<(Codes, b
         ChosenCodes::Fixed(codes) => codes,
     };
     if codes == Codes::Dense && best != codes {
-        return Err(BadInput("--codes dense is for --metric atm, up to h10".to_string()).into());
+        return Err(
+            BadInput("--codes dense requires --metric atm or stm and K 0..10".to_string()).into(),
+        );
     }
     if args.dfs && k != 0 {
-        return Err(BadInput(
-            "--dfs is for h0 (h1..h10 are always made by depth-first passes)".to_string(),
-        )
-        .into());
+        return Err(BadInput("--dfs requires K 0".to_string()).into());
     }
     let has_bfs = has_bfs(k, metric) && codes != Codes::Dense;
     if !args.derived.is_empty() && !has_bfs {
         return Err(BadInput(
-            "derived tables only with the BFS generators (k 0 or 11, not with --metric cw, and \
-             with --metric atm on h0 only with --codes min)"
-                .to_string(),
+            "derived tables require K 0 or 11, --codes min and a metric other than cw".to_string(),
         )
         .into());
     }
@@ -392,7 +395,7 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let first = FaceTable::first(metric).meta;
     let k = args.k.unwrap_or(first.k);
     if k > MAX_K {
-        return Err(BadInput(format!("K = {k}: at most {MAX_K} without --generators")).into());
+        return Err(BadInput(format!("K {k}: maximum is {MAX_K} without --generators")).into());
     }
     let (codes, bfs) = layout_and_generator(args, k)?;
     let base = match (args.k, args.base) {
@@ -435,7 +438,7 @@ fn write(
     if !args.derived.is_empty() {
         make(&path)?;
     } else if recipe.is_at(&path) {
-        eprintln!("{path} is there already");
+        eprintln!("{path} already exists");
     } else {
         once(&path, recipe, make)?;
     }
@@ -486,14 +489,13 @@ fn generate_faces(table: &FaceTable<'_>, args: &GenerateArgs, out: &str) -> anyh
 fn generate_for(set: &GeneratorSet, args: &GenerateArgs) -> anyhow::Result<ExitCode> {
     let is_plain = args.parts == 1 && !args.dfs && args.derived.is_empty();
     if !is_plain || matches!(args.codes, ChosenCodes::Fixed(_)) {
-        let message = "--generators goes with none of --parts, --dfs, --codes and derived tables";
+        let message = "--generators cannot be used with --parts, --dfs, --codes or derived tables";
         return Err(BadInput(message.to_string()).into());
     }
     let order = set.solvable().count();
     if order <= positions::MAX_ORDER {
         return Err(BadInput(format!(
-            "these generators reach only {order} positions: `solve --generators` needs no table \
-             for them"
+            "no table needed: generators reach only {order} positions"
         ))
         .into());
     }
@@ -564,8 +566,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
         .len();
     if flen < data_bytes + file::TRAILER_BYTES || flen >= data_bytes + 2 * file::HUGE_PAGE {
         anyhow::bail!(
-            "{path} has {flen} bytes, h{k} needs {data_bytes} and room for a trailer after \
-             them (copy it to a file of {} bytes first)",
+            "{path}: wrong size: {flen} bytes, h{k} with a trailer needs {}",
             data_bytes + file::TRAILER_BYTES
         );
     }
@@ -574,7 +575,7 @@ fn stamp(path: &str, k: u32, base: u8, metric: Metric) -> anyhow::Result<ExitCod
     }
     if let Ok(Some(header)) = Header::read(path) {
         let generators = header.set.text();
-        anyhow::bail!("{path} already has a trailer: a table of the generators {generators}");
+        anyhow::bail!("{path} already has a trailer: generators {generators}");
     }
     let shown = step(format!("stamping {path}"));
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
@@ -637,7 +638,10 @@ fn check_generators(path: &str, header: &Header, json: bool) -> anyhow::Result<E
     // SAFETY: Mapped/shared CLI inputs are required to remain unchanged while loaded (README contract).
     let data = unsafe { Memory::map_read_only(path, len, false) }
         .with_context(|| format!("cannot map {path}"))?;
-    let data = data.bytes()?.get(..len).context("the file is too short")?;
+    let data = data
+        .bytes()?
+        .get(..len)
+        .with_context(|| format!("{path}: file too short"))?;
     let checksum = file::checksum(data, egg_solver::thread_count())?;
     let ok = checksum == header.checksum;
     let (metric, generators) = (header.set.metric(), header.set.text());
@@ -654,7 +658,7 @@ fn check_generators(path: &str, header: &Header, json: bool) -> anyhow::Result<E
             ok,
         })?;
     } else {
-        println!("{path}: k {k} base {base} for the generators {generators} ({metric})");
+        println!("{path}: k {k} base {base} generators {generators} ({metric})");
         println!("{}", if ok { "ok" } else { "MISMATCH checksum" });
     }
     Ok(if ok {
@@ -670,7 +674,7 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
     }
     let table = open_source(path)?;
     let Ok(Some(want)) = file::read_trailer(path) else {
-        anyhow::bail!("{path} has no trailer (k and base from its meta file)");
+        anyhow::bail!("{path}: no trailer");
     };
     let shown = step(format!("checking {path}"));
     let got = table.trailer(egg_solver::thread_count())?;
@@ -704,13 +708,12 @@ fn check(path: &str, json: bool) -> anyhow::Result<ExitCode> {
         );
         println!("distribution {distribution:?}");
         if !distribution_ok {
-            println!("MISMATCH distribution: trailer {:?}", want.distribution);
+            let expected = want.distribution.unwrap_or_default();
+            println!("MISMATCH distribution: expected {expected:?}");
         }
         if !checksum_ok {
-            println!(
-                "MISMATCH checksum: trailer {:?}, data {:?}",
-                want.checksum, got.checksum
-            );
+            let (got, expected) = (got.checksum.unwrap_or(0), want.checksum.unwrap_or(0));
+            println!("MISMATCH checksum: {got:016x}, expected {expected:016x}");
         }
         if ok {
             println!("ok");
@@ -730,9 +733,9 @@ fn derive(source: &str, k: u32, out: &str, force: bool) -> anyhow::Result<ExitCo
         let name = format!("h{k}");
         preflight::files(
             &[(&name, out, h48_bytes(k))],
-            "free space, or choose another OUT (--force skips this check)",
+            "another OUT, a smaller K, --force to skip this check",
         )?;
-        let hint = "free memory or derive a smaller k (--force skips this check)";
+        let hint = "a smaller K, --force to skip this check";
         preflight::memory(
             &format!("deriving {name}"),
             h48_bytes(k) + preflight::GENERATOR_OVERHEAD,
@@ -742,11 +745,11 @@ fn derive(source: &str, k: u32, out: &str, force: bool) -> anyhow::Result<ExitCo
     let src = open_source(source)?;
     if k > src.meta().k {
         let source_k = src.meta().k;
-        return Err(BadInput(format!("{source} is h{source_k}: no h{k} from it")).into());
+        return Err(BadInput(format!("cannot derive h{k} from h{source_k} ({source})")).into());
     }
     if src.meta().codes == Codes::Dense {
-        let hint = "derive from one made with --codes min";
-        return Err(BadInput(format!("{source} is a dense table: {hint}")).into());
+        let message = format!("cannot derive from a dense table ({source}): use --codes min");
+        return Err(BadInput(message).into());
     }
     let t = Instant::now();
     let shown = step(format!("deriving h{k} from {source}"));
@@ -772,8 +775,8 @@ fn compare(a: &str, b: &str) -> anyhow::Result<ExitCode> {
         || ta.meta().metric != tb.meta().metric
     {
         return Err(BadInput(format!(
-            "{a} is h{} base {} {}, {b} h{} base {} {}: compare needs the same base and \
-             metric, {b}'s k at least {a}'s",
+            "cannot compare {a} (h{} base {} {}) with {b} (h{} base {} {}): base and metric \
+             must be equal, and K not smaller in the second",
             ta.meta().k,
             ta.meta().base,
             ta.meta().metric,

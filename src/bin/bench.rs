@@ -180,7 +180,7 @@ fn run(
     })?;
     anyhow::ensure!(threads_ok, "a thread panicked");
     let bad = bad.load(Ordering::Relaxed);
-    anyhow::ensure!(bad == 0, "{bad} bad solutions");
+    anyhow::ensure!(bad == 0, "{bad} wrong solutions");
     if let Some(pool) = pool.as_ref().filter(|_| !quiet) {
         eprintln!("share: {}", pool.counters());
     }
@@ -451,7 +451,7 @@ struct TuneArgs {
 fn seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(s) if std::time::Duration::try_from_secs_f64(s).is_ok() => Ok(s),
-        _ => Err("expected seconds (a number, 0 or more)".to_string()),
+        _ => Err("expected seconds, 0 or more".to_string()),
     }
 }
 
@@ -817,7 +817,7 @@ fn main() -> ExitCode {
         command
             .error(
                 clap::error::ErrorKind::MissingSubcommand,
-                "a command is needed: stream, batch or tune",
+                "missing command: stream, batch or tune",
             )
             .exit();
     };

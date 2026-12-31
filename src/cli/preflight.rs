@@ -68,7 +68,7 @@ pub fn room(path: &str) -> anyhow::Result<Option<Room>> {
     use std::os::unix::fs::MetadataExt as _;
     let folder = folder(path);
     let dir = std::fs::metadata(&folder)
-        .map_err(|e| BadInput(format!("cannot write {path}: its folder {folder}: {e}")))?;
+        .map_err(|e| BadInput(format!("cannot write {path}: folder {folder}: {e}")))?;
     let c_folder = std::ffi::CString::new(folder.as_str())?;
     // SAFETY: a NUL-terminated path and a valid out-pointer.
     let st = unsafe {
@@ -210,7 +210,7 @@ pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<bo
         let hugetlbfs = room.as_ref().is_some_and(|room| room.huge_page.is_some());
         on_hugetlbfs.push(hugetlbfs);
         let Some(room) = room else {
-            log::info!("preflight: {path}: room not measured on this system");
+            log::info!("preflight: {path}: space unknown on this system");
             continue;
         };
         let bytes = crate::tables::file::file_bytes(data_bytes, hugetlbfs);
@@ -223,17 +223,17 @@ pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<bo
         }
     }
     for (room, bytes, names) in &rooms {
-        let what = names.join(" and ");
+        let what = names.join(", ");
         let (kind, margin) = match room.huge_page {
-            Some(page) => (format!("hugetlbfs, {} MiB pages, free", page >> 20), 0),
+            Some(page) => (format!("free on {} MiB huge pages", page >> 20), 0),
             None => ("free".to_string(), file_margin(*bytes)),
         };
         let place = &room.folder;
         let (needed, more, available) = (gib(*bytes), gib(margin), gib(room.available));
         if !fits(*bytes, margin, room.available) {
             return Err(BadInput(format!(
-                "{place} has {available:.1} GiB {kind}, {what} needs {needed:.1} GiB (+ {more:.1} \
-                 GiB margin); {hint}"
+                "not enough space in {place} for {what}: {needed:.1} GiB needed (+ {more:.1} GiB \
+                 margin), {available:.1} GiB {kind}; options: {hint}"
             ))
             .into());
         }
@@ -252,15 +252,15 @@ pub fn files(outputs: &[(&str, &str, u64)], hint: &str) -> anyhow::Result<Vec<bo
 /// A `BadInput` with the numbers if they are not.
 pub fn memory(what: &str, needed: u64, hint: &str) -> anyhow::Result<()> {
     let Some(available) = memory_available() else {
-        log::info!("preflight: memory not measured on this system");
+        log::info!("preflight: memory unknown on this system");
         return Ok(());
     };
     let enough = fits(needed, MEMORY_MARGIN, available);
     let (needed, more, available) = (gib(needed), gib(MEMORY_MARGIN), gib(available));
     if !enough {
         return Err(BadInput(format!(
-            "{available:.1} GiB of memory available (MemAvailable, within the cgroup's \
-             memory.max), {what} needs {needed:.1} GiB (+ {more:.2} GiB margin); {hint}"
+            "not enough memory for {what}: {needed:.1} GiB needed (+ {more:.2} GiB margin), \
+             {available:.1} GiB available; options: {hint}"
         ))
         .into());
     }

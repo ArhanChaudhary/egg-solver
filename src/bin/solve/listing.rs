@@ -211,14 +211,7 @@ pub fn check_listing(
     let longest = god.unwrap_or(MAX_LENGTH);
     let max_length = listing.and_then(|options| options.max_length);
     if max_length.is_some_and(|n| n > longest) {
-        let why = match god {
-            Some(_) => "no position needs more moves, and searches go no further",
-            None => "searches go no further",
-        };
-        return Err(BadInput(format!(
-            "--max-length is at most {longest} ({metric}: {why})"
-        ))
-        .into());
+        return Err(BadInput(format!("--max-length: maximum is {longest} ({metric})")).into());
     }
     Ok(())
 }
