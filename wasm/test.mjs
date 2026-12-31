@@ -54,6 +54,11 @@ const fail = (message) => {
     });
   }
 }
+// Turns of two opposite faces are one axial turn, in either order.
+{
+  const text = model.axialTurns(model.parseMoves("F' B2 U L R' D U2 R")).map(model.formatMoves).join(', ');
+  if (text !== "F' B2, U, L R', D U2, R") fail(`axial turns: ${text}`);
+}
 const scrambles = [
   "R U R' U'",
   "F2 D L2 B' U",
@@ -132,10 +137,7 @@ for (const [name, threads] of [['egg-solver.wasm', undefined], ['egg-solver-thre
   // All solutions up to a length.
   const checkerboard = 'U2 D2 R2 L2 F2 B2';
   const lengths = (list) => list.solutions.map((solution) => solution.length).join(' ');
-  // (ATM: turns of one axis in a row are one move.)
-  const axis = (move) => 'UDRLFB'.indexOf(move[0]) >> 1;
-  const atmLength = (moves) =>
-    moves ? moves.split(' ').filter((m, i, all) => i === 0 || axis(m) !== axis(all[i - 1])).length : 0;
+  const atmLength = (moves) => model.axialTurns(model.parseMoves(moves)).length;
   const lengthOf = (moves, metric) => metric === 'atm' ? atmLength(moves) :
     moves ? moves.split(' ').reduce((n, m) => n + (metric === 'qtm' && m.endsWith('2') ? 2 : 1), 0) : 0;
   const replays = (scramble, list, options) => {

@@ -58,7 +58,7 @@
   #status.bad { color: var(--bad); }
   .hint { text-align: center; font-size: 0.9rem; margin: 0.75rem 0 0; }
   .moves { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.2rem; margin: 0.5rem 0 0.75rem; font-family: ui-monospace, monospace; font-size: 1.15rem; }
-  .moves button { border-color: transparent; padding: 0.05rem 0.4rem; min-width: 2.2rem; }
+  .moves button { border-color: transparent; padding: 0.05rem 0.4rem; min-width: 2.2rem; word-spacing: -0.25em; }
   .moves button.done { color: var(--muted); }
   .moves button[aria-current=step] { border-color: var(--accent); }
   .player { display: flex; align-items: center; gap: 0.75rem; }
@@ -131,7 +131,7 @@
 </section>
 
 <script type="module">
-import { FACES, SOLVED, applyMove, applyMoves, formatMoves, isSolved, moveName, parseMoves } from './cube-model.mjs';
+import { FACES, SOLVED, applyMoves, axialTurns, formatMoves, isSolved, parseMoves } from './cube-model.mjs';
 import { COLOURS, CubeInput } from './cube-input.mjs';
 import { Cube3D } from './cube-3d.mjs';
 import { cancel, progress } from './egg-solver.mjs';
@@ -726,7 +726,9 @@ $('form').addEventListener('submit', (e) => {
 const cube3d = new Cube3D($('cube'), COLOURS, TEXT.cube3d);
 const still = matchMedia('(prefers-reduced-motion: reduce)');
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-let replay = null; // { states: the cube after 0, 1, ... moves, moves, at: moves done, playing }
+// { states: the cube after 0, 1, ... moves, moves: each a list of turns made at once, at: moves
+// done, playing }
+let replay = null;
 
 /** Mark the moves done, where the slider stands, and the move that is made now or was last. */
 const mark = (at, current = at - 1) => {
@@ -764,7 +766,7 @@ const play = async () => {
       cube3d.show(states[i + 1]);
     } else {
       mark(i, i);
-      if (!await cube3d.turn(states[i], [moves[i]], states[i + 1], moves[i].turns === 2 ? 520 : 380)) break;
+      if (!await cube3d.turn(states[i], moves[i], states[i + 1], moves[i].some(({ turns }) => turns === 2) ? 520 : 380)) break;
     }
     if (replay !== mine || !mine.playing) break;
     mark(i + 1);
@@ -782,14 +784,15 @@ let found = null; // { cube, items: [{ moves, length }], about: the solver's rep
 /** Put solution `index` of those found on the 3D cube, at its start. */
 const choose = (index) => {
   const { cube, items, about, list } = found;
-  const { moves, length } = items[index];
+  const { moves: turns, length } = items[index];
+  const moves = about.metric === 'atm' ? axialTurns(turns) : turns.map((turn) => [turn]);
   const states = [cube];
-  for (const move of moves) states.push(applyMove(states.at(-1), move));
+  for (const move of moves) states.push(applyMoves(states.at(-1), move));
   replay = { states, moves, at: 0, playing: false };
   $('moves').replaceChildren(...moves.map((move, i) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = moveName(move);
+    b.textContent = formatMoves(move);
     b.title = fill(TEXT.moveTitle, { number: i + 1 });
     b.onclick = () => jump(i + 1);
     return b;

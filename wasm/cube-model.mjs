@@ -103,6 +103,18 @@ export function parseMoves(text) {
   return moves;
 }
 
+/** `moves` as axial turns: those in a row that turn about one axis are together. */
+export function axialTurns(moves) {
+  const axis = ({ layer }) => LAYERS[layer].face % 3; // (opposite faces are three apart)
+  const together = [];
+  for (const move of moves) {
+    const last = together.at(-1);
+    if (last && axis(last[0]) === axis(move)) last.push(move);
+    else together.push([move]);
+  }
+  return together;
+}
+
 export const formatMoves = (moves) => moves.map(moveName).join(' ');
 
 /** The moves that undo `moves`: reversed, each turned the other way. */
