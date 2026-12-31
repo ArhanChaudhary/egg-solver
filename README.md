@@ -67,6 +67,11 @@ faces together (`U D'`, `R2 L`) count as one move. It needs a table of its
 own (`gen 7 auto tables/h7a --metric atm`). See the
 [user guide](docs/reference/USER_GUIDE.md#axial-turn-metric).
 
+`--metric stm` solves in the slice-turn metric, where turns of the slices
+(`M`, `E`, `S`) are moves too, and writes solutions with them. It needs a
+table of its own (`gen 7 auto tables/h7s --metric stm`). See the
+[user guide](docs/reference/USER_GUIDE.md#slice-turn-metric).
+
 `--metric cw` solves with clockwise quarter turns only: `U'` is `U U U`,
 three moves. It works with an HTM or QTM table, and best with one of its own
 (`gen 7 auto tables/h7c --metric cw`). See the

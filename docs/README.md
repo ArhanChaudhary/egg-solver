@@ -11,6 +11,7 @@ Use the native solver with a table you generate once and keep in RAM. The comman
 | Find a command or option | [User guide](reference/USER_GUIDE.md) |
 | Solve in the quarter-turn metric (a half turn is two moves) | [User guide: quarter-turn metric](reference/USER_GUIDE.md#quarter-turn-metric) |
 | Solve in the axial-turn metric (turns of two opposite faces together are one move) | [User guide: axial-turn metric](reference/USER_GUIDE.md#axial-turn-metric) |
+| Solve in the slice-turn metric (turns of the slices M, E and S are moves too) | [User guide: slice-turn metric](reference/USER_GUIDE.md#slice-turn-metric) |
 | Solve with clockwise quarter turns only | [User guide: clockwise turns only](reference/USER_GUIDE.md#clockwise-turns-only) |
 | Solve with move sequences of your own as the moves | [User guide: generators of your own](reference/USER_GUIDE.md#generators-of-your-own) |
 | List every optimal solution, or every solution up to a length | [User guide: all solutions](reference/USER_GUIDE.md#all-solutions) |
