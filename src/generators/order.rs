@@ -303,7 +303,7 @@ pub(crate) struct Side {
     /// Of each move, a number that it has in common with those that lead to
     /// the same table entry on the other side (from any cube), and `Side::OWN`
     /// if that is the entry that the other side's cube has before the move.
-    /// (If there is one grip.)
+    /// (If there are several grips, a number of its own.)
     pub(crate) entries: Vec<u16>,
     pub(crate) order: Order,
 }
@@ -322,6 +322,12 @@ impl Side {
         numbers.collect()
     }
 
+    /// Whether some moves need no lookup of their own on the other side.
+    pub(crate) fn has_common_entries(&self) -> bool {
+        let mut known: HashSet<_> = HashSet::from([Side::OWN]);
+        self.entries.iter().any(|entry| !known.insert(*entry))
+    }
+
     pub(crate) fn both(set: &GeneratorSet) -> [Side; 2] {
         let moves = set.moves().iter();
         let effects: Vec<Effect> = moves.clone().map(|mv| set.effect(mv)).collect();
@@ -332,7 +338,11 @@ impl Side {
             let turns = Moves::new(set, &effects);
             let other: Vec<Cube> = turns.cubes.iter().map(|cube| cube.inverse()).collect();
             Side {
-                entries: Side::entries(&other[..effects.len()]),
+                entries: if turns.n_grips() == 1 {
+                    Side::entries(&other)
+                } else {
+                    turns.all().map(|mv| mv + 1).collect()
+                },
                 other,
                 order: Order::new(&turns, generators),
                 moved: turns,

@@ -1,9 +1,10 @@
 //! The search for shortest solutions with generators: IDA* from both ends of
 //! the solution, bounded by a table (`table`), on the threads of `pool`.
 
+use super::chunks::{Chunks, CHUNK};
 use super::effect::Effect;
-use super::lane::{Lane, CHUNK, MAX_JOB_LEN};
-use super::order::{GripIndex, Order, Side, State, START};
+use super::lane::{Lane, MAX_JOB_LEN};
+use super::order::{GripIndex, Order, Side, START};
 use super::set::{GeneratorSet, MoveIndex};
 use super::table::Table;
 use crate::cubie::CubieCube;
@@ -14,7 +15,6 @@ use crate::simd::Cube;
 use crate::solutions::{Notation, Options, Solutions};
 use crate::solver::Stats;
 use crate::symstart::SymFilter;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
@@ -32,14 +32,12 @@ pub struct Search<'a> {
     all_paths: [Order; 2],
     /// Whether every move can be undone by one move.
     pub(super) has_inverses: bool,
-    /// Of each move, `set::Move::group`.
-    pub(super) groups: Vec<MoveIndex>,
+    /// Of `order`, for each side.
+    chunks: [Chunks; 2],
+    chunks_of_all_paths: [Chunks; 2],
     /// Of each side, whether some of its moves lead to an entry in common on
     /// the other one (`Side::entries`).
     pub(super) has_common_entries: [bool; 2],
-    /// The most children looked up at once: fewer if groups are large, as the
-    /// first ones often rule the others out.
-    chunk: usize,
     /// The moves of the longest jobs of a search for one solution and for all.
     max_job_lens: [usize; 2],
     max_bound: u8,
@@ -58,18 +56,23 @@ impl<'a> Search<'a> {
         let generators: Vec<usize> = set.moves().iter().map(|mv| mv.generator).collect();
         let groups: Vec<MoveIndex> = set.moves().iter().map(|mv| mv.group).collect();
         let largest = groups.chunk_by(|a, b| a == b).map(<[_]>::len).max();
-        let is_large = largest.unwrap_or(0) > CHUNK;
-        let has_common_entries = |side: &Side| {
-            let mut known = HashSet::from([Side::OWN]);
-            side.entries.iter().any(|entry| !known.insert(*entry))
+        // (Fewer at once of large groups: the first ones often rule the others
+        // out.)
+        let most = if largest.unwrap_or(0) > CHUNK {
+            CHUNK / 4
+        } else {
+            CHUNK
         };
         let all_paths = [0, 1]
             .map(|side| Order::of_all_paths(&sides[side].moved, any_repeat.then_some(&generators)));
+        let chunks = |orders: [&Order; 2]| {
+            [0, 1].map(|side| Chunks::new(orders[side], &groups, &sides[side], most))
+        };
         Search {
             has_inverses: set.has_inverses(),
-            groups,
-            has_common_entries: [0, 1].map(|side| has_common_entries(&sides[side])),
-            chunk: if is_large { CHUNK / 2 } else { CHUNK },
+            chunks: chunks([&sides[0].order, &sides[1].order]),
+            chunks_of_all_paths: chunks([&all_paths[0], &all_paths[1]]),
+            has_common_entries: [0, 1].map(|side| sides[side].has_common_entries()),
             max_job_lens: [&sides[0].order, &all_paths[0]].map(max_job_len),
             all_paths,
             max_bound: table.max_value(),
@@ -91,17 +94,14 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// How many of the children by `moves`, which are more than none, are a
-    /// chunk: whole groups, or a part of a large one.
+    /// The chunks of `order`.
     #[inline(always)]
-    pub(super) fn chunk_of(&self, moves: &[(MoveIndex, State)]) -> usize {
-        if moves.len() <= self.chunk {
-            return moves.len();
+    pub(super) fn chunks(&self, side: usize, once: bool) -> &Chunks {
+        if once {
+            &self.chunks[side]
+        } else {
+            &self.chunks_of_all_paths[side]
         }
-        let group = |i: usize| self.groups[usize::from(moves[i].0)];
-        let next = group(self.chunk);
-        let whole = (0..self.chunk).rev().find(|&i| group(i) != next);
-        whole.map_or(self.chunk, |last| last + 1)
     }
 
     /// The moves of the longest jobs (`once`: of `order`).
