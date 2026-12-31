@@ -214,7 +214,7 @@ const identify = (pieces, faces) => {
 export function checkStickers(cells) {
   const blanks = cells.map((c, i) => (c ? -1 : i)).filter((i) => i >= 0);
   if (blanks.length) {
-    return { kind: 'blank', message: `${blanks.length} sticker${blanks.length === 1 ? ' is' : 's are'} still blank`, stickers: blanks };
+    return { kind: 'blank', message: `blank stickers: ${blanks.length}`, stickers: blanks };
   }
   const counts = new Map();
   for (const c of cells) counts.set(c, (counts.get(c) ?? 0) + 1);
@@ -223,13 +223,13 @@ export function checkStickers(cells) {
     return {
       kind: 'counts',
       counts: [...counts].sort((a, b) => b[1] - a[1]),
-      message: 'each colour should be on exactly 9 stickers',
+      message: 'each colour must be on 9 stickers',
       stickers: [],
     };
   }
   const centres = FACES.map((_, f) => cells[9 * f + 4]);
   if (new Set(centres).size !== 6) {
-    return { kind: 'centres', message: 'two centres have the same colour', stickers: FACES.map((_, f) => 9 * f + 4) };
+    return { kind: 'centres', message: 'duplicate centre', stickers: FACES.map((_, f) => 9 * f + 4) };
   }
   const faceOf = (i) => centres.indexOf(cells[i]);
   // Which piece (by its home position) is at each position, and how far all are turned.
@@ -244,8 +244,8 @@ export function checkStickers(cells) {
         kind: 'piece',
         reason: mirrored ? 0 : 1,
         message: mirrored
-          ? 'a corner has its colours in the wrong order around it (a mirror image of a real corner)'
-          : 'a corner has colours that no corner has',
+          ? 'mirrored corner'
+          : 'impossible corner colours',
         stickers,
       };
     }
@@ -256,7 +256,7 @@ export function checkStickers(cells) {
   let flip = 0;
   for (const stickers of EDGES) {
     const found = identify(HOME_EDGES, stickers.map(faceOf));
-    if (!found) return { kind: 'piece', reason: 2, message: 'an edge has colours that no edge has', stickers };
+    if (!found) return { kind: 'piece', reason: 2, message: 'impossible edge colours', stickers };
     edgePerm.push(found.piece);
     flip += found.turned;
   }
@@ -269,13 +269,13 @@ export function checkStickers(cells) {
     return null;
   };
   const dupCorner = twice(cornerPerm, CORNERS);
-  if (dupCorner) return { kind: 'piece', reason: 3, message: 'the same corner appears twice', stickers: dupCorner };
+  if (dupCorner) return { kind: 'piece', reason: 3, message: 'duplicate corner', stickers: dupCorner };
   const dupEdge = twice(edgePerm, EDGES);
-  if (dupEdge) return { kind: 'piece', reason: 4, message: 'the same edge appears twice', stickers: dupEdge };
-  if (twist % 3) return { kind: 'twist', reason: 5, message: 'one corner is twisted (turned in place)', stickers: CORNERS.flat() };
-  if (flip % 2) return { kind: 'flip', reason: 6, message: 'one edge is flipped', stickers: EDGES.flat() };
+  if (dupEdge) return { kind: 'piece', reason: 4, message: 'duplicate edge', stickers: dupEdge };
+  if (twist % 3) return { kind: 'twist', reason: 5, message: 'twisted corner', stickers: CORNERS.flat() };
+  if (flip % 2) return { kind: 'flip', reason: 6, message: 'flipped edge', stickers: EDGES.flat() };
   if (parity(cornerPerm) !== parity(edgePerm)) {
-    return { kind: 'parity', reason: 7, message: 'two pieces are swapped (as if taken out and put back the wrong way)', stickers: [] };
+    return { kind: 'parity', reason: 7, message: 'two swapped pieces', stickers: [] };
   }
   return null;
 }

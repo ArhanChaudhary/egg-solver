@@ -87,16 +87,16 @@
   <button id="solve" class="primary" disabled>Solve</button>
 </form>
 <div class="options">
-  <select id="metric" aria-label="How moves are counted" title="How moves are counted: a half turn such as U2 is one move, or two quarter turns; in the axial-turn metric opposite faces turned together, such as U D', are one move; in the slice-turn metric turns of the middle layers, such as M, are moves too; with clockwise turns only, U' takes three turns, U U U">
+  <select id="metric" aria-label="Metric" title="Half-turn: U2 is one move. Quarter-turn: U2 is two. Axial-turn: opposite faces together, such as U D', are one move. Slice-turn: middle layers, such as M, are moves. Clockwise only: U' is three turns.">
     <option value="htm">Half-turn metric</option>
     <option value="qtm">Quarter-turn metric</option>
     <option value="atm">Axial-turn metric</option>
     <option value="stm">Slice-turn metric</option>
     <option value="cw">Clockwise turns only</option>
   </select>
-  <select id="find" aria-label="Which solutions to find" title="Which solutions to find: the shortest is not always the easiest to turn">
-    <option value="one">One shortest solution</option>
-    <option value="0">All shortest solutions</option>
+  <select id="find" aria-label="Solutions to find" title="Solutions to find">
+    <option value="one">One optimal solution</option>
+    <option value="0">All optimal solutions</option>
     <option value="1">All up to 1 move longer</option>
     <option value="2">All up to 2 moves longer</option>
   </select>
@@ -112,21 +112,21 @@
 
 <div id="edit">
   <div id="net"></div>
-  <p class="hint muted">Type a scramble, or paint your cube: white on top, green in front.</p>
+  <p class="hint muted">Type a scramble or paint the stickers. White on top, green in front.</p>
 </div>
 
-<section id="solution" hidden aria-label="The solution">
+<section id="solution" hidden aria-label="Solution">
   <div id="cube"></div>
-  <div id="moves" class="moves" role="group" aria-label="The solution: choose a move to see the cube after it"></div>
+  <div id="moves" class="moves" role="group" aria-label="Moves: select one to show the cube after it"></div>
   <div class="player">
-    <button id="play" type="button" aria-label="Play the solution">
+    <button id="play" type="button" aria-label="Play">
       <svg class="play" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 0.5 9.5 5 2 9.5z"/></svg>
       <svg class="pause" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 0.5h2.5v9h-2.5zM6 0.5h2.5v9h-2.5z"/></svg>
     </button>
     <input id="step" type="range" min="0" max="1" step="1" value="0" aria-label="Moves done">
   </div>
   <p id="summary" class="summary"></p>
-  <ol id="list" class="list" hidden aria-label="The solutions found: choose one to replay it"></ol>
+  <ol id="list" class="list" hidden aria-label="Solutions: select one to show it"></ol>
   <p id="about" class="about muted" hidden></p>
 </section>
 
@@ -144,56 +144,56 @@ const TEXT = {
   stop: 'Stop',
   // the solutions to find, by metric ([value, text]: 'one', or how many moves longer)
   find: {
-    htm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
-    qtm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 quarter turns longer']],
-    atm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 axial turn longer'], ['2', 'All up to 2 axial turns longer']],
-    stm: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
-    cw: [['one', 'One shortest solution'], ['0', 'All shortest solutions'], ['2', 'All up to 2 turns longer']],
+    htm: [['one', 'One optimal solution'], ['0', 'All optimal solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
+    qtm: [['one', 'One optimal solution'], ['0', 'All optimal solutions'], ['2', 'All up to 2 quarter turns longer']],
+    atm: [['one', 'One optimal solution'], ['0', 'All optimal solutions'], ['1', 'All up to 1 axial turn longer'], ['2', 'All up to 2 axial turns longer']],
+    stm: [['one', 'One optimal solution'], ['0', 'All optimal solutions'], ['1', 'All up to 1 move longer'], ['2', 'All up to 2 moves longer']],
+    cw: [['one', 'One optimal solution'], ['0', 'All optimal solutions'], ['2', 'All up to 2 turns longer']],
   },
-  net: 'The cube unfolded: pick a colour below, then click or drag over stickers to paint them',
-  palette: 'Colours to paint with',
+  net: 'Unfolded cube: select a colour below, then click or drag to paint',
+  palette: 'Colours',
   colours: { U: 'white', R: 'red', F: 'green', D: 'yellow', L: 'orange', B: 'blue' },
   loading: 'Loading…',
-  preparing: 'Getting ready (first visit only)… {seconds} s',
-  trying: 'Trying {length}… {seconds} s',
-  tryingUpTo: 'Trying up to {length}… {seconds} s',
+  preparing: 'Generating table (first visit only)… {seconds} s',
+  trying: 'Searching {length}… {seconds} s',
+  tryingUpTo: 'Searching up to {length}… {seconds} s',
   listingLength: 'Listing solutions of {length}… {seconds} s',
-  hard: '(a hard cube: these can take minutes)',
+  hard: '(hard cube, may take minutes)',
   stopping: 'Stopping…',
-  notScramble: "That is not a scramble: use the letters U R F D L B, M E S for slices and r or Rw for wide moves, each alone or followed by ' or 2.",
-  alreadySolved: 'This cube is already solved.',
-  unsolvable: 'This cube cannot be solved: {reason}.',
+  notScramble: "Invalid scramble. Valid moves: U R F D L B, M E S, r or Rw, each with optional ' or 2.",
+  alreadySolved: 'Already solved.',
+  unsolvable: 'Unsolvable cube: {reason}.',
   // in the order of `checkStickers`'s `reason`
   reasons: [
-    'a corner has its colours in the wrong order around it (a mirror image of a real corner)',
-    'a corner has colours that no corner has',
-    'an edge has colours that no edge has',
-    'the same corner appears twice',
-    'the same edge appears twice',
-    'one corner is twisted (turned in place)',
-    'one edge is flipped',
-    'two pieces are swapped (as if taken out and put back the wrong way)',
+    'mirrored corner',
+    'impossible corner colours',
+    'impossible edge colours',
+    'duplicate corner',
+    'duplicate edge',
+    'twisted corner',
+    'flipped edge',
+    'two swapped pieces',
   ],
-  counts: 'Each colour belongs on 9 stickers, but {list}.',
-  countOf: '{colour} is on {count}',
-  failed: 'Something went wrong: {message}',
+  counts: 'Each colour must be on 9 stickers: {list}.',
+  countOf: '{colour} {count}',
+  failed: 'Error: {message}',
   // [one, several]
   lengths: { htm: ['{count} move', '{count} moves'], qtm: ['{count} quarter turn', '{count} quarter turns'], atm: ['{count} axial turn', '{count} axial turns'], stm: ['{count} move', '{count} moves'], cw: ['{count} clockwise turn', '{count} clockwise turns'] },
-  one: '{length} · shortest possible · {time}',
-  onlyOne: '{length} · shortest possible',
-  shortestOf: 'Solution {number} of {total} · {length} · shortest possible',
-  longerOf: 'Solution {number} of {total} · {length} · {extra} more than the shortest',
+  one: '{length} · optimal · {time}',
+  onlyOne: '{length} · optimal',
+  shortestOf: 'Solution {number} of {total} · {length} · optimal',
+  longerOf: 'Solution {number} of {total} · {length} · {extra} longer',
   solutions: ['{total} solution', '{total} solutions'], // [one, several]
   ofLength: '{count} of {length}',
-  more: 'there are more than {limit}: it has every one of up to {length}',
-  stoppedEarly: 'stopped early: it has every one of up to {length}',
+  more: 'more than {limit}, complete up to {length}',
+  stoppedEarly: 'stopped, complete up to {length}',
   times: ['{count} ms', '{count} s'],
-  nothingFound: 'Stopped before a solution was found: there is none of {length} or fewer.',
+  nothingFound: 'Stopped. No solution within {length}.',
   // [the one solution, some of a list]
-  checkFailed: ['This solution failed the check: please report this cube.', '{count} of these solutions failed the check: please report this cube.'],
-  cube3d: 'The cube in 3D: drag to turn it around',
-  moveTitle: 'The cube after move {number}',
-  play: ['Play the solution', 'Pause'], // [stopped, playing]
+  checkFailed: ['Solution failed verification.', '{count} solutions failed verification.'],
+  cube3d: '3D cube: drag to rotate',
+  moveTitle: 'After move {number}',
+  play: ['Play', 'Pause'], // [stopped, playing]
 };
 const fill = (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, name) => values[name] ?? '');
 
