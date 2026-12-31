@@ -47,6 +47,16 @@ static ALLOWED_AFTER: [u64; AXES + 1] = [
     ALL_MOVES,
 ];
 
+/// What move `mv` costs, in STM if `STM`, else in ATM.
+#[inline(always)]
+const fn cost<const STM: bool>(mv: usize) -> u8 {
+    if STM {
+        moves::slice_cost(mv)
+    } else {
+        1
+    }
+}
+
 /// The two sides of a node: the cube (0) and its inverse (1).
 const NORMAL: usize = 0;
 

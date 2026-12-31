@@ -694,7 +694,7 @@ impl<'a> Solver<'a> {
                 let (solution, stats) = self.solve_metric::<true>(cube);
                 (solution.map(|moves| crate::metric::simplify(&moves)), stats)
             }
-            Metric::Atm => self.solve_atm(cube),
+            Metric::Atm => self.solve_axes::<false>(cube),
             Metric::Cw => self.solve_cw(cube),
         }
     }
@@ -797,7 +797,7 @@ impl<'a> Solver<'a> {
         match self.metric {
             Metric::Htm => self.all_metric::<false>(cube, options),
             Metric::Qtm => self.all_metric::<true>(cube, options),
-            Metric::Atm => self.all_atm(cube, options),
+            Metric::Atm => self.all_axes::<false>(cube, options),
             Metric::Cw => self.all_cw(cube, options),
         }
     }

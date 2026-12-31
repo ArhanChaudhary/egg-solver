@@ -27,11 +27,10 @@
 //! have: moves of one are looked up first.
 
 use super::moves::{
-    premove_inverse, slice_cost, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, NEAR, N_MOVES,
-    PER_AXIS,
+    premove_inverse, AXES, AXIS_OF, CLASSES, CLASS_MOVES, INVERSE, NEAR, N_MOVES, PER_AXIS,
 };
 use super::order::{self, State};
-use super::{choose_side, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
+use super::{choose_side, cost, last_move, moves, solution, CLASS_MOVE, NORMAL, NO_AXIS};
 use crate::metric::Metric;
 use crate::pool::{self, bits, Outcome, Prefix, Visit, MAX_JOB_LEN};
 use crate::simd::{Aligned32, Cube, AXIS_TURNS};
@@ -471,7 +470,9 @@ impl<const STM: bool> pool::Lane for Lane<STM> {
     }
 
     fn cost(job: &[u8]) -> usize {
-        job.iter().map(|&mv| usize::from(cost::<STM>(mv))).sum()
+        job.iter()
+            .map(|&mv| usize::from(cost::<STM>(mv.into())))
+            .sum()
     }
 
     fn keep(filter: &SymFilter, job: &[u8]) -> bool {
@@ -511,7 +512,7 @@ impl<const STM: bool> pool::Lane for Lane<STM> {
         self.depth = 0;
         self.open_nodes = 0;
         self.nodes[0] = Node::new(cubes);
-        let cost: u8 = prefix.iter().map(|&mv| cost::<STM>(mv)).sum();
+        let cost: u8 = prefix.iter().map(|&mv| cost::<STM>(mv.into())).sum();
         self.nodes[0].remaining = target.saturating_sub(cost);
         self.outcome.stat = 0;
         self.outcome.root_bounds = bounds;
@@ -621,16 +622,6 @@ impl<const STM: bool> pool::Lane for Lane<STM> {
         self.prefix = piece.prefix;
         self.outcome.root_bounds = None;
         self.outcome.stat = 0;
-    }
-}
-
-/// What a move costs, in STM if `STM`.
-#[inline(always)]
-fn cost<const STM: bool>(mv: u8) -> u8 {
-    if STM {
-        slice_cost(mv.into())
-    } else {
-        1
     }
 }
 
@@ -752,7 +743,7 @@ impl<const STM: bool> Lane<STM> {
         let (mut bound, mut mv) = (bound, self.nodes[self.depth].mv);
         for depth in (0..self.depth).rev() {
             let node = &mut self.nodes[depth];
-            let cost = u64::from(cost::<STM>(mv));
+            let cost = u64::from(cost::<STM>(mv.into()));
             let Some(excess) = bound.checked_sub(node.remaining.into()) else {
                 break;
             };
@@ -846,7 +837,7 @@ impl<const STM: bool> Lane<STM> {
                 0 => node.other_bound,
                 _ => (node.values[class] >> (FIELD * axis)) as u8,
             };
-            let remaining = node.remaining - cost::<STM>(mv);
+            let remaining = node.remaining - cost::<STM>(mv.into());
             if remaining > 0 && other_bound == 0 && child.cubes[0].is_solved() {
                 continue;
             }
