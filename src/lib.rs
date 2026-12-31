@@ -62,6 +62,7 @@ pub mod gen;
 pub mod generators;
 pub mod hot;
 pub mod lanes;
+pub mod layers;
 pub mod metric;
 pub mod parallel;
 mod pool;

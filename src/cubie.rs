@@ -602,25 +602,13 @@ pub fn inverse_move(mv: u8) -> u8 {
 }
 
 /// Parse "R U2 F' D3 B1" style sequences (both Singmaster and 1/2/3
-/// suffixes) into move numbers (as `Move`, so each below 18).
+/// suffixes) into move numbers (as `Move`, so each below 18). Of a sequence
+/// with wide and slice moves ("r U M'", "Rw"), face turns that make the same
+/// cube, as it is held after them (`layers::held_after`).
+#[cfg(cubie_generated)]
 #[must_use]
 pub fn parse_moves(text: &str) -> Option<Vec<u8>> {
-    let mut moves = Vec::new();
-    let mut chars = text.chars().peekable();
-    while let Some(letter) = chars.next() {
-        if letter.is_whitespace() {
-            continue;
-        }
-        let face = FACE_NAMES.iter().zip(0..).find(|&(&c, _)| c == letter)?.1;
-        // An optional suffix right after the letter.
-        let quarter_turns = match chars.next_if(|c| matches!(c, '1' | '2' | '3' | '\'')) {
-            Some('2') => 2,
-            Some('3' | '\'') => 3,
-            _ => 1,
-        };
-        moves.push(3 * face + quarter_turns - 1);
-    }
-    Some(moves)
+    crate::layers::parse_turns(text).map(|turns| crate::layers::held_after(&turns))
 }
 
 /// Why a line of input is not a cube (`parse_cube`).
@@ -638,8 +626,9 @@ pub enum CubeInputError {
     Neither,
 }
 
-/// A cube from a line of input: a scramble ("R U2 F' D3 B1") or a facelet
-/// string (the 54 stickers in six symbols, see `CubieCube::from_facelets`).
+/// A cube from a line of input: a scramble ("R U2 F' D3 B1", see
+/// `parse_moves`) or a facelet string (the 54 stickers in six symbols, see
+/// `CubieCube::from_facelets`).
 ///
 /// A line of 54 symbols of exactly six kinds, without the move suffixes
 /// `1`, `2`, `3` and `'`, is read as stickers, also when the six symbols are
@@ -1119,7 +1108,16 @@ mod tests {
         // The same 54 letters with a suffix are moves.
         let moves = format!("U1{}", &twisted[1..]);
         assert_eq!(parse_cube(&moves), Ok(cube_of(&twisted.replace("", " "))));
-        for junk in ["X", "R U Q", "R''", "hello"] {
+        // Slices and wide moves turn the centres, and the solution is for the
+        // cube as it is held then.
+        for (moves, same) in [
+            ("M U", "R L' U"),
+            ("r U R'", "L U R'"),
+            ("Rw2 E'", "B2 U' D"),
+        ] {
+            assert_eq!(parse_cube(moves), Ok(cube_of(same)), "{moves}");
+        }
+        for junk in ["X", "R U Q", "R''", "hello", "R x"] {
             assert_eq!(parse_cube(junk), Err(CubeInputError::Neither), "{junk}");
         }
     }
