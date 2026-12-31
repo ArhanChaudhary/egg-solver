@@ -1,6 +1,7 @@
 //! Solving with generators of one's own: any set of move sequences, such as
 //! `U L` and `F R B`, takes the place of the face turns.
 
+mod corners;
 pub mod effect;
 pub mod file;
 pub mod group;

@@ -366,7 +366,7 @@ impl<const TURNS: bool> Lane<TURNS> {
                 let first = [(0, root.grips[0])].into_iter();
                 let sides = first.chain((0..search.n_grips).map(|grip| (1, grip)));
                 for (lookup, (side, grip)) in self.lookups.iter_mut().zip(sides) {
-                    *lookup = search.table.index::<TURNS>(root.cubes[side], side, grip);
+                    *lookup = search.table.index(root.cubes[side], side, grip);
                     search.table.prefetch(lookup.0);
                 }
                 self.outcome.stats.lookups += 1 + u64::from(search.n_grips);
@@ -409,7 +409,7 @@ impl<const TURNS: bool> Lane<TURNS> {
         let held = (node.cubes[side], node.grip::<TURNS>(side));
         for (&(mv, _), lookup) in moves.iter().zip(&mut self.lookups) {
             let (cube, grip) = search.sides[side].moved.turn(held, mv);
-            *lookup = search.table.index::<TURNS>(cube, side, grip);
+            *lookup = search.table.index(cube, side, grip);
             search.table.prefetch(lookup.0);
         }
         node.first = node.next;
@@ -469,7 +469,7 @@ impl<const TURNS: bool> Lane<TURNS> {
             let (mv, _) = moves[usize::from(node.first) + child];
             let at = moved.at(node.grip::<TURNS>(side), mv);
             let cube = other[at].compose(node.cubes[1 - side]);
-            self.lookups[child] = search.table.index::<TURNS>(cube, 1 - side, self.grip);
+            self.lookups[child] = search.table.index(cube, 1 - side, self.grip);
             search.table.prefetch(self.lookups[child].0);
         }
         self.outcome.stats.lookups += u64::from(node.open.count_ones());
