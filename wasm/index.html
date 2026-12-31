@@ -728,13 +728,13 @@ const still = matchMedia('(prefers-reduced-motion: reduce)');
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 let replay = null; // { states: the cube after 0, 1, ... moves, moves, at: moves done, playing }
 
-/** Mark the moves done, and where the slider stands. */
-const mark = (at) => {
+/** Mark the moves done, where the slider stands, and the move that is made now or was last. */
+const mark = (at, current = at - 1) => {
   replay.at = at;
   $('step').value = at;
   [...$('moves').children].forEach((b, i) => {
     b.classList.toggle('done', i < at);
-    if (i === at - 1) b.setAttribute('aria-current', 'step');
+    if (i === current) b.setAttribute('aria-current', 'step');
     else b.removeAttribute('aria-current');
   });
 };
@@ -762,8 +762,9 @@ const play = async () => {
       await sleep(500);
       if (!mine.playing) break;
       cube3d.show(states[i + 1]);
-    } else if (!await cube3d.turn(states[i], moves[i], states[i + 1], moves[i].turns === 2 ? 520 : 380)) {
-      break;
+    } else {
+      mark(i, i);
+      if (!await cube3d.turn(states[i], moves[i], states[i + 1], moves[i].turns === 2 ? 520 : 380)) break;
     }
     if (replay !== mine || !mine.playing) break;
     mark(i + 1);
