@@ -1,5 +1,5 @@
 //! The group that a set of cube states generates: its order, and whether it
-//! holds a state (Schreier-Sims).
+//! holds a state (Schreier-Sims); and the cubes that a set of moves solves.
 //!
 //! States are permutations of 48 points, the stickers of the corners and
 //! edges. The group is kept as a chain of stabilizers: level `i` holds, of
@@ -163,6 +163,70 @@ impl Group {
     }
 }
 
+/// The cubes that a set of moves solves, however they are held then.
+///
+/// If the moves turn the whole cube, what they do is not a group. But what
+/// those sequences do that leave it held as before is one (generated, by
+/// Schreier's lemma, by each move between two known ways to its grips), and
+/// what those that lead to another grip do is a coset of it.
+#[derive(Clone, Debug)]
+pub struct Solvable {
+    group: Group,
+    /// For each grip, what a sequence that leads to it does.
+    to_grip: Vec<CubieCube>,
+}
+
+impl Solvable {
+    /// The cubes that moves solve that lead to `n_grips` grips. `moves(grip)`:
+    /// what each move does from there, seen from the first grip, and the grip
+    /// after it.
+    #[must_use]
+    pub fn new(n_grips: usize, moves: impl Fn(usize) -> Vec<(CubieCube, usize)>) -> Solvable {
+        let mut to_grip = vec![None; n_grips];
+        to_grip[0] = Some(CubieCube::SOLVED);
+        let mut reached = vec![0];
+        let mut steps = Vec::new();
+        let mut i = 0;
+        while let Some(&grip) = reached.get(i) {
+            let start = to_grip[grip].unwrap_or(CubieCube::SOLVED);
+            for (cube, next) in moves(grip) {
+                let end = start.compose(&cube);
+                if to_grip[next].is_some() {
+                    steps.push((end, next));
+                } else {
+                    to_grip[next] = Some(end);
+                    reached.push(next);
+                }
+            }
+            i += 1;
+        }
+        let to_grip: Vec<CubieCube> = to_grip.into_iter().flatten().collect();
+        let loops: Vec<CubieCube> = steps
+            .iter()
+            .map(|(end, grip)| end.compose(&to_grip[*grip].inverse()))
+            .collect();
+        Solvable {
+            group: Group::generated_by(&loops),
+            to_grip,
+        }
+    }
+
+    /// The number of cubes. (Two that are the same but for how they are held
+    /// are one if the moves turn the one into the other.)
+    #[must_use]
+    pub fn count(&self) -> u128 {
+        // (The grips that the solved cube is turned to, solved.)
+        let solved = self.to_grip.iter().filter(|cube| self.group.contains(cube));
+        self.group.order() * self.to_grip.len() as u128 / solved.count() as u128
+    }
+
+    #[must_use]
+    pub fn contains(&self, cube: &CubieCube) -> bool {
+        let mut ends = self.to_grip.iter().map(|to_grip| to_grip.compose(cube));
+        ends.any(|end| self.group.contains(&end))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,7 +235,9 @@ mod tests {
     use std::collections::HashSet;
 
     fn states(set: &[&str]) -> Vec<CubieCube> {
-        set.iter().map(|g| Word::parse(g).unwrap().cube).collect()
+        set.iter()
+            .map(|g| Word::parse(g).unwrap().cube)
+            .collect()
     }
 
     /// Orders known from elsewhere, or by counting.

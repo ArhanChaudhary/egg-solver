@@ -8,6 +8,7 @@
 //! held another way: a `Grip`.
 
 use crate::cubie::{symmetries, FACE_NAMES};
+use std::sync::LazyLock;
 
 /// The names of the slices, and the faces that they turn with.
 const SLICES: [(char, u8); 3] = [('M', 3), ('E', 1), ('S', 4)];
@@ -125,10 +126,17 @@ impl Grip {
     /// `first_name`.
     #[must_use]
     pub fn symmetry(self) -> u8 {
-        let faces = |map: &[u8; 18]| [0, 1, 2, 3, 4, 5].map(|face| map[3 * face] / 3);
-        let mut rotations = (0..).zip(symmetries()).filter(|(_, sym)| !sym.mirror);
-        let found = rotations.find(|(_, sym)| faces(&sym.move_map) == self.0);
-        found.map_or(0, |(i, _)| i)
+        /// By the faces that U and R are called at first.
+        static SYMMETRIES: LazyLock<[[u8; 6]; 6]> = LazyLock::new(|| {
+            let mut by_faces = [[0; 6]; 6];
+            for (i, sym) in (0..).zip(symmetries()).filter(|(_, sym)| !sym.mirror) {
+                let [up, right] = [0, 6].map(|turn| usize::from(sym.move_map[turn] / 3));
+                by_faces[up][right] = i;
+            }
+            by_faces
+        });
+        let [up, _, right, ..] = self.0.map(usize::from);
+        SYMMETRIES[up][right]
     }
 }
 
