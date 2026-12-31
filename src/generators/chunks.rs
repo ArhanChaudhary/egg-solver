@@ -94,7 +94,11 @@ impl Chunks {
                 // (`group` is `None` after the last move.)
                 let mut ends = (next + 1..=end).filter(|&i| group(i) != group(i - 1));
                 // Whole groups, a part of a large one, or the rest of it.
-                let whole = if goes_on { ends.next() } else { ends.next_back() };
+                let whole = if goes_on {
+                    ends.next()
+                } else {
+                    ends.next_back()
+                };
                 let end = whole.unwrap_or(end);
                 chunks.add(&moves[next..end], next, goes_on, groups, side);
                 next = end;

@@ -1407,6 +1407,22 @@ fn generators_refused() {
         &make(&[&TWO, &["--parts", "2"][..]].concat()),
         "goes with none of --parts",
     );
+    // (Larger tables than those for face turns.)
+    let sizes = [("12", "reach only 12 positions"), ("18", "18 is not in")];
+    for (k, message) in sizes {
+        let args = [k, "auto", &table, "--generators", "U2, R2"];
+        check_refused(&run(GEN, &args, ""), message);
+    }
+    let faces = [
+        &["12", "auto", &table, "--generators", "U, D, R, L, F, B"][..],
+        &["12", "auto", &table],
+    ];
+    for args in faces {
+        check_refused(
+            &run(GEN, args, ""),
+            "K = 12: at most 11 without --generators",
+        );
+    }
     let solve = |more: &[&str], stdin: &str| run(SOLVE, &[more, &TWO, &qtm].concat(), stdin);
     check_refused(
         &solve(&[], "U\n"),

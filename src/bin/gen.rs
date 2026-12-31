@@ -130,8 +130,8 @@ enum Command {
 #[derive(Args, Debug)]
 struct GenerateArgs {
     /// The table: hK for K = 0..11 (larger: faster solves, more memory:
-    /// h8 7.2 GiB, h11 58 GiB).
-    #[arg(value_parser = clap::value_parser!(u32).range(0..=11))]
+    /// h8 7.2 GiB, h11 58 GiB). With `--generators` up to 17.
+    #[arg(value_parser = clap::value_parser!(u32).range(0..=i64::from(generator_table::MAX_K)))]
     k: u32,
     /// The base (0..12, with `--metric cw` 0..16), or `auto` for the
     /// measured best for K (and the metric). With `--generators` up to 200,
@@ -153,7 +153,8 @@ struct GenerateArgs {
     /// inverse, with `htm`, each generator repeated any number of times, and
     /// with `ctm` (or `cw`), each generator as it is written. Of the options
     /// below only `--threads` and `--force` go with it. The table has 19 MiB x
-    /// 2^K, twice as much if the inverses of the moves are no moves.
+    /// 2^K, twice as much if the inverses of the moves are no moves, and as
+    /// many times less as the set has symmetries (48 with all faces alike).
     #[arg(long, value_name = "LIST")]
     generators: Option<String>,
     /// The table's layout: `dense` (only with `--metric atm`, up to h10), a
@@ -208,6 +209,9 @@ fn parse_codes(text: &str) -> Result<ChosenCodes, String> {
         _ => Err("expected auto, dense or min".to_string()),
     }
 }
+
+/// The largest K of the tables for face turns.
+const MAX_K: u32 = 11;
 
 /// A base: a number or `auto`.
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +410,9 @@ fn generate(args: &GenerateArgs) -> anyhow::Result<ExitCode> {
         if let Some(set) = cli::generators(text, metric)? {
             return generate_for(&set, args);
         }
+    }
+    if k > MAX_K {
+        return Err(BadInput(format!("K = {k}: at most {MAX_K} without --generators")).into());
     }
     let (codes, bfs) = layout_and_generator(args)?;
     let base = match args.base {
