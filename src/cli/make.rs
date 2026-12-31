@@ -94,28 +94,54 @@ pub fn once(
     make: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let partial = format!("{path}{PARTIAL}");
-    let cannot_write = || format!("cannot write {partial}");
-    let file = File::options().create(true).append(true).open(&partial);
-    let file = file.with_context(cannot_write)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            eprintln!("waiting for another run, which makes {path}");
-            file.lock().with_context(cannot_write)?;
+    // (Held until the end.)
+    let _lock = locked(&partial, path)?;
+    let done = if recipe.is_at(path) {
+        std::fs::remove_file(&partial)
+    } else {
+        make(&partial).inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
+        std::fs::rename(&partial, path)
+    };
+    done.with_context(|| format!("cannot rename or remove {partial}"))
+}
+
+/// The file `partial`, made if there is none, once no other run has it locked,
+/// which would be making the table `path`.
+fn locked(partial: &str, path: &str) -> anyhow::Result<File> {
+    loop {
+        let file = File::options().create(true).append(true).open(partial);
+        let file = file.with_context(|| format!("cannot write {partial}"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                eprintln!("waiting for another run, which makes {path}");
+                file.lock()
+                    .with_context(|| format!("cannot lock {partial}"))?;
+            }
+            Err(TryLockError::Error(error)) => log::info!("{partial}: no lock: {error}"),
         }
-        Err(TryLockError::Error(error)) => log::info!("{partial}: no lock: {error}"),
+        // (The other run has renamed or removed it.)
+        if is_at(&file, partial) {
+            return Ok(file);
+        }
     }
-    if recipe.is_at(path) {
-        // (Not there if the run waited for renamed it.)
-        let _ = std::fs::remove_file(&partial);
-        return Ok(());
+}
+
+/// Whether `file` is the one at `path`.
+#[cfg(unix)]
+fn is_at(file: &File, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |data: std::fs::Metadata| (data.dev(), data.ino());
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(file), Ok(there)) => id(file) == id(there),
+        _ => false,
     }
-    if let Err(error) = make(&partial) {
-        // (Not removed: another run can be waiting for its lock.)
-        let _ = file.set_len(0);
-        return Err(error);
-    }
-    std::fs::rename(&partial, path).with_context(|| format!("cannot rename {partial}"))
+}
+
+/// Whether `file` is the one at `path` (elsewhere than on Unix: assumed).
+#[cfg(not(unix))]
+fn is_at(_: &File, _: &str) -> bool {
+    true
 }
 
 impl FaceTable<'_> {
