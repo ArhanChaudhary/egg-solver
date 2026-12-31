@@ -147,10 +147,18 @@ fn rank(path: &str, moves: Moves<'_>) -> Option<(u64, Reverse<u8>, bool, u8)> {
     }
 }
 
+/// The file for the table `recipe` in `folder`, which is made if there is none.
+///
+/// # Errors
+/// If the folder cannot be made.
+pub fn new_file(folder: &str, recipe: &Recipe<'_>) -> anyhow::Result<String> {
+    std::fs::create_dir_all(folder).with_context(|| format!("cannot make the folder {folder}"))?;
+    Ok(in_folder(folder, &recipe.name()))
+}
+
 /// Make the table `recipe` in `folder`, telling so.
 fn make_first(folder: &str, recipe: &Recipe<'_>, threads: usize) -> anyhow::Result<String> {
-    let path = in_folder(folder, &recipe.name());
-    std::fs::create_dir_all(folder).with_context(|| format!("cannot make the folder {folder}"))?;
+    let path = new_file(folder, recipe)?;
     once(&path, recipe, |partial| {
         let bytes = recipe.bytes();
         let smaller = "or make a smaller table first, e.g. `gen 2` with the same --metric and \
@@ -242,7 +250,8 @@ impl<'a> Recipe<'a> {
 impl<'a> GeneratorTable<'a> {
     /// The largest one of at most 640 MiB, and of no more bytes than there are
     /// positions.
-    fn first(set: &'a GeneratorSet) -> Self {
+    #[must_use]
+    pub fn first(set: &'a GeneratorSet) -> Self {
         let most = set.solvable().count().min(640 << 20);
         let fits = |k: &u32| u128::from(table_bytes(set, *k)) <= most;
         let k = (0..=MAX_K).rev().find(fits).unwrap_or(0);
@@ -253,7 +262,8 @@ impl<'a> GeneratorTable<'a> {
 
 impl FaceTable<'_> {
     /// h4 with a base that is made in seconds.
-    fn first(metric: Metric) -> Self {
+    #[must_use]
+    pub fn first(metric: Metric) -> Self {
         let (k, base) = match metric {
             Metric::Htm => (4, 8),
             Metric::Qtm => (4, 10),
