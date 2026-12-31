@@ -93,7 +93,7 @@ impl Estimator {
         let expected = growth
             .zip(finished.last())
             .map(|(growth, last)| growth * last);
-        let whole = expected_nodes(expected, nodes, view.taken);
+        let whole = expected_nodes(expected, nodes, view);
         let (depths, shown) = self.shown;
         let shown = if depths == view.depths.len() {
             shown
@@ -118,17 +118,19 @@ impl Estimator {
     }
 }
 
-/// All the nodes of a length: `expected` from the lengths before, `nodes` of
-/// them visited with the share `taken` of its jobs.
-fn expected_nodes(expected: Option<f64>, nodes: f64, taken: f64) -> Option<f64> {
-    // (No more than if the jobs left were as long as those before.)
-    let most = (taken >= 0.02 && nodes > 0.0).then(|| nodes / taken);
-    match (expected, most) {
-        // (The jobs left are shorter than those before, but there are some.)
-        (Some(expected), Some(most)) => Some(expected.max(nodes + 0.15 * (most - nodes)).min(most)),
-        (Some(expected), None) => Some(expected.max(nodes)),
-        (None, most) => most.filter(|_| taken >= 0.1),
-    }
+/// All the nodes of the current length of `view`: `expected` from the lengths
+/// before, `nodes` of them visited.
+fn expected_nodes(expected: Option<f64>, nodes: f64, view: &View) -> Option<f64> {
+    // If the jobs left were as long as those before, which are longer.
+    let at_most = |share: f64, least: f64| (share >= least && nodes > 0.0).then(|| nodes / share);
+    // (Each lane takes a job at once: at the start, few of those taken are done.)
+    let done = view.done.min(view.taken);
+    let Some(expected) = expected else {
+        return at_most(done, 0.1);
+    };
+    let least = at_most(view.taken, 0.02).map_or(nodes, |most| nodes + 0.15 * (most - nodes));
+    let most = at_most(done, 0.02).unwrap_or(f64::INFINITY);
+    Some(expected.max(least).min(most))
 }
 
 #[cfg(test)]
@@ -196,6 +198,16 @@ mod tests {
         let (one, now) = view(&[100], 100, 0.5);
         let estimate = estimator.update(&one, now).unwrap();
         assert!(close(estimate.left, 1.0), "{estimate:?}");
+    }
+
+    /// The jobs that all lanes take when a length starts are not done yet.
+    #[test]
+    fn the_first_jobs_taken_say_nothing() {
+        let (mut view, now) = view(&[10, 100], 20, 0.03);
+        view.done = 0.001;
+        let mut estimator = Estimator::new(Some(Metric::Htm));
+        let estimate = estimator.update(&view, now).unwrap();
+        assert!(close(estimate.left, 9.8), "{estimate:?}");
     }
 
     /// A length that has more nodes than expected goes on, and the share shown
