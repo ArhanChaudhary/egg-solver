@@ -2,7 +2,7 @@
 //! session.
 
 use crate::engine::{with_engine, Engine, Run, Solution};
-use crate::interrupt::{catch_interrupt, final_status, release_interrupt, INTERRUPTED};
+use crate::interrupt::{catch_interrupt, final_status, INTERRUPTED};
 use crate::listing::{check_listing, god, Listing};
 use crate::watch::{self, excluded, stopped_text, Watching, SEARCHED};
 use crate::{length_text, print_json, Args};
@@ -423,53 +423,4 @@ pub fn setting(args: &Args, set: Option<&GeneratorSet>, table: Option<&str>) -> 
         if threads == 1 { "" } else { "s" }
     ));
     paint(Look::Faint, &parts.join(" · "))
-}
-
-/// Ask for scrambles on the terminal, and solve each with all threads.
-pub fn run_prompt(args: &Args, listing: Option<&Options>) -> anyhow::Result<ExitCode> {
-    let set = args.generators()?;
-    let set = set.as_ref();
-    check_listing(args, set, listing)?;
-    let table = args.table(set)?;
-    let table = table.as_deref();
-    if !args.json {
-        screen::print(&setting(args, set, table));
-    }
-    with_engine(args, set, table, TuneMode::OneCube, |engine, lanes| {
-        let one = OneCube {
-            args,
-            set,
-            table,
-            engine,
-            lanes,
-            listing,
-        };
-        eprintln!("Type a scramble, such as R U2 F', and press Enter (Ctrl-D ends).");
-        let mut lines = std::io::stdin().lines();
-        let mut left = args.count.unwrap_or(usize::MAX);
-        while left > 0 {
-            eprint!("> ");
-            let Some(line) = lines.next().transpose().context("cannot read stdin")? else {
-                eprintln!();
-                break;
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            match args.read_cube(&line, set) {
-                Ok(cube) => {
-                    // (Ctrl-C ends a search, but not the prompt after it.)
-                    catch_interrupt();
-                    one.run(line.trim(), cube, None, drop)?;
-                    release_interrupt();
-                    if !args.json {
-                        screen::print("");
-                    }
-                    left -= 1;
-                }
-                Err(message) => eprintln!("{message}"),
-            }
-        }
-        Ok(ExitCode::SUCCESS)
-    })
 }

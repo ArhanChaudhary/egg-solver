@@ -94,6 +94,11 @@ impl Watch {
     }
 }
 
+/// The live lines of `watching`, as they are now.
+pub fn lines_now(watching: &Mutex<Watching>) -> Vec<String> {
+    locked(watching).lines(&SEARCHED.read(), Instant::now())
+}
+
 /// The longest length of which `search` has shown that no solution has it, or a
 /// shorter one.
 pub fn excluded(view: &View, search: &Search) -> Option<u8> {

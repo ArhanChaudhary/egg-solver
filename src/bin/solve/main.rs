@@ -37,10 +37,12 @@
 )]
 
 mod batch;
+mod editor;
 mod engine;
 mod interrupt;
 mod listing;
 mod one;
+mod session;
 mod watch;
 
 use batch::run_batch;
@@ -54,7 +56,8 @@ use egg_solver::generators::word::Word;
 use egg_solver::metric::Metric;
 use egg_solver::solutions::{Options, DEFAULT_MAX_SOLUTIONS};
 use interrupt::INTERRUPTED;
-use one::{only_line, run_one, run_prompt};
+use one::{only_line, run_one};
+use session::run_session;
 use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
@@ -76,9 +79,10 @@ core::arch::global_asm!(
 /// Solve Rubik's cubes in the fewest moves.
 ///
 /// SCRAMBLE is solved with all threads. Without one, scrambles are read from
-/// stdin, one per line, or asked for on a terminal. The table that the search
-/// needs is made at the first run, in the folder tables.
-#[derive(Parser, Debug)]
+/// stdin, one per line, or on a terminal asked for (type help there for the
+/// commands). The table that the search needs is made at the first run, in the
+/// folder tables.
+#[derive(Clone, Parser, Debug)]
 #[command(
     name = "solve",
     version,
@@ -87,6 +91,7 @@ core::arch::global_asm!(
     // (--all-optimal, --plus, --max-length: any of them asks for a list.)
     group = clap::ArgGroup::new("listing").multiple(true),
 )]
+#[expect(clippy::struct_excessive_bools, reason = "options without a value")]
 struct Args {
     /// The cube to solve: moves such as "R U2 F'", or its 54 stickers.
     ///
@@ -118,6 +123,12 @@ struct Args {
         value_parser = cli::positive(),
     )]
     threads: usize,
+    /// Ask for scrambles and commands, after SCRAMBLE if it is given.
+    ///
+    /// A terminal is asked without this if there is no SCRAMBLE. From a file or
+    /// a pipe, stdin is read as if it were typed. `help` lists the commands.
+    #[arg(short, long, conflicts_with_all = ["fast", "warmup", "concurrency"])]
+    interactive: bool,
     /// Print JSON lines: one object per cube, then the total (for one
     /// SCRAMBLE: one object).
     #[arg(long)]
@@ -326,22 +337,22 @@ fn run(args: &Args, scramble: Option<String>) -> anyhow::Result<ExitCode> {
         };
     }
     let is_terminal = std::io::stdin().is_terminal();
+    let is_asked = is_terminal && scramble.is_none() && args.warmup.is_none();
+    if args.interactive || is_asked {
+        return run_session(args, scramble.as_deref());
+    }
     let listing = args.listing();
     let listing = listing.as_ref();
     if let Some(scramble) = scramble {
         return run_one(args, &scramble, listing);
     }
-    if args.fast && !is_terminal {
+    if args.fast {
         return run_one(args, &only_line()?, listing);
     }
     if args.warmup.is_some() {
         return Err(BadInput("--warmup is for one SCRAMBLE, or --fast".into()).into());
     }
-    if is_terminal {
-        run_prompt(args, listing)
-    } else {
-        run_batch(args, listing)
-    }
+    run_batch(args, listing)
 }
 
 /// A length with its unit: `18 moves` in HTM, `22q` in QTM, `14a` in ATM,

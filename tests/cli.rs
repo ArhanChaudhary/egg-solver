@@ -1729,6 +1729,100 @@ fn solve_shows_the_search_on_a_terminal() {
     assert!(shown.contains(": no solution of 1"), "{shown}");
 }
 
+/// The interactive mode on a terminal: lines are edited, cubes wait for the
+/// running one, and Ctrl-C stops that but not the program.
+#[test]
+#[cfg(unix)]
+fn a_session_on_a_terminal() {
+    let hard = format!("{HARD}\r");
+    let keys = [
+        ("or help.", "R X\x7fU F\r"),
+        ("3 moves, optimal", "hello\r"),
+        ("cannot parse \"hello\"", "solutions optimal\r"),
+        ("solutions optimal", "\x1b[A\x1b[A\x1b[A\r"),
+        ("3 moves, optimal: 1 solution", &hard),
+        ("nodes/s", "random 2\r"),
+        ("2 cubes wait", "status\r"),
+        ("finds all optimal solutions", "\x03"),
+        ("stopped", "\x04"),
+    ];
+    let (shown, status) = solve_on_a_terminal(&[], &keys);
+    assert_eq!(status, Some(0), "{shown}");
+    // (The cubes that waited are forgotten.)
+    assert_eq!(shown.matches("stopped").count(), 1, "{shown}");
+}
+
+/// `solve -i` with the commands in a pipe: all are done before it ends.
+#[test]
+fn a_session_of_a_pipe() {
+    let commands = "R U F\n# a comment\n\nstatus\nhello\nsolutions +1\nR2 U2\nmetric x\nstop now";
+    let out = solve(&["--interactive"], commands);
+    assert_eq!(out.status.code(), Some(0));
+    let output = text(&out.stdout);
+    assert_eq!(output.matches("table    ").count(), 2, "{output}");
+    for part in [
+        "\nsolution F' U' R'\n",
+        "\noptimal  2 moves\n",
+        " of at most 3 moves",
+    ] {
+        assert!(output.contains(part), "{part}: {output}");
+    }
+    let log = text(&out.stderr);
+    for part in ["\"hello\"", "metric needs htm", "\"stop now\""] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    assert!(!log.contains('\x1b'), "{log}");
+    // One JSON object for each cube, also with a scramble of the command line,
+    // and for one that is stopped.
+    let more = ["-i", "--json", "R U F"];
+    let lines = json_lines(&solve(&more, "R2\nthreads 1\nU"));
+    let solutions: Vec<_> = lines.iter().map(|line| &line["solution"]).collect();
+    assert_eq!(solutions, ["F' U' R'", "R2", "U'"]);
+    assert_eq!(lines[2]["threads"], 1);
+    check_refused(&solve(&["-i", "-c", "1"], ""), "--concurrency");
+}
+
+/// A cube of a session that is stopped is reported, and settings that do not
+/// work are taken back.
+#[test]
+fn a_session_goes_on() {
+    use std::io::Write as _;
+    let mut child = Command::new(SOLVE)
+        .args(["--table", h0(), "-t", "2", "-i", "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut commands = child.stdin.take().unwrap();
+    writeln!(commands, "{HARD}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let nothing = scratch_file("no-table");
+    std::fs::write(&nothing, "nothing").unwrap();
+    writeln!(commands, "skip\nR U\ntable {nothing}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    writeln!(commands, "R2").unwrap();
+    drop(commands);
+    let out = child.wait_with_output().unwrap();
+    let output = text(&out.stdout);
+    let lines: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{output}");
+    assert_eq!(lines[0]["stopped"], "cancelled");
+    assert!(lines[0]["solution"].is_null(), "{output}");
+    assert!(
+        lines[0]["complete_length"].as_u64().unwrap() >= 9,
+        "{output}"
+    );
+    assert_eq!(lines[1]["solution"], "U' R'");
+    assert_eq!(lines[2]["solution"], "R2");
+    // (A command failed.)
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("no-table"));
+}
+
 /// On a terminal `solve` asks for scrambles until the end of the input.
 #[test]
 #[cfg(unix)]
